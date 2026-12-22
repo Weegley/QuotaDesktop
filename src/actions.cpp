@@ -105,11 +105,52 @@ void Frame::disconnectDevice() {
     if (ask(T("Disconnect device ", "Отключить устройство ") + W(d.ip) + "?"))
         run(Action::DisconnectDevice, d);
 }
-void Frame::prefsDialog() {
+void Frame::reopenSettings() {
+    if (pendingSettings < 0 || startupCheck || busy() || !IsEnabled() || offerOpen)
+        return;
+    const int page = pendingSettings;
+    pendingSettings = -1;
+    prefsDialog(page);
+}
+void Frame::prefsDialog(int page) {
     if (!ready())
         return;
     auto next = prefs;
-    if (!editOptions(this, next, ru))
+    SettingsUpdates controls;
+    if (!demo && !downloading.valid() && !offerOpen) {
+        controls.check = [&](bool start) -> wxString {
+            try {
+                if (start) {
+                    if (downloading.valid())
+                        return T("Please wait for the download to finish", "Дождитесь завершения загрузки");
+                    controls.available.reset();
+                    updates(true);
+                    settingsCheck = true;
+                }
+                if (checking.wait_for(0s) != std::future_status::ready)
+                    return {};
+                settingsCheck = false;
+                controls.available = finishUpdateCheck();
+                auto result = controls.available ? T("Available  v", "Доступна версия  v") + W(controls.available->version)
+                                                 : T("Up to date", "Установлена актуальная версия");
+                record(1, result);
+                return result;
+            } catch (...) {
+                settingsCheck = false;
+                auto error = T("Update service unavailable", "Сервис обновлений недоступен");
+                record(2, error);
+                return error;
+            }
+        };
+        controls.offer = [this](wxWindow* parent, const UpdateInfo& info, int tab, bool unsaved) {
+            offerUpdate(parent, info, tab, unsaved);
+            return downloading.valid() && !discardUpdate;
+        };
+    }
+    settingsOpen = true;
+    const bool accepted = editOptions(this, next, ru, controls, page);
+    settingsOpen = false;
+    if (!accepted)
         return;
 
     bool rebuild = next.language != prefs.language;
@@ -127,6 +168,8 @@ void Frame::prefsDialog() {
     }
 
     next.checked = prefs.checked;
+    next.availableVersion = prefs.availableVersion;
+    next.hideUpdateDialog = prefs.hideUpdateDialog;
     next.profiles = prefs.profiles;
     next.active = prefs.active;
     prefs = std::move(next);
@@ -329,10 +372,11 @@ void Frame::showUpdateStatus() {
     updatePanel->Show(available);
     if (available)
         updateLabel->SetLabelText(T("Update available  v", "Доступно обновление  v") + W(prefs.availableVersion));
-    checkUpdates->Enable(!demo && !downloading.valid());
     reviewUpdate->Enable(!demo && !downloading.valid());
 }
 void Frame::updates(bool manual) {
+    if (manual)
+        settingsCheck = false;
     if (checking.valid()) {
         manualCheck |= manual;
         return;
@@ -347,15 +391,28 @@ void Frame::updates(bool manual) {
     checking = std::async(std::launch::async,
                           [lang = ru] { return CheckForUpdate(QUOTA_VERSION, updateRepository, lang); });
     record(0, T("Checking for updates", "Проверка обновлений"));
-    checkUpdates->SetLabel(T("Checking…", "Проверка…"));
 }
+
+std::optional<UpdateInfo> Frame::finishUpdateCheck() {
+    auto info = checking.get();
+    const bool hadPanel = updatePanel->IsShown();
+    prefs.availableVersion = info ? info->version : "";
+    prefs.checked = std::time(nullptr);
+    save();
+    showUpdateStatus();
+    if (hadPanel != updatePanel->IsShown())
+        position(true);
+    return info;
+}
+
+bool Frame::postponeUpdate() const {
+    return state.quotaBlocked || (state.connected && (!state.quotaKnown || !state.ownerKnown ||
+                                                      (state.nextRenew >= 0 && state.nextRenew < 120)));
+}
+
 void Frame::updatePoll() {
-    if (offerOpen || !IsEnabled() || busy())
+    if (offerOpen || ((settingsOpen || !IsEnabled()) && !discardUpdate) || busy())
         return;
-    auto postpone = [this] {
-        return state.quotaBlocked || (state.connected && (!state.quotaKnown || !state.ownerKnown ||
-                                                          (state.nextRenew >= 0 && state.nextRenew < 120)));
-    };
     if (downloading.valid() && downloading.wait_for(0s) == std::future_status::ready) {
         if (discardUpdate) {
             downloading = {};
@@ -364,7 +421,7 @@ void Frame::updatePoll() {
             record(0, T("Update cancelled", "Обновление отменено"));
             return;
         }
-        if (postpone())
+        if (postponeUpdate())
             return;
         auto stage = T("Download and verification", "Загрузка и проверка");
         auto failed = [&](wxString detail) {
@@ -378,6 +435,9 @@ void Frame::updatePoll() {
             auto install = downloading.get();
             stage = T("Starting the update helper", "Запуск помощника обновления");
             install();
+            prefs.resumeVersion = restartVersion;
+            prefs.resumeTab = book->GetSelection();
+            prefs.resumeSettings = restartPage;
             stage = T("Closing the application", "Завершение приложения");
             quit();
         } catch (const std::runtime_error& error) {
@@ -395,17 +455,11 @@ void Frame::updatePoll() {
         ~Release() { flag = false; }
     } release{offerOpen};
     try {
-        checkUpdates->SetLabel(prefs.compact ? T("Updates", "Обновления")
-                                             : T("Check for updates", "Проверить обновления"));
-        root->Layout();
-        auto info = checking.get();
-        const bool hadPanel = updatePanel->IsShown();
-        prefs.availableVersion = info ? info->version : "";
-        showUpdateStatus();
-        if (hadPanel != updatePanel->IsShown())
-            position(true);
-        prefs.checked = std::time(nullptr);
-        save();
+        auto info = finishUpdateCheck();
+        if (settingsCheck) {
+            settingsCheck = false;
+            return;
+        }
         if (!info) {
             if (manualCheck)
                 tell(T("Up to date", "Установлена актуальная версия"));
@@ -418,102 +472,110 @@ void Frame::updatePoll() {
             if (!IsShown() || IsIconized() || !(prefs.notifications & (1 << 9)) || !prefs.notify)
                 return;
         }
-        if (postpone()) {
-            if (manualCheck)
-                tell(T("Download postponed due to quota or renewal",
-                       "Загрузка отложена из-за квоты или продления"));
-            return;
-        }
-        wxDialog d(this, wxID_ANY, T("Update available", "Доступно обновление"), wxDefaultPosition,
-                   FromDIP(wxSize(480, 420)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
-        auto z = new wxBoxSizer(wxVERTICAL);
-        d.SetSizer(z);
-        label(&d, row(z),
-              "Quota Desktop   " + W(info->version) + wxString::Format("     %.2f MB", info->size / 1000000.),
-              true, 1);
-        z->Add(new wxTextCtrl(&d, wxID_ANY, W(info->notes), wxDefaultPosition, wxDefaultSize,
-                              wxTE_MULTILINE | wxTE_READONLY),
-               1, wxALL | wxEXPAND, 10);
-        auto suppress = check(&d, row(z), T("Don't show again", "Не показывать снова"), prefs.hideUpdateDialog);
-        suppress->SetToolTip(T("Keep scheduled checks and show updates only in the main window.",
-                               "Сохранить проверки по расписанию и показывать обновления только на главном окне."));
-        auto r = row(z);
-        auto received = std::make_shared<std::atomic_uint64_t>(0);
-        auto cancelled = std::make_shared<std::atomic_bool>(false);
-        auto downloadBar = new wxGauge(&d, wxID_ANY, 100);
-        z->Insert(z->GetItemCount() - 1, downloadBar, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
-        downloadBar->Hide();
-        auto status = label(&d, r, "", false, 1);
-        status->Hide();
-        wxTimer progress(&d);
-        auto renderProgress = [&] {
-            auto bytes = received->load();
-            downloadBar->SetValue(int(bytes * 100 / info->size));
-            status->SetLabel(downloadStatus(bytes, info->size, ru));
-        };
-        d.Bind(wxEVT_TIMER, [&](wxTimerEvent&) {
-            renderProgress();
-            if (downloading.wait_for(0s) == std::future_status::ready) {
-                progress.Stop();
-                d.EndModal(wxID_OK);
-            }
-        }, progress.GetId());
-        auto later = button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); });
-        later->SetDefault();
-        wxButton* start = nullptr;
-        start = button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] {
-            if (closing || downloading.valid())
-                return;
-            if (!ready() || postpone()) {
-                wxMessageBox(T("Try again after the session check", "Повторите после проверки сессии"),
-                             "Quota Desktop", wxOK | wxICON_INFORMATION, &d);
-                return;
-            }
-            try {
-                downloading = std::async(std::launch::async, [v = *info, received, cancelled] {
-                    return PrepareUpdate(v, [received, cancelled](auto n) {
-                        if (cancelled->load())
-                            throw std::runtime_error("Download cancelled");
-                        received->store(n);
-                    });
-                });
-            } catch (...) {
-                d.EndModal(wxID_ABORT);
-                return;
-            }
-            start->Hide();
-            later->SetLabel(T("Restart in background", "В фоне с перезапуском"));
-            later->SetMinSize(later->GetBestSize());
-            later->SetFocus();
-            d.SetTitle(T("Downloading update", "Загрузка обновления"));
-            record(0, d.GetTitle());
-            downloadBar->Show();
-            status->Show();
-            renderProgress();
-            d.Layout();
-            if (!progress.Start(100))
-                d.EndModal(wxID_CANCEL);
-        }, 1);
-        d.SetMinSize(d.FromDIP(wxSize(460, 250)));
-        const int choice = d.ShowModal();
-        progress.Stop();
-        if (prefs.hideUpdateDialog != suppress->GetValue()) {
-            prefs.hideUpdateDialog = suppress->GetValue();
-            save();
-        }
-        showUpdateStatus();
-        if (choice == wxID_ABORT)
-            tell(T("Cannot start download", "Не удалось начать загрузку"));
-        if (downloading.valid() && choice != wxID_OK && choice != wxID_NO) {
-            cancelled->store(true);
-            discardUpdate = true;
-        }
-        refreshView();
+        offerUpdate(this, *info);
     } catch (...) {
         auto error = T("Update service unavailable", "Сервис обновлений недоступен");
         record(2, error);
-        if (manualCheck)
+        if (manualCheck && !settingsCheck)
             tell(error);
+        settingsCheck = false;
     }
+}
+void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool unsaved) {
+    if (page < 0 && !manualCheck && postponeUpdate())
+        return;
+    wxDialog d(parent, wxID_ANY, T("Update available", "Доступно обновление"), wxDefaultPosition,
+               FromDIP(wxSize(480, 420)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    label(&d, row(z),
+          "Quota Desktop   " + W(info.version) + wxString::Format("     %.2f MB", info.size / 1000000.),
+          true, 1);
+    label(&d, row(z), T("Changes since v", "Изменения с версии v") + W(QUOTA_VERSION), false, 1);
+    z->Add(new wxTextCtrl(&d, wxID_ANY, W(info.notes), wxDefaultPosition, wxDefaultSize,
+                          wxTE_MULTILINE | wxTE_READONLY),
+           1, wxALL | wxEXPAND, 10);
+    auto suppress = check(&d, row(z), T("Don't show again", "Не показывать снова"), prefs.hideUpdateDialog);
+    suppress->SetToolTip(T("Keep scheduled checks and show updates only in the main window.",
+                           "Сохранить проверки по расписанию и показывать обновления только на главном окне."));
+    auto r = row(z);
+    auto received = std::make_shared<std::atomic_uint64_t>(0);
+    auto cancelled = std::make_shared<std::atomic_bool>(false);
+    auto downloadBar = new wxGauge(&d, wxID_ANY, 100);
+    z->Insert(z->GetItemCount() - 1, downloadBar, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
+    downloadBar->Hide();
+    auto status = label(&d, r, "", false, 1);
+    status->Hide();
+    wxTimer progress(&d);
+    auto renderProgress = [&] {
+        auto bytes = received->load();
+        downloadBar->SetValue(int(bytes * 100 / info.size));
+        status->SetLabel(downloadStatus(bytes, info.size, ru));
+    };
+    d.Bind(wxEVT_TIMER, [&](wxTimerEvent&) {
+        renderProgress();
+        if (downloading.wait_for(0s) == std::future_status::ready) {
+            progress.Stop();
+            d.EndModal(wxID_OK);
+        }
+    }, progress.GetId());
+    auto later = button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); });
+    later->SetDefault();
+    wxButton* start = nullptr;
+    start = button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] {
+        if (closing || downloading.valid())
+            return;
+        if (unsaved &&
+            wxMessageBox(T("Restarting will discard unsaved settings. Continue?",
+                           "При перезапуске несохранённые настройки будут потеряны. Продолжить?"),
+                         d.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &d) != wxYES)
+            return;
+        if (!ready() || postponeUpdate()) {
+            wxMessageBox(T("Try again after the session check", "Повторите после проверки сессии"),
+                         "Quota Desktop", wxOK | wxICON_INFORMATION, &d);
+            return;
+        }
+        try {
+            downloading = std::async(std::launch::async, [v = info, received, cancelled] {
+                return PrepareUpdate(v, [received, cancelled](auto n) {
+                    if (cancelled->load())
+                        throw std::runtime_error("Download cancelled");
+                    received->store(n);
+                });
+            });
+        } catch (...) {
+            d.EndModal(wxID_ABORT);
+            return;
+        }
+        restartPage = page;
+        restartVersion = info.version;
+        start->Hide();
+        later->SetLabel(T("Restart in background", "В фоне с перезапуском"));
+        later->SetMinSize(later->GetBestSize());
+        later->SetFocus();
+        d.SetTitle(T("Downloading update", "Загрузка обновления"));
+        record(0, d.GetTitle());
+        downloadBar->Show();
+        status->Show();
+        renderProgress();
+        d.Layout();
+        if (!progress.Start(100))
+            d.EndModal(wxID_CANCEL);
+    }, 1);
+    d.SetMinSize(d.FromDIP(wxSize(460, 250)));
+    const int choice = d.ShowModal();
+    progress.Stop();
+    if (prefs.hideUpdateDialog != suppress->GetValue()) {
+        prefs.hideUpdateDialog = suppress->GetValue();
+        save();
+    }
+    showUpdateStatus();
+    if (choice == wxID_ABORT)
+        tell(T("Cannot start download", "Не удалось начать загрузку"));
+    if (downloading.valid() && choice != wxID_OK && choice != wxID_NO) {
+        cancelled->store(true);
+        discardUpdate = true;
+    }
+    refreshView();
 }
 } // namespace quota

@@ -1,5 +1,6 @@
 #include "ui.h"
 #include <dwmapi.h>
+#include <cmath>
 #include <wx/snglinst.h>
 #include <wx/modalhook.h>
 namespace quota {
@@ -73,7 +74,7 @@ wxMenu* Tray::CreatePopupMenu() {
     item(f.T("Exit", "Завершить"), [&f] { f.quit(); });
     return m;
 }
-Frame::Frame(Preferences p, bool demoMode, bool test)
+Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     : wxFrame(nullptr, wxID_ANY, wxString("Quota Desktop v" QUOTA_VERSION) + (demoMode ? " [DEMO]" : ""),
               wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_STYLE & ~(wxRESIZE_BORDER | wxMAXIMIZE_BOX)),
       prefs(std::move(p)), demo(demoMode), testing(test) {
@@ -86,8 +87,24 @@ Frame::Frame(Preferences p, bool demoMode, bool test)
         ToggleWindowStyle(wxSTAY_ON_TOP);
     if (!testing)
         tray = std::make_unique<Tray>(*this);
+    const bool resume = afterUpdate && prefs.resumeVersion == QUOTA_VERSION &&
+                        prefs.resumeTab >= 0 && prefs.resumeTab < 5;
+    const auto tab = prefs.resumeTab;
+    const auto settings = prefs.resumeSettings;
+    const bool compact = prefs.compact;
+    prefs.resumeVersion.clear();
+    prefs.resumeTab = prefs.resumeSettings = -1;
     build();
     loadProfile(false);
+    if (resume) {
+        prefs.compact = compact;
+        book->SetSelection(tab);
+        position();
+        if (settings >= 0 && settings < 3) {
+            pendingSettings = settings;
+            CallAfter([this] { reopenSettings(); });
+        }
+    }
     scanNetwork(true);
     record(0, T("Application started", "Приложение запущено"));
     if (!demo && prefs.startup && !setStartup(true))
@@ -130,7 +147,7 @@ Frame::Frame(Preferences p, bool demoMode, bool test)
     });
     if (!testing) {
         timer.Start(250);
-        const bool startMinimized = prefs.startHidden && book->GetSelection() != 3;
+        const bool startMinimized = !resume && prefs.startHidden && book->GetSelection() != 3;
         if (!startMinimized || !prefs.minimizeToTray || !tray->IsIconInstalled()) {
             Show();
             if (startMinimized)
@@ -238,6 +255,30 @@ void Frame::selfTest() {
     check(quotaCountdown(86401, true) == W("1 дн. 00:00:01"));
     check(quotaCountdown(235 * 3600 + 34 * 60 + 15, true) == W("9 дн. 19:34:15"));
     check(quotaCountdown(172800, false) == "2d 00:00:00");
+    {
+        struct ResumeHook final : wxModalDialogHook {
+            int page = -1;
+            int Enter(wxDialog* dialog) override {
+                if (auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook))
+                    page = tabs->GetSelection();
+                return wxID_CANCEL;
+            }
+        } hook;
+        hook.Register();
+        auto saved = prefs;
+        saved.resumeVersion = QUOTA_VERSION;
+        saved.resumeTab = 4;
+        saved.resumeSettings = 2;
+        saved.compact = true;
+        auto reopened = std::make_unique<Frame>(saved, true, true, true);
+        wxYieldIfNeeded();
+        check(reopened->book->GetSelection() == 4 && reopened->prefs.compact && hook.page == 2);
+        check(reopened->prefs.resumeVersion.empty() && reopened->prefs.resumeSettings == -1);
+        hook.page = -1;
+        auto normal = std::make_unique<Frame>(saved, true, true);
+        wxYieldIfNeeded();
+        check(normal->book->GetSelection() != 4 && hook.page == -1);
+    }
     for (int lang : {1, 2}) {
         prefs.language = lang;
         build();
@@ -251,7 +292,9 @@ void Frame::selfTest() {
                     if (!tabs || tabs->GetPageCount() != (step == 2 ? 3u : 4u))
                         return wxID_CANCEL;
                     if (step == 2) {
-                        ++step;
+                        for (auto child : tabs->GetPage(0)->GetChildren())
+                            if (auto action = wxDynamicCast(child, wxButton); action && action->IsShown() && !action->IsEnabled())
+                                ++step; // No network checks in demo mode.
                         return wxID_CANCEL;
                     }
                     for (auto child : tabs->GetPage(3)->GetChildren())
@@ -335,6 +378,55 @@ void Frame::selfTest() {
             prefs = saved;
             loadProfile();
         }
+        {
+            struct CheckNowHook final : wxModalDialogHook {
+                bool stayedOpen = false;
+                int Enter(wxDialog* dialog) override {
+                    auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                    if (!tabs)
+                        return wxID_CANCEL;
+                    for (auto child : tabs->GetPage(0)->GetChildren()) {
+                        auto action = wxDynamicCast(child, wxButton);
+                        if (!action || !action->IsShown() || !action->IsEnabled())
+                            continue;
+                        dialog->CallAfter([this, action, dialog] {
+                            wxCommandEvent click(wxEVT_BUTTON, action->GetId());
+                            click.SetEventObject(action);
+                            action->GetEventHandler()->ProcessEvent(click);
+                            stayedOpen = dialog->IsModal();
+                            if (stayedOpen)
+                                dialog->EndModal(wxID_CANCEL);
+                        });
+                        return wxID_NONE;
+                    }
+                    return wxID_CANCEL;
+                }
+            } hook;
+            hook.Register();
+            auto options = prefs;
+            options.frequency = 0;
+            options.hideUpdateDialog = true;
+            SettingsUpdates controls;
+            bool clicked = false;
+            controls.check = [&](bool start) {
+                clicked = start;
+                return W("Up to date");
+            };
+            check(!editOptions(this, options, ru, controls, 0) && clicked && hook.stayedOpen);
+            int offers = 0;
+            controls.offer = [&](wxWindow* parent, const UpdateInfo& info, int page, bool unsaved) {
+                if (parent->IsShown() && info.version == "9.0.0.1" && page == 0 && !unsaved)
+                    ++offers;
+                return false; // Later
+            };
+            controls.check = [&](bool) {
+                controls.available.emplace().version = "9.0.0.1";
+                return W("Available  v9.0.0.1");
+            };
+            hook.stayedOpen = false;
+            check(!editOptions(this, options, ru, controls, 0) && offers == 1 && hook.stayedOpen);
+            check(options.frequency == 0 && options.hideUpdateDialog);
+        }
         // Opening Usage while another request is running must queue a single refresh.
         book->SetSelection(0);
         pending = Action::Tick;
@@ -366,11 +458,13 @@ void Frame::selfTest() {
         if (wxGetenv("QUOTA_UI_CAPTURE")) {
             if (lang == 1)
                 wxInitAllImageHandlers();
-            auto capturePage = [&](const char* file) {
-                Layout();
-                root->Layout();
-                RedrawWindow(HWND(GetHandle()), nullptr, nullptr,
-                             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            auto capturePage = [&](const char* file, bool repaint = true) {
+                if (repaint) {
+                    Layout();
+                    root->Layout();
+                    RedrawWindow(HWND(GetHandle()), nullptr, nullptr,
+                                 RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                }
                 wxYieldIfNeeded();
                 wxMilliSleep(220);
                 wxBitmap bitmap(GetSize());
@@ -381,15 +475,38 @@ void Frame::selfTest() {
                 const auto hwnd = HWND(GetHandle());
                 check(GetWindowRect(hwnd, &window) &&
                       SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))));
-                const wxRect visible(frame.left - window.left, frame.top - window.top,
-                                     frame.right - frame.left, frame.bottom - frame.top);
+                // The compositor's side and bottom borders are black placeholders
+                // in PrintWindow. Keep the caption and the exact client width.
+                POINT origin{};
+                RECT client{};
+                check(::ClientToScreen(hwnd, &origin) && ::GetClientRect(hwnd, &client));
+                const wxRect visible(origin.x - window.left, frame.top - window.top,
+                                     client.right, origin.y + client.bottom - frame.top);
                 check(wxRect(GetSize()).Contains(visible) && !visible.IsEmpty());
-                check(bitmap.GetSubBitmap(visible).SaveFile(W(file) + (lang == 1 ? "-en.png" : "-ru.png"),
-                                                            wxBITMAP_TYPE_PNG));
+                // PrintWindow returns the rectangular backing surface before DWM clips
+                // the Windows 11 frame. Supply the corner coverage in the PNG alpha.
+                auto shot = bitmap.GetSubBitmap(visible).ConvertToImage();
+                if (shot.HasAlpha())
+                    shot.ClearAlpha();
+                shot.InitAlpha();
+                const int radius = FromDIP(8);
+                for (int y = 0; y < radius; ++y) {
+                    for (int x = 0; x < radius; ++x) {
+                        const double distance = std::hypot(radius - x - 0.5, radius - y - 0.5);
+                        const auto alpha = static_cast<unsigned char>(
+                            std::lround(255 * std::clamp(radius + 0.5 - distance, 0., 1.)));
+                        for (int col : {x, shot.GetWidth() - 1 - x})
+                            for (int row : {y, shot.GetHeight() - 1 - y})
+                                shot.SetAlpha(col, row, alpha);
+                    }
+                }
+                check(shot.SaveFile(W(file) + (lang == 1 ? "-en.png" : "-ru.png"), wxBITMAP_TYPE_PNG));
             };
             CentreOnScreen();
             ShowWithoutActivating();
             capturePage("internet");
+            book->ChangeSelection(1);
+            capturePage("devices");
             book->ChangeSelection(2);
             capturePage("usage");
             book->ChangeSelection(3);
@@ -403,6 +520,9 @@ void Frame::selfTest() {
             showUpdateStatus();
             position(true);
             capturePage("update-panel");
+            toggle();
+            capturePage("update-full", false);
+            toggle();
             prefs.availableVersion.clear();
             showUpdateStatus();
             Hide();
@@ -492,6 +612,7 @@ void Frame::selfTest() {
         profile().encrypted = "mock";
     }
 }
+#ifndef QUOTA_GUI_UPGRADE_TEST
 class App final : public wxApp {
     std::unique_ptr<wxSingleInstanceChecker> instance;
     std::optional<int> code;
@@ -554,7 +675,7 @@ public:
                 delete f;
                 code = 0;
             } else
-                SetTopWindow(new Frame(std::move(p), demo, false));
+                SetTopWindow(new Frame(std::move(p), demo, false, argc == 4 && args[1] == L"--quota-update-cleanup"));
         } catch (...) {
             if (!test)
                 wxMessageBox("Could not load Quota Desktop. Check %LOCALAPPDATA%\\QuotaDesktop\\settings.json.",
@@ -569,5 +690,8 @@ public:
         return wxApp::OnRun();
     }
 };
+#endif
 } // namespace quota
+#ifndef QUOTA_GUI_UPGRADE_TEST
 wxIMPLEMENT_APP(quota::App);
+#endif

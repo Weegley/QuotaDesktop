@@ -1,37 +1,22 @@
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/../scripts/changelog.ps1"
-$source = @"
-## v1.2.3
-
-### What's new
-
-- Current change
-
-### Что нового
-
-- Изменение
-
-## v1.2.2
-
-### What's new
-
-- Previous change
-
-### Что нового
-
-- Предыдущее изменение
-"@
+$source = "## v1.2.3`n`n### What's new`n`n- One`n`n### Что нового`n`n- Один`n"
 $first = Get-QuotaChangelog $source '1.2.3.9'
-$next = Get-QuotaChangelog $first.Changelog '1.2.3.11'
-$again = Get-QuotaChangelog $next.Changelog '1.2.3.9'
-if ($next.Notes -cne $first.Notes -or $next.Notes -match 'Previous|https:|Предыдущее' -or
-    !$next.Notes.Contains('Изменение') -or !$next.Notes.Contains('Current change') -or
-    $next.Changelog -cne $again.Changelog -or $next.Changelog.IndexOf('[v1.2.3.11]') -ge $next.Changelog.IndexOf('[v1.2.3.9]') -or
-    !$next.Changelog.Contains('Предыдущее изменение')) { throw 'Unexpected release notes or history' }
+if (!$first.Notes.StartsWith('## v1.2.3.9') -or !$first.Changelog.Contains('> [v1.2.3.9]')) { throw 'First release failed' }
+$new = $source.Replace('- One','- Two').Replace('- Один','- Два') + "`n" + $first.Changelog
+$second = Get-QuotaChangelog $new '1.2.3.11'
+if ($second.Changelog.IndexOf('## v1.2.3.11') -ge $second.Changelog.IndexOf('## v1.2.3.9')) { throw 'Order failed' }
+$retry = Get-QuotaChangelog $second.Changelog '1.2.3.9' $first.Notes
+if ($retry.Changelog -cne $second.Changelog) { throw 'Retry failed' }
+$preserved = Get-QuotaChangelog $new '1.2.3.10' ($first.Notes.Replace('v1.2.3.9','v1.2.3.10'))
+if (!$preserved.Changelog.Contains('- Two') -or !$preserved.Changelog.Contains('## v1.2.3.10')) { throw 'New pending notes lost' }
+try { Get-QuotaChangelog $second.Changelog.Replace('- One','- Changed') '1.2.3.9' $first.Notes; throw 'Conflict accepted' } catch { if ($_.Exception.Message -eq 'Conflict accepted') { throw } }
+Write-Host 'Release sections, ordering, retries and pending preservation passed'
 foreach ($invalid in @($source.Replace('## v1.2.3','## v1.2.4'), $source.Replace('### Что нового','### Website'),
-                         $source.Replace('- Изменение',''), $source.Replace('## v1.2.2','## v1.2.3'))) {
+                         $source.Replace('- Один',''), ($source + $source))) {
     $rejected = $false
     try { $null = Get-QuotaChangelog $invalid '1.2.3.9' } catch { $rejected = $true }
     if (!$rejected) { throw 'Invalid notes accepted' }
 }
-Write-Host 'Release sections, localization, history order and idempotence passed'
+if ($second.Notes.Contains('- One') -or $second.Notes.Contains('https:') -or
+    !$second.Notes.Contains('- Два') -or !$second.Notes.Contains('- Two')) {throw 'Wrong build notes'}

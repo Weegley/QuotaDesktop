@@ -214,7 +214,8 @@ std::wstring RedirectLocation(HINTERNET request) {
     return result;
 }
 
-std::string Download(std::wstring url, std::size_t limit, bool api, const DownloadProgress& progress = {}) {
+std::string Download(std::wstring url, std::size_t limit, bool api, const DownloadProgress& progress = {},
+                     bool rawFile = false) {
     InternetHandle session(WinHttpOpen(L"QuotaDesktop", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session)
@@ -245,7 +246,8 @@ std::string Download(std::wstring url, std::size_t limit, bool api, const Downlo
         DWORD disabled = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
         if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
             WindowsError("Cannot isolate update request");
-        const wchar_t* headers = api ? L"Accept: application/vnd.github+json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
+        const wchar_t* headers = rawFile ? L"Accept: application/vnd.github.raw+json\r\n"
+                                 : api ? L"Accept: application/vnd.github+json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
         if (!WinHttpSendRequest(request.get(), headers, api ? static_cast<DWORD>(-1) : 0, WINHTTP_NO_REQUEST_DATA,
                                 0, 0, 0) ||
             !WinHttpReceiveResponse(request.get(), nullptr))
@@ -291,10 +293,15 @@ bool JsonTrue(const Json& object, const char* key) {
 }
 
 Json GithubJson(std::string_view repo, std::string_view path) {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    (void)repo;
+    auto value = Json::parse(std::ifstream(path == "/latest" ? "latest.json" : "history.json"), nullptr, false);
+#else
     auto value = Json::parse(
         Download(Widen("https://api.github.com/repos/" + std::string(repo) + "/releases" + std::string(path)),
                  metadataLimit, true),
         nullptr, false);
+#endif
     if (value.is_discarded())
         throw std::runtime_error("Invalid GitHub release metadata");
     return value;
@@ -380,6 +387,56 @@ std::string FormatNotes(std::string_view notes, std::set<std::string>& seen) {
 
 using ReleaseHistory = std::map<Version, std::string>;
 
+// Read the immutable file at the release tag, not a work-in-progress section on main.
+// The tag precedes the bot commit, so the latest notes come from the release itself.
+ReleaseHistory TaggedHistory(std::string_view text, const Version& installed, const Version& published) {
+    ReleaseHistory history;
+    bool numbered = false;
+    while (text.starts_with("## v")) {
+        const auto end = text.find_first_of("\r\n");
+        if (end == text.npos)
+            break;
+        const auto next = text.find("\n## v", end);
+        const auto heading = text.substr(3, end - 3);
+        auto version = ParseVersion(heading);
+        const auto section = text.substr(0, next);
+        if (version) {
+            numbered = true;
+        } else if (section.find("\n> [v") != text.npos) {
+            // Older tags grouped several build links under a single heading.
+            // Leave those to the API, but retain the pre-GitHub history below.
+            numbered = true;
+        } else if (numbered) {
+            // Early local versions predate release tags. Only include historical
+            // sections below the numbered releases, never the pending header.
+            auto legacy = ParseVersion(std::string(heading) + ".0");
+            if (legacy && *legacy < Version{1, 0, 12, 0})
+                version = legacy;
+        }
+        if (version && *version >= installed && *version < published) {
+            if (section.find("### What's new") == text.npos || section.find("### Что нового") == text.npos ||
+                !history.emplace(*version, section).second)
+                return {};
+        }
+        if (next == text.npos)
+            break;
+        text.remove_prefix(next + 1);
+    }
+    return history;
+}
+
+std::string TaggedChangelog(std::string_view repository, const Version& published) {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    (void)repository;
+    (void)published;
+    std::ifstream input("history.md", std::ios::binary);
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+#else
+    return Download(Widen("https://api.github.com/repos/" + std::string(repository) +
+                          "/contents/CHANGELOG.md?ref=v" + VersionText(published)), metadataLimit, true, {}, true);
+#endif
+}
+
 std::string ChangesSince(const ReleaseHistory& history, const Version& installed, bool russian) {
     // Seed the set with already-installed bullets. A cumulative change belongs
     // to the first build that shipped it, including within one base version.
@@ -390,14 +447,24 @@ std::string ChangesSince(const ReleaseHistory& history, const Version& installed
         if (previous && !std::equal(previous->begin(), previous->begin() + 3, version.begin()))
             seen.clear();
         previous = version;
-        auto body = FormatNotes(LocalizedNotes(notes, russian), seen);
-        if (version > installed && !body.empty())
-            sections.push_back("v" + VersionText(version) + "\n" + body);
+        const auto localized = LocalizedNotes(notes, russian);
+        auto body = FormatNotes(localized, seen);
+        if (version <= installed)
+            continue;
+        if (body.empty()) {
+            std::set<std::string> empty;
+            if (FormatNotes(localized, empty).empty())
+                body = russian ? "Описание выпуска отсутствует." : "No release notes provided.";
+            else
+                body = russian ? "Описание повторяет предыдущие сборки." : "Notes repeat earlier builds.";
+        }
+        auto number = VersionText(version);
+        if (version < Version{1, 0, 12, 0} && version[3] == 0)
+            number.resize(number.size() - 2); // Historical three-part version.
+        sections.push_back("v" + number + "\n" + body);
     }
     std::string result;
     for (auto it = sections.rbegin(); it != sections.rend(); ++it) {
-        if (result.size() + it->size() + 2 > 256 * 1024)
-            break;
         if (!result.empty())
             result += "\n\n";
         result += *it;
@@ -410,10 +477,15 @@ std::string ChangesSince(const ReleaseHistory& history, const Version& installed
 
 template <class FetchPage>
 std::string ReleaseNotes(const Json& latest, const Version& installed, const Version& published, bool russian,
-                         FetchPage fetchPage) {
-    ReleaseHistory history{{published, JsonText(latest, "body")}};
+                         FetchPage fetchPage, ReleaseHistory history = {}) {
+    history[published] = JsonText(latest, "body");
     try {
-        for (unsigned page = 1; page <= 6; ++page) {
+        // Releases may be published out of version order and local builds
+        // have no matching tag. Only a short page establishes the end.
+        std::size_t bytes = 0;
+        for (unsigned page = 1; ; ++page) {
+            if (page > 50)
+                throw std::runtime_error("Release history page limit");
             const auto list = fetchPage(page);
             if (!list.is_array())
                 throw std::runtime_error("Invalid GitHub release list");
@@ -421,18 +493,22 @@ std::string ReleaseNotes(const Json& latest, const Version& installed, const Ver
                 if (JsonTrue(item, "draft") || JsonTrue(item, "prerelease"))
                     continue;
                 auto version = ParseVersion(JsonText(item, "tag_name"));
-                if (version && *version < published)
-                    history.try_emplace(*version, JsonText(item, "body"));
+                if (!version || *version < installed || *version >= published || history.contains(*version))
+                    continue;
+                auto body = JsonText(item, "body");
+                bytes += body.size();
+                if (bytes > 8 * 1024 * 1024)
+                    throw std::runtime_error("Release history size limit");
+                history.emplace(*version, std::move(body));
             }
-            if (history.contains(installed) || list.size() < 25)
+            if (list.size() < 25)
                 break;
         }
     } catch (const std::runtime_error&) {
         // History is optional. Never replace the verified latest metadata with
         // fields from the release list or suppress an otherwise valid update.
-        history.erase(history.begin(), history.find(published));
-        const auto partial = russian ? "Не удалось загрузить историю. Показан только последний выпуск.\n\n"
-                                     : "History unavailable. Showing only the latest release.\n\n";
+        const auto partial = russian ? "Не удалось загрузить всю историю. Показаны доступные выпуски.\n\n"
+                                     : "Incomplete release history. Showing available releases.\n\n";
         return partial + ChangesSince(history, installed, russian);
     }
     return ChangesSince(history, installed, russian);
@@ -559,8 +635,16 @@ void RemoveWorkspace(const fs::path& folder) noexcept {
         if (!SafeWorkspace(folder))
             return;
         std::error_code error;
-        for (auto name : {packageName, candidateName, helperName})
-            fs::remove(folder / name, error);
+        for (auto name : {packageName, candidateName, helperName}) {
+            // Process exit can precede release of the executable image mapping.
+            const auto file = folder / name;
+            for (int attempt = 0; attempt < 12; ++attempt) {
+                fs::remove(file, error);
+                if (!error || (error.value() != ERROR_SHARING_VIOLATION && error.value() != ERROR_ACCESS_DENIED))
+                    break;
+                Sleep(100);
+            }
+        }
         fs::remove(folder, error);
     } catch (...) {
     }
@@ -818,9 +902,17 @@ std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion, std::s
         return std::nullopt;
     auto result = ReadReleaseAsset(latest, repository, *published);
 
+    ReleaseHistory history;
+    try {
+        history = TaggedHistory(TaggedChangelog(repository, *published), *installed, *published);
+    } catch (const std::runtime_error&) {
+        // Tags created before the numbered changelog may not contain the file.
+    }
+    // A tag can precede the previous workflow's changelog commit. Supplement
+    // its snapshot with stable releases, without replacing authored sections.
     result.notes = ReleaseNotes(latest, *installed, *published, russian, [&](unsigned page) {
         return GithubJson(repository, "?per_page=25&page=" + std::to_string(page));
-    });
+    }, std::move(history));
     return result;
 }
 
@@ -994,7 +1086,7 @@ void RunUpdateSelfTests() {
     require(ReleaseNotes(latest, {1, 2, 1, 5}, published, false, history).ends_with("v1.2.2.8\n• Previous"));
     require(ReleaseNotes({{"body", "- First"}}, installed, published, false, [](unsigned) {
                 return Json::array({{{"tag_name", "v1.2.2.8"}, {"body", "* **First**"}}});
-            }) == "No release notes available for this version.");
+            }) == "v1.2.2.10\nNotes repeat earlier builds.");
     require(ChangesSince({{installed, "- First"},
                           {{1, 2, 3, 11},
                            "## Website\n- Web only\n## v1.2.3\n"
@@ -1003,10 +1095,42 @@ void RunUpdateSelfTests() {
     require(
         ReleaseNotes(latest, installed, published, true,
                      [](unsigned) -> Json { throw std::runtime_error("History unavailable"); }) ==
-        "Не удалось загрузить историю. Показан только последний выпуск.\n\nv1.2.2.10\n• Было\n• Первое\n• Второе");
+        "Не удалось загрузить всю историю. Показаны доступные выпуски.\n\nv1.2.2.10\n• Было\n• Первое\n• Второе");
     require(ReleaseNotes(latest, installed, published, false, [](unsigned) { return Json::object(); }) ==
-            "History unavailable. Showing only the latest release.\n\nv1.2.2.10\n• Previous\n• First\n• Second "
+            "Incomplete release history. Showing available releases.\n\nv1.2.2.10\n• Previous\n• First\n• Second "
             "with code");
+
+    const std::string tagged = "## v1.0.13\n### What's new\n- Pending\n### Что нового\n- Черновик\n"
+        "## v1.0.13.6\n> [v1.0.13.6](url)\n### What's new\n- Six\n### Что нового\n- Шесть\n"
+        "## v1.0.13.5\n### What's new\n- Five\n### Что нового\n- Пять\n";
+    auto numbered = TaggedHistory(tagged, {1, 0, 13, 5}, {1, 0, 13, 7});
+    require(ChangesSince(numbered, {1, 0, 13, 5}, true) == "v1.0.13.6\n• Шесть");
+    require(ChangesSince(numbered, {1, 0, 13, 5}, false) == "v1.0.13.6\n• Six");
+    require(TaggedHistory("## v1.0.13\n> [v1.0.13.5](url)\n", installed, published).empty());
+    require(ReleaseNotes(latest, installed, published, false, history, {{installed, "- Previous"}}) ==
+            "v1.2.2.10\n• Second with code\n\nv1.2.2.9\n• First");
+    auto legacy = TaggedHistory("## v1.0.12\n> [v1.0.12.2](url)\n## v1.0.11\n"
+                                "### What's new\n- Old\n### Что нового\n- Старое\n",
+                                {1, 0, 10, 0}, {1, 0, 13, 3});
+    require(ChangesSince(legacy, {1, 0, 10, 0}, false) == "v1.0.11\n• Old");
+    auto manyPages = [&](unsigned page) {
+        if (page == 8)
+            return Json::array({{{"tag_name", "v1.2.2.9"}, {"body", "- First"}}});
+        auto list = Json::array();
+        list.push_back({{"tag_name", "v1.2.2.8"}, {"body", "- Previous"}});
+        while (list.size() < 25)
+            list.push_back({{"tag_name", "v1.0.0.1"}});
+        return list;
+    };
+    require(ReleaseNotes(latest, installed, published, false, manyPages) ==
+            "v1.2.2.10\n• Second with code\n\nv1.2.2.9\n• First");
+    auto partial = ReleaseNotes(latest, {1, 2, 2, 0}, published, false, [&](unsigned page) {
+        if (page > 1)
+            throw std::runtime_error("Offline");
+        return manyPages(page);
+    });
+    require(partial.starts_with("Incomplete release history") && partial.ends_with("v1.2.2.8\n• Previous"));
+    require(ChangesSince({{published, ""}}, installed, true) == "v1.2.2.10\nОписание выпуска отсутствует.");
 
     Workspace workspace{CreateWorkspace()};
     auto archive = workspace.path / packageName;

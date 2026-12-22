@@ -37,8 +37,9 @@ target_compile_options(quota_core PUBLIC /utf-8 /permissive- /Zc:__cplusplus /W4
 target_compile_definitions(quota_core PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00 WINVER=0x0A00)
 add_library(saved_wifi STATIC src/wifi_profiles.cpp)
 target_link_libraries(saved_wifi PUBLIC quota_core wlanapi ole32 shlwapi xmllite)
-add_executable(QuotaDesktop WIN32 src/main.cpp src/options.cpp src/hire.cpp src/view.cpp src/display.cpp src/actions.cpp src/session.cpp src/settings.cpp src/platform.cpp src/update.cpp
-  "${CMAKE_CURRENT_BINARY_DIR}/version.rc" src/app.rc)
+set(QUOTA_GUI_SOURCES src/main.cpp src/options.cpp src/hire.cpp src/view.cpp src/display.cpp src/actions.cpp
+  src/session.cpp src/settings.cpp src/platform.cpp src/update.cpp src/app.rc)
+add_executable(QuotaDesktop WIN32 ${QUOTA_GUI_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/version.rc")
 set_target_properties(QuotaDesktop PROPERTIES OUTPUT_NAME "Quota Desktop")
 target_compile_definitions(QuotaDesktop PRIVATE QUOTA_VERSION="${QUOTA_VERSION}" wxNO_MANIFEST _CRT_SECURE_NO_WARNINGS wxDEBUG_LEVEL=0)
 set_property(SOURCE src/app.rc APPEND PROPERTY OBJECT_DEPENDS
@@ -86,4 +87,25 @@ if(BUILD_TESTING)
  add_test(NAME upgrade_junction COMMAND pwsh -NoProfile -File "${CMAKE_SOURCE_DIR}/tests/update_test.ps1"
    -Old $<TARGET_FILE:fixture10> -Next $<TARGET_FILE:fixture11> -ViaJunction)
  set_tests_properties(upgrade upgrade_junction PROPERTIES TIMEOUT 90)
+endif()
+
+# Deliberately separate from release builds and from the real user profile.
+if(BUILD_TESTING AND QUOTA_GUI_UPGRADE_TESTS)
+ function(add_gui_upgrade_fixture revision)
+   set(QUOTA_VERSION "1.0.0.${revision}")
+   string(REPLACE "." "," QUOTA_VERSION_COMMAS "${QUOTA_VERSION}")
+   configure_file(src/version.rc.in gui${revision}.rc @ONLY)
+   add_executable(gui${revision} WIN32 ${QUOTA_GUI_SOURCES} tests/gui_upgrade.cpp
+     "${CMAKE_CURRENT_BINARY_DIR}/gui${revision}.rc")
+   get_target_property(libs QuotaDesktop LINK_LIBRARIES)
+   target_link_libraries(gui${revision} PRIVATE ${libs})
+   target_link_options(gui${revision} PRIVATE /OPT:REF /OPT:ICF /MANIFEST:NO)
+   target_compile_definitions(gui${revision} PRIVATE QUOTA_VERSION="${QUOTA_VERSION}" wxNO_MANIFEST
+     _CRT_SECURE_NO_WARNINGS wxDEBUG_LEVEL=0 QUOTA_GUI_UPGRADE_TEST QUOTA_UPDATE_FIXTURE)
+ endfunction()
+ add_gui_upgrade_fixture(10)
+ add_gui_upgrade_fixture(13)
+ add_test(NAME gui_upgrade COMMAND pwsh -NoProfile -File "${CMAKE_SOURCE_DIR}/tests/gui_upgrade.ps1"
+   -Old $<TARGET_FILE:gui10> -Next $<TARGET_FILE:gui13>)
+ set_tests_properties(gui_upgrade PROPERTIES TIMEOUT 90)
 endif()

@@ -383,7 +383,7 @@ void Frame::profileDialog(ProfileAction action) {
     }
 }
 
-bool editOptions(wxWindow* parent, Preferences& p, bool russian) {
+bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates& update, int page) {
     const auto t = [russian](const char* en, const char* ru) { return wxString::FromUTF8(russian ? ru : en); };
 
     wxDialog dialog(parent, wxID_ANY, t("General settings", "Общие настройки"), wxDefaultPosition, wxDefaultSize,
@@ -406,6 +406,20 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian) {
                                     : p.frequency == 7  ? 2
                                     : p.frequency == 30 ? 3
                                                         : 1);
+    auto* updateRow = new wxBoxSizer(wxHORIZONTAL);
+    general->body->Add(updateRow, 0, wxEXPAND | wxBOTTOM, general->gap);
+    auto* result = label(general, updateRow, "", false, 1);
+    if (IsNewerVersion(p.availableVersion, QUOTA_VERSION))
+        result->SetLabel(t("Available  v", "Доступна версия  v") + W(p.availableVersion));
+    else if (p.checked)
+        result->SetLabel(t("Up to date", "Установлена актуальная версия"));
+    auto* install = new wxButton(general, wxID_ANY, t("Update", "Обновить"));
+    updateRow->Add(install, 0, wxRIGHT, general->gap);
+    install->Hide();
+    auto* checkNow = new wxButton(general, wxID_ANY, t("Check now", "Проверить сейчас"));
+    checkNow->Enable(bool(update.check));
+    updateRow->Add(checkNow);
+    wxTimer poll(&dialog);
     general->body->AddSpacer(general->gap);
     auto* startup =
         general->check(t("Start when I sign in to Windows", "Запускать при входе в Windows"), p.startup);
@@ -498,6 +512,42 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian) {
     dialog.SetSize(size);
     dialog.CentreOnParent();
 
+    auto snapshot = [&] {
+        std::vector<int> values{language->GetSelection(), units->GetSelection(), updates->GetSelection(),
+                                startup->GetValue(), hidden->GetValue(), minimizeToTray->GetValue(),
+                                closeToTray->GetValue(), logfile->GetValue(), autoProfile->GetValue(),
+                                icon->GetSelection(), notify->GetValue()};
+        for (auto* box : notices)
+            values.push_back(box->GetValue());
+        for (auto* limit : limits)
+            values.push_back(limit->GetValue());
+        for (auto* color : colors)
+            values.push_back(int(color->GetColour().GetRGB()));
+        return values;
+    };
+    const auto initial = snapshot();
+    auto showOffer = [&] {
+        if (update.available && update.offer(&dialog, *update.available, tabs->GetSelection(), snapshot() != initial))
+            dialog.EndModal(wxID_CANCEL);
+    };
+    install->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { showOffer(); });
+    auto checkResult = [&](bool start) {
+        const auto message = update.check(start);
+        const bool pending = message.empty();
+        result->SetLabel(pending ? t("Checking…", "Проверка…") : message);
+        result->SetToolTip(result->GetLabel());
+        install->Show(!pending && update.available.has_value());
+        checkNow->Enable(!pending);
+        general->Layout();
+        if (!pending) {
+            poll.Stop();
+            showOffer();
+        } else if (start)
+            poll.Start(150);
+    };
+    dialog.Bind(wxEVT_TIMER, [&](wxTimerEvent&) { checkResult(false); }, poll.GetId());
+    checkNow->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { checkResult(true); });
+
     ok->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
         if (limits[0]->GetValue() >= limits[1]->GetValue() || limits[1]->GetValue() >= limits[2]->GetValue()) {
             tabs->SetSelection(1);
@@ -532,6 +582,8 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian) {
         p = std::move(next);
         dialog.EndModal(wxID_OK);
     });
+    if (page > 0 && size_t(page) < tabs->GetPageCount())
+        tabs->ChangeSelection(page);
     return dialog.ShowModal() == wxID_OK;
 }
 

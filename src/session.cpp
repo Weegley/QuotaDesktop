@@ -563,6 +563,7 @@ void Frame::poll() {
         }
         dispatchLogout();
         modal = false;
+        reopenSettings();
         updatePoll();
         modal = true;
         if (demo || busy() || closing)
@@ -577,7 +578,7 @@ void Frame::poll() {
         if (t >= scan && IsEnabled())
             scanNetwork(false);
         finishProfileCheck();
-        if (startupCheck || dispatchUsage())
+        if ((pendingSettings >= 0 && IsEnabled()) || startupCheck || dispatchUsage())
             return;
         auto& p = profile();
         if (t >= tick && (!dirty || session) && !p.trusted.empty() && !p.loggedOut &&

@@ -83,7 +83,12 @@ struct Result {
     Snapshot snap;
     std::string ip, remote, reason, network;
 };
-bool editOptions(wxWindow*, Preferences&, bool);
+struct SettingsUpdates {
+    std::function<wxString(bool)> check;
+    std::optional<UpdateInfo> available;
+    std::function<bool(wxWindow*, const UpdateInfo&, int, bool)> offer;
+};
+bool editOptions(wxWindow*, Preferences&, bool russian, SettingsUpdates&, int page);
 void previewHire(wxWindow*, bool);
 class Frame;
 struct Tray : wxTaskBarIcon {
@@ -93,6 +98,9 @@ struct Tray : wxTaskBarIcon {
 };
 class Frame : public wxFrame {
     friend struct Tray;
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    friend class UpgradeTestApp;
+#endif
     Preferences prefs;
     Profile& profile() { return prefs.current(); }
     bool refreshPending = false;
@@ -119,7 +127,7 @@ class Frame : public wxFrame {
     std::optional<Device> logoutIntent;
     wxPanel *root{}, *mini{}, *updatePanel{};
     wxStaticText* updateLabel{};
-    wxButton *checkUpdates{}, *reviewUpdate{};
+    wxButton* reviewUpdate{};
     void showUpdateStatus();
     wxNotebook* book{};
     wxStaticText *headline{}, *detail{}, *footer{}, *address{}, *account{}, *conditions{}, *usage{}, *estimate{},
@@ -185,7 +193,7 @@ class Frame : public wxFrame {
     void record(int level, wxString text);
     void notify(int bit, wxString text);
     void updateTray(wxString title, int percent, wxColour color);
-    void prefsDialog();
+    void prefsDialog(int page = 0);
     void removeData(bool all);
     void testServer(bool login);
     void signOut();
@@ -196,6 +204,13 @@ class Frame : public wxFrame {
     void report();
     void updates(bool manual);
     void updatePoll();
+    std::optional<UpdateInfo> finishUpdateCheck();
+    bool settingsCheck = false, settingsOpen = false;
+    int restartPage = -1, pendingSettings = -1;
+    void reopenSettings();
+    std::string restartVersion;
+    bool postponeUpdate() const;
+    void offerUpdate(wxWindow* parent, const UpdateInfo& info, int page = -1, bool unsaved = false);
     void showAbout();
     void portal(bool webmail);
     void copy(wxString text);
@@ -211,7 +226,7 @@ class Frame : public wxFrame {
     WXLRESULT MSWWindowProc(WXUINT, WXWPARAM, WXLPARAM) override;
 
 public:
-    Frame(Preferences p, bool demoMode, bool test);
+    Frame(Preferences p, bool demoMode, bool test, bool afterUpdate = false);
     void restore();
     void selfTest();
 };

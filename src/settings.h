@@ -28,6 +28,8 @@ struct Preferences {
     bool autoProfile = true;
     bool hideUpdateDialog = false;
     std::string availableVersion;
+    std::string resumeVersion;
+    int resumeTab = -1, resumeSettings = -1;
     bool compact = false, pin = false, startup = false, startHidden = false, minimizeToTray = true,
          closeToTray = false, logFile = false, notify = true;
     int notifications = 0x3f7;

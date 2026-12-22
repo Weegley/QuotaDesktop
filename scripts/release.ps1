@@ -56,7 +56,7 @@ for ($attempt = 1; $attempt -le 3; $attempt++) {
     if ($LASTEXITCODE) { throw 'Cannot read the current changelog' }
     $file = $raw | ConvertFrom-Json
     $text = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($file.content))
-    $updated = (Get-QuotaChangelog $text $version).Changelog
+    $updated = (Get-QuotaChangelog $text $version $notes).Changelog
     if ($updated -ceq $text) { return }
     $body = @{
         message = "Record $tag in CHANGELOG.md [skip ci]"

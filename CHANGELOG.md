@@ -2,17 +2,21 @@
 
 ### What's new
 
-- Check for updates from the bottom of the main window in full or compact mode.
+- The update window lists each stable build since the installed version in the selected language, newest first.
+- Check now in General settings opens release notes when an update is available. Choosing Later keeps settings open and saves the check result.
+- After an update, the app reopens the previous tab and, when applicable, General settings.
 - An available version stays visible with an Update button, even after restarting the app.
-- Choose “Don't show again” to keep scheduled checks without automatic pop-ups. Manual checks still open the offer.
+- Choose “Don't show again” to keep scheduled checks without automatic pop-ups. Use Update to open the offer manually.
 
 ### Что нового
 
-- Проверить обновления можно внизу главного окна в полном и компактном режимах.
+- В окне обновления видны все стабильные сборки после установленной версии на выбранном языке, начиная с самой новой.
+- Если найдена новая версия, «Проверить сейчас» открывает описание обновления. После выбора «Позже» настройки остаются открытыми, результат проверки сохраняется.
+- После обновления программа восстанавливает вкладку и, если обновление запущено из общих настроек, открывает их снова.
 - Если доступна новая версия, панель с её номером и кнопкой «Обновить» остаётся видимой и после перезапуска.
-- Флажок «Не показывать снова» оставляет проверки по расписанию без всплывающих окон. Ручная проверка по-прежнему открывает предложение обновиться.
+- Флажок «Не показывать снова» оставляет проверки по расписанию без всплывающих окон. Кнопка «Обновить» открывает описание выпуска.
 
-## v1.0.13
+## v1.0.13.3
 
 > [v1.0.13.3](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.13.3)
 
@@ -34,7 +38,7 @@
 - Окно обновления показывает изменения с установленной сборки, включая пропущенные релизы. Повторяющиеся пункты выводятся один раз.
 - Если GitHub не вернул всю историю, можно прочитать описание последнего релиза и скачать проверенное обновление.
 
-## v1.0.12
+## v1.0.12.2
 
 > [v1.0.12.2](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.12.2)
 

@@ -21,15 +21,20 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
-                                                thresholds, colors, hideUpdateDialog, availableVersion)
+                                                thresholds, colors, hideUpdateDialog, availableVersion,
+                                                resumeVersion, resumeTab, resumeSettings)
 
 fs::path configPath() {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    return fs::current_path() / L"fixture-settings.json";
+#else
     PWSTR dir = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &dir)))
         throw std::runtime_error("LocalAppData");
     fs::path path(dir);
     CoTaskMemFree(dir);
     return path / L"QuotaDesktop" / L"settings.json";
+#endif
 }
 fs::path logPath() {
     return fs::temp_directory_path() / L"QuotaDesktop" / L"quota.log";
@@ -218,6 +223,9 @@ void settingsTests() {
     check(!legacy.hideUpdateDialog && legacy.availableVersion.empty());
     legacy.hideUpdateDialog = true;
     legacy.availableVersion = "1.2.3.4";
+    legacy.resumeVersion = "1.2.3.4";
+    legacy.resumeTab = 4;
+    legacy.resumeSettings = 2;
     legacy.active = 0;
     saveSettings(legacy, file);
     const auto stored = json::parse(std::ifstream(file));
@@ -226,6 +234,7 @@ void settingsTests() {
         check(profile.contains("warning") && profile.contains("flags") &&
               !profile.at("flags").contains("remember") && !profile.at("flags").contains("autoLogin"));
     auto separate = loadSettings(file);
+    check(separate.resumeVersion == "1.2.3.4" && separate.resumeTab == 4 && separate.resumeSettings == 2);
     check(separate.hideUpdateDialog && separate.availableVersion == "1.2.3.4");
     check(separate.current().warning == 0 && separate.current().flags.afterServer &&
           !separate.current().remember && separate.profiles[1].warning == 42 &&
