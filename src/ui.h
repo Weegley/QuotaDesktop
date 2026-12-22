@@ -196,7 +196,7 @@ class Frame : public wxFrame {
     void renderLog();
     void record(int level, wxString text);
     void notify(int bit, wxString text);
-    void updateTray(wxString title, int percent, wxColour color);
+    void updateTray(wxString title, int percent, wxColour color, const wxString& quota);
     void prefsDialog(int page = 0);
     void removeData(bool all);
     void testServer(bool login);
@@ -225,7 +225,7 @@ class Frame : public wxFrame {
     void scanNetwork(bool initial);
     void simulate(Action a, Device target, bool stop);
     void quit();
-    wxString sizeText(double mb);
+    wxString sizeText(double mb, int gbDecimals = 3);
     wxPanel* quotaBar(wxWindow*, int);
     WXLRESULT MSWWindowProc(WXUINT, WXWPARAM, WXLPARAM) override;
 

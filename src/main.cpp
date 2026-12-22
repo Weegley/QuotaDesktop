@@ -584,6 +584,10 @@ void Frame::selfTest() {
         check(!updatePanel->IsShown() && prefs.availableVersion.empty());
         prefs.hideUpdateDialog = false;
         check(book->GetPageCount() == 5 && devices->GetItemCount() == 2 && days->GetItemCount() == 3);
+        const auto quotaTip = wxString::Format("%.2f MB / %.2f MB", state.limit - state.used, state.limit);
+        check(gauge->GetToolTipText() == quotaTip && smallGauge->GetToolTipText() == quotaTip);
+        check(sizeText(1536, 2) == wxString::Format("%.2f GB", 1.536));
+        check(sizeText(1536) == wxString::Format("%.3f GB", 1.536));
         for (size_t i = 0; i < 5; i++) {
             book->ChangeSelection(i);
             book->GetPage(i)->Layout();

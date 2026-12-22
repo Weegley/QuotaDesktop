@@ -24,11 +24,11 @@ wxPanel* Frame::quotaBar(wxWindow* parent, int height) {
     });
     return w;
 }
-wxString Frame::sizeText(double mb) {
+wxString Frame::sizeText(double mb, int gbDecimals) {
     if (mb < 0)
         return W("—");
     bool gb = prefs.unit == 2 || (!prefs.unit && mb >= 1000);
-    return wxString::Format(gb ? "%.3f GB" : "%.2f MB", gb ? mb / 1000 : mb);
+    return gb ? wxString::Format("%.*f GB", gbDecimals, mb / 1000) : wxString::Format("%.2f MB", mb);
 }
 static wxString bar(double ratio) {
     return wxString(wxUniChar(0x2588), int(std::clamp(ratio, 0., 1.) * 14 + .5));
@@ -157,21 +157,26 @@ void Frame::refreshView() {
                       prefs.thresholds.begin(), prefs.thresholds.end(), [pct](int v) { return pct > v; })]));
     if (!color.IsOk())
         color = wxColour("#008866");
-    wxString left = T("Free quota left   ", "Осталось   ") + sizeText(remain);
-    if (known)
-        left += " / " + sizeText(s.limit) + wxString::Format("    %d%%", pct);
-    if (s.quotaKnown && !s.volumeEnabled)
-        left = T("No volume limit", "Без лимита объёма");
+    auto quotaText = [&](int gbDecimals) {
+        if (s.quotaKnown && !s.volumeEnabled)
+            return T("No volume limit", "Без лимита объёма");
+        wxString text = T("Free quota left   ", "Осталось   ") + sizeText(remain, gbDecimals);
+        if (known)
+            text += " / " + sizeText(s.limit, gbDecimals) + wxString::Format("    %d%%", pct);
+        return text;
+    };
+    const auto left = quotaText(3);
     small->SetLabelText(left);
     usage->SetLabelText(left + (known ? T("    Used  ", "    Расход  ") + sizeText(s.used) : wxString()));
     double fraction = known ? (s.limit > 0 ? std::clamp(remain / s.limit, 0., 1.) : 0) : -1;
     bool repaint = fill != fraction || fillColor != color;
     fill = fraction;
     fillColor = color;
+    const auto quotaTip = known ? wxString::Format("%.2f MB / %.2f MB", remain, s.limit) : W("—");
     for (auto g : {gauge, smallGauge}) {
         if (repaint)
             g->Refresh(false);
-        g->SetToolTip(known ? wxString::Format("%.6f MB / %.6f MB", remain, s.limit) : W("—"));
+        g->SetToolTip(quotaTip);
     }
     reset->SetLabelText(
         T("Quota resets in  ", "Обновление квоты через  ") + quotaCountdown(s.resetSeconds, ru) +
@@ -226,12 +231,11 @@ void Frame::refreshView() {
                    : status;
     footer->SetLabelText(msg + "    " + updated);
     footer->SetToolTip(msg);
-    updateTray(status, pct, color);
+    if (tray)
+        updateTray(status, pct, color, quotaText(2));
 }
-void Frame::updateTray(wxString title, int percent, wxColour color) {
-    if (!tray)
-        return;
-    auto tip = "Quota Desktop\n" + title + "   " + value(state.provider) + "\n" + small->GetLabel() + "\n" +
+void Frame::updateTray(wxString title, int percent, wxColour color, const wxString& quota) {
+    auto tip = "Quota Desktop\n" + title + "   " + value(state.provider) + "\n" + quota + "\n" +
                smallTime->GetLabel();
     if (tip == lastTip)
         return;

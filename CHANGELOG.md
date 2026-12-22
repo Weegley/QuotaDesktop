@@ -1,3 +1,13 @@
+## v1.0.17
+
+### What's new
+
+- Tooltips on the quota bar in both window modes and on the tray icon now show data amounts to two decimal places.
+
+### Что нового
+
+- В подсказках над полосой квоты в обоих режимах окна и над значком в трее объём трафика теперь отображается с двумя знаками после запятой.
+
 ## v1.0.17.8
 
 > [v1.0.17.8](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.8)
