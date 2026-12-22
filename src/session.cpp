@@ -32,8 +32,8 @@ NetworkView currentNetwork(const Preferences& prefs) {
     }
     return view;
 }
-int switchCandidate(const Preferences& prefs, std::vector<Adapter> nets, bool lanFailed) {
-    int candidate = matchNetwork(prefs, nets);
+int switchCandidate(const Preferences& prefs, std::vector<Adapter> nets, bool lanFailed, bool signedIn) {
+    int candidate = matchNetwork(prefs, nets, signedIn);
     if (candidate != prefs.active || !lanFailed)
         return candidate;
     const auto& f = prefs.profiles.at(prefs.active);
@@ -43,7 +43,7 @@ int switchCandidate(const Preferences& prefs, std::vector<Adapter> nets, bool la
     if (wired == nets.end())
         return candidate;
     std::erase_if(nets, [](const Adapter& net) { return !net.wifi; });
-    return matchNetwork(prefs, nets);
+    return matchNetwork(prefs, nets, signedIn);
 }
 } // namespace
 void Frame::save() {
@@ -132,7 +132,7 @@ void Frame::loadProfile(bool manual) {
     requestLogin = false;
     sampleCarrier = 0;
     bindProfileFields();
-    if (dirty || p.trusted.empty() || p.loggedOut || p.encrypted.empty() || !p.automation.autoLogin) {
+    if (dirty || p.trusted.empty() || p.loginBlocked() || p.encrypted.empty() || !p.automation.autoLogin) {
         prefs.compact = false;
         book->ChangeSelection(3);
     } else
@@ -145,7 +145,7 @@ void Frame::loadProfile(bool manual) {
     save();
 }
 void Frame::testServer(bool login) {
-    if (!ready())
+    if (!ready() || (login && state.authenticated))
         return;
     auto server = S(host->GetValue().Trim().Trim(false)), name = S(user->GetValue().Trim().Trim(false));
     auto& p = profile();
@@ -212,7 +212,8 @@ void Frame::testServer(bool login) {
     p.username = name;
     // A failed or cancelled server check leaves the typed password in the form.
     dirty = !demo && p.draft.active;
-    if (!demo)
+    // Probing a known server with unchanged credentials must not persist a lockout.
+    if (!demo && (different || dirty || p.trusted.empty() || p.encrypted.empty()))
         p.loggedOut = true;
     requestLogin = true;
     probeInfo.clear();
@@ -251,7 +252,8 @@ void Frame::run(Action a, Device target, bool stop) {
     r.username = f.username;
     r.trustedShip = f.trusted;
     r.paused = f.paused;
-    r.loggedOut = f.loggedOut;
+    r.pausedSession = f.pausedSession;
+    r.loggedOut = f.loginBlocked();
     r.deviceId = target.id;
     r.deviceIp = target.ip;
     r.disconnectOnLogout = stop;
@@ -264,11 +266,9 @@ void Frame::run(Action a, Device target, bool stop) {
         r.password = secret;
         r.newPassword = nextSecret;
     }
-    if (a == Action::Logout || a == Action::Disconnect || (a == Action::DisconnectDevice && target.ip == ip)) {
+    if (a == Action::Disconnect || (a == Action::DisconnectDevice && target.ip == ip)) {
         f.paused = true;
-        if (a == Action::Logout)
-            f.loggedOut = true;
-        save();
+        f.pausedSession = r.deviceId;
     }
     pending = a;
     job = std::async(std::launch::async, [ctx = session, f, r = std::move(r)]() mutable {
@@ -395,6 +395,7 @@ void Frame::apply(Result result) {
                 }
                 p.trusted = s.shipKey;
                 p.network = result.network;
+                p.loggedOut = true; // Verify the new binding before enabling automatic sign-in.
                 save();
             }
             run(Action::Login);
@@ -404,6 +405,7 @@ void Frame::apply(Result result) {
     }
     if (a == Action::Login || a == Action::ChangePassword) {
         if ((a == Action::Login && s.authenticated) || s.passwordChanged) {
+            p.manualLogout = false;
             p.draft = {};
             draftDue = {};
             dirty = false;
@@ -424,10 +426,12 @@ void Frame::apply(Result result) {
         save();
     }
     if (a == Action::Login && !s.authenticated)
-        s.loggedOut = true;
-    if ((s.paused != p.paused || s.loggedOut != p.loggedOut) && a != Action::Probe) {
-        if (a != Action::Tick)
-            p.paused = s.paused;
+        s.loggedOut = s.loggedOut || p.loggedOut;
+    if (a != Action::Probe && p.paused && !s.paused) {
+        p.paused = false;
+        p.pausedSession = 0;
+    }
+    if (s.loggedOut != p.loggedOut && a != Action::Probe) {
         p.loggedOut = s.loggedOut;
         save();
     }
@@ -494,10 +498,10 @@ void Frame::scanNetwork(bool initial) {
         nextProfileProbe = {};
         networkKey = std::move(view.key);
     }
-    if (manualProfile || profileCheck.valid() || Clock::now() < nextProfileProbe ||
-        (!initial && profile().trusted.empty()))
+    if (manualProfile || profileCheck.valid() || Clock::now() < nextProfileProbe)
         return;
-    int candidate = switchCandidate(prefs, std::move(view.nets), !initial && session && !state.reachable);
+    int candidate = switchCandidate(prefs, std::move(view.nets), !initial && session && !state.reachable,
+                                    state.authenticated);
     if (candidate < 0 || candidate == prefs.active)
         return;
     const auto& f = prefs.profiles[candidate];
@@ -537,7 +541,7 @@ void Frame::finishProfileCheck() {
         return;
     auto view = currentNetwork(prefs);
     if (view.key != networkKey ||
-        switchCandidate(prefs, std::move(view.nets), session && !state.reachable) != index) {
+        switchCandidate(prefs, std::move(view.nets), session && !state.reachable, state.authenticated) != index) {
         scan = nextProfileProbe = {};
         return;
     }
@@ -581,7 +585,7 @@ void Frame::poll() {
         if ((pendingSettings >= 0 && IsEnabled()) || startupCheck || dispatchUsage())
             return;
         auto& p = profile();
-        if (t >= tick && (!dirty || session) && !p.trusted.empty() && !p.loggedOut &&
+        if (t >= tick && (!dirty || session) && !p.trusted.empty() && !p.loginBlocked() &&
             ((p.automation.autoLogin && !p.encrypted.empty()) || state.authenticated || p.keepWifi || session)) {
             tick = t + 1s;
             if (session && !session->wake && !session->core.due() && !ip.empty()) {

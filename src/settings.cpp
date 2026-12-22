@@ -16,7 +16,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionSettings, afterServer, af
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginDraft, active, server, username, protectedPassword)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flags, warning, name, server, username,
                                                 encrypted, trusted, network, adapter, ssid, remember, keepWifi,
-                                                paused, loggedOut)
+                                                loggedOut)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
@@ -153,19 +153,21 @@ Profile copyProfile(const Profile& source, std::string name) {
     // Never transfer a session or authorize an unverified target network.
     copy.network.clear();
     copy.trusted.clear();
-    copy.paused = copy.loggedOut = false;
+    copy.paused = copy.manualLogout = copy.loggedOut = false;
+    copy.pausedSession = 0;
     return copy;
 }
 
-int matchNetwork(const Preferences& p, const std::vector<Adapter>& nets) {
-    if (!p.autoProfile || p.profiles.at(p.active).loggedOut || p.profiles.at(p.active).draft.active)
+int matchNetwork(const Preferences& p, const std::vector<Adapter>& nets, bool activeSignedIn) {
+    if (!p.autoProfile || p.profiles.at(p.active).loginBlocked() || p.profiles.at(p.active).draft.active)
         return -1;
     int best = 0, choice = -1;
     for (size_t i = 0; i < p.profiles.size(); ++i) {
         const auto& f = p.profiles[i];
         // A new copy must be explicitly confirmed before it becomes eligible.
-        if (f.trusted.empty() || f.network.empty() || f.loggedOut || f.draft.active ||
-            (int(i) != p.active && (!f.automation.autoLogin || !f.remember || f.encrypted.empty())))
+        if (f.trusted.empty() || f.network.empty() || f.loginBlocked() || f.draft.active ||
+            ((int(i) != p.active || !activeSignedIn) &&
+             (!f.automation.autoLogin || !f.remember || f.encrypted.empty())))
             continue;
         int score = 0;
         for (const auto& net : nets) {
@@ -285,23 +287,38 @@ void settingsTests() {
     p.current().ssid = "Сеть";
     p.current().trusted = "mock ship";
     p.current().network = "mock network";
+    p.current().automation.autoConnect = true;
+    p.current().automation.autoLogin = true;
+    p.current().manualLogout = true;
+    check(p.current().loginBlocked());
     p.current().paused = true;
+    p.current().pausedSession = 90000000001234;
     p.current().encrypted = protect("Test-не секрет");
     saveSettings(p, file);
     auto v = loadSettings(file);
     check(v.center.valid && v.center.x == -700 && v.center.y == 145);
-    check(v.current().paused && unprotect(v.current().encrypted) == "Test-не секрет");
+    check(!v.current().paused && !v.current().pausedSession && v.current().automation.autoConnect);
+    check(!v.current().loginBlocked() && v.current().automation.autoLogin);
+    check(unprotect(v.current().encrypted) == "Test-не секрет");
+    auto savedProfile = json::parse(std::ifstream(file));
+    check(!savedProfile["profiles"][0].contains("paused") && !savedProfile["profiles"][0].contains("pausedSession"));
+    savedProfile["profiles"][0]["paused"] = true; // Older builds saved this flag.
+    std::ofstream(file) << savedProfile;
+    check(!loadSettings(file).current().paused);
+    savedProfile["profiles"][0]["loggedOut"] = true;
+    std::ofstream(file) << savedProfile;
+    check(loadSettings(file).current().loginBlocked());
     Adapter wifi{"wifi", "Wireless", "192.0.2.1", "Сеть", true};
     Adapter lan{"lan", "Ethernet", "198.51.100.2", "", false, true};
     check(matchNetwork(v, {wifi}) == 0);
-    v.profiles.push_back(p.current());
+    v.profiles.push_back(v.current());
     check(matchNetwork(v, {wifi}) == -1);
     v.profiles.pop_back();
     v.current().adapter = wifi.id;
     v.current().keepWifi = true;
     auto wired = copyProfile(v.current(), "LAN");
     check(wired.encrypted == v.current().encrypted && wired.trusted.empty() && wired.network.empty() &&
-          !wired.paused && !wired.loggedOut && wired.keepWifi && wired.remember);
+          !wired.paused && !wired.pausedSession && !wired.loggedOut && wired.keepWifi && wired.remember);
     wired.adapter = lan.id;
     wired.ssid.clear();
     wired.keepWifi = false;
@@ -327,6 +344,9 @@ void settingsTests() {
     v.profiles[1].loggedOut = true;
     check(matchNetwork(v, {wifi, lan}) == 0);
     v.profiles[1].loggedOut = false;
+    v.current().manualLogout = true;
+    check(matchNetwork(v, {wifi, lan}) == -1);
+    v.current().manualLogout = false;
     v.current().loggedOut = true;
     check(matchNetwork(v, {wifi, lan}) == -1);
     v.current().loggedOut = false;
@@ -336,6 +356,18 @@ void settingsTests() {
     v.profiles[1].remember = false;
     check(matchNetwork(v, {wifi, lan}) == 0);
     v.profiles[1].remember = true;
+    v.active = 1;
+    auto trust = v.current().trusted;
+    v.current().trusted.clear();
+    check(matchNetwork(v, {}) == -1 && matchNetwork(v, {wifi}) == 0);
+    v.current().trusted = trust;
+    v.current().automation.autoLogin = false;
+    check(matchNetwork(v, {lan, wifi}) == 0 && matchNetwork(v, {lan, wifi}, true) == 1);
+    v.current().automation.autoLogin = true;
+    v.current().remember = false;
+    check(matchNetwork(v, {lan, wifi}) == 0);
+    v.current().remember = true;
+    v.active = 0;
     v.autoProfile = false;
     check(matchNetwork(v, {lan, wifi}) == -1);
     v.autoProfile = true;

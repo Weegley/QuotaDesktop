@@ -212,7 +212,7 @@ void Frame::build() {
         }
     });
     r = row(z);
-    button(p, r, T("Login", "Войти"), [this] { testServer(true); }, 1);
+    loginButton = button(p, r, T("Login", "Войти"), [this] { testServer(true); }, 1);
     logout = button(p, r, T("Logout", "Выйти"), [this] { signOut(); }, 1);
     change = button(p, r, T("Change password", "Сменить пароль"), [this] { password(); }, 1);
     address = label(p, row(z), " ", false, 1);

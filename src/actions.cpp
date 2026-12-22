@@ -2,7 +2,7 @@
 #include <wx/filedlg.h>
 namespace quota {
 void Frame::signOut() {
-    if (!ready())
+    if (!ready() || !state.authenticated)
         return;
     wxDialog d(this, wxID_ANY, T("Sign out", "Выход из аккаунта"));
     auto z = new wxBoxSizer(wxVERTICAL);
@@ -22,10 +22,10 @@ void Frame::confirmLogout(Device expected, bool stop, bool forget) {
     selectedCarrier = 0;
     checkingProfile = -1;
     startupCheck = false;
-    // Persist the local decision even when a poll is in flight or the
-    // confirmed connection no longer exists. No later result may undo it.
+    // Stop automatic sign-in for this run, even if a poll is in flight.
+    // Only credential and trust failures should block sign-in after restart.
     auto& p = profile();
-    p.loggedOut = p.paused = true;
+    p.manualLogout = p.paused = true;
     if (forget) {
         p.encrypted.clear();
         p.draft.protectedPassword.clear();

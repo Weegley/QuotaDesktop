@@ -16,7 +16,11 @@ struct Profile {
     SessionSettings flags;
     int warning = 100;
     std::string name = "Default", server = "dualog.pc", username, encrypted, trusted, network, adapter, ssid;
-    bool remember = true, keepWifi = false, paused = false, loggedOut = false;
+    bool remember = true, keepWifi = false, loggedOut = false;
+    // Runtime only. A fresh process follows the profile's Auto connect setting.
+    bool paused = false, manualLogout = false;
+    Id pausedSession = 0;
+    bool loginBlocked() const { return manualLogout || loggedOut; }
 };
 struct WindowCenter {
     int x = 0, y = 0;
@@ -47,6 +51,6 @@ void appendLog(const std::filesystem::path& path, const std::string& line);
 void clearLogs(const std::filesystem::path& path);
 struct Adapter;
 Profile copyProfile(const Profile& source, std::string name);
-int matchNetwork(const Preferences&, const std::vector<Adapter>&);
+int matchNetwork(const Preferences&, const std::vector<Adapter>&, bool activeSignedIn = false);
 void settingsTests();
 } // namespace quota

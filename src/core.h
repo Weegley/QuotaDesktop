@@ -43,6 +43,7 @@ struct Options : Automation, SessionSettings {
 struct Request {
     Action action = Action::Tick;
     std::string username, password, newPassword, localIp, trustedShip, deviceIp;
+    Id pausedSession = 0; // A delayed response may still list the session we just disconnected.
     Id deviceId = 0; // Device selection or expected local session for a manual command.
     Options options;
     bool paused = false, loggedOut = false, disconnectOnLogout = true, russian = false;
@@ -102,6 +103,7 @@ private:
     Snapshot state;
     Id seenSession = 0, sessionCarrier = 0, sessionExpires = -1;
     std::int64_t nextPoll = 0, nextQuota = 0, retryAt = 0, renewAt = 0, measured = 0, quotaMeasured = 0;
+    Id loginRetryAt = 0;
     int failureCount = 0, renewAttempts = 0, renewBaseline = -1, duration = 0;
     enum class Reconnect { None, Outage, Server };
     Reconnect reconnect = Reconnect::None;

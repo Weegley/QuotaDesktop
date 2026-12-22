@@ -53,8 +53,6 @@ wxMenu* Tray::CreatePopupMenu() {
                 auto& profile = f.profile();
                 auto& enabled = profile.automation.*field;
                 enabled = !enabled;
-                if (enabled)
-                    profile.paused = false;
                 f.refreshPending = true;
                 f.save();
                 f.refreshView();
@@ -179,6 +177,7 @@ void Frame::simulate(Action a, Device target, bool stop) {
     nextSecret.clear();
     if (a == Action::Login) {
         p.paused = false;
+        p.pausedSession = 0;
         s = {};
         s.reachable = s.trusted = s.authenticated = s.connected = s.ownerKnown = s.quotaKnown = s.volumeEnabled =
             s.devicesKnown = true;
@@ -218,6 +217,7 @@ void Frame::simulate(Action a, Device target, bool stop) {
         s.nextRenew = 3300;
         s.devices.push_back({42, ip, "2026-12-22 10:00", 3600});
         p.paused = false;
+        p.pausedSession = 0;
     } else if (a == Action::Wallet) {
         tell(T("Demo balance   0 USD", "Демо-баланс   0 USD"));
         return;
@@ -225,6 +225,7 @@ void Frame::simulate(Action a, Device target, bool stop) {
         auto id = a == Action::DisconnectDevice ? target.id : s.sessionId;
         std::erase_if(s.devices, [&](auto& d) { return d.id == id; });
         if (id == s.sessionId) {
+            p.pausedSession = s.sessionId;
             s.connected = false;
             s.sessionId = 0;
             s.remaining = s.nextRenew = -1;
@@ -582,8 +583,10 @@ void Frame::selfTest() {
         check(state.remaining == 3600);
         run(Action::Disconnect);
         check(!state.connected && profile().paused);
+        check(!loginButton->IsEnabled() && logout->IsEnabled());
         run(Action::Connect);
         check(state.connected && state.devices.size() == 2);
+        check(!loginButton->IsEnabled() && logout->IsEnabled());
         state.foreign = true;
         refreshView();
         check(!disconnect->IsEnabled() && !renew->IsEnabled() && !connect->IsEnabled());
@@ -592,8 +595,18 @@ void Frame::selfTest() {
         refreshView();
         check(!renew->IsEnabled());
         auto expected = Device{state.sessionId, ip};
-        state.foreign = true;
         session = std::make_shared<Session>(profile());
+        profile().paused = true;
+        profile().pausedSession = state.sessionId - 1;
+        pending = Action::Tick;
+        Result browser;
+        browser.source = session;
+        browser.snap = state;
+        browser.snap.paused = false;
+        browser.snap.changed = true;
+        apply(std::move(browser));
+        check(!profile().paused && !profile().pausedSession);
+        state.foreign = true;
         pending = Action::Tick;
         job = std::async(std::launch::async, [ctx = session] {
             Result delayed;
@@ -604,10 +617,30 @@ void Frame::selfTest() {
         });
         confirmLogout(expected, true, true);
         check(session->cancelled && logoutIntent && logoutIntent->id == 0);
+        check(!loginButton->IsEnabled() && !logout->IsEnabled());
         apply(job.get());
         dispatchLogout();
-        check(!logoutIntent && !state.authenticated && profile().loggedOut && profile().paused &&
+        check(!logoutIntent && !state.authenticated && profile().manualLogout && profile().paused &&
               profile().encrypted.empty());
+        check(!profile().loggedOut && profile().loginBlocked());
+        check(loginButton->IsEnabled() && !logout->IsEnabled());
+        profile().manualLogout = false;
+        session = std::make_shared<Session>(profile());
+        pending = Action::Login;
+        auto failedLogin = [&](bool rejected) {
+            Result failure;
+            failure.source = session;
+            failure.snap.error = true;
+            failure.snap.loggedOut = rejected;
+            apply(std::move(failure));
+        };
+        failedLogin(false); // A network failure is not a credential rejection.
+        check(!profile().loginBlocked());
+        check(loginButton->IsEnabled() && !logout->IsEnabled());
+        failedLogin(true);
+        check(profile().loggedOut);
+        failedLogin(false);
+        check(profile().loggedOut);
         profile().loggedOut = false;
         profile().encrypted = "mock";
     }

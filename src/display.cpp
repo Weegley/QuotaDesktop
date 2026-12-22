@@ -119,8 +119,10 @@ void Frame::renderLists() {
 void Frame::refreshView() {
     auto& s = state;
     auto& f = profile();
-    auto status = s.foreign        ? T("Other account", "Другой аккаунт")
+    auto status = f.manualLogout   ? T("Signed out", "Вы вышли из аккаунта")
+                  : s.foreign        ? T("Other account", "Другой аккаунт")
                   : s.quotaBlocked ? T("Quota limit", "Лимит квоты")
+                  : f.loggedOut && !s.reachable && !f.trusted.empty() ? T("Sign in manually", "Войдите вручную")
                   : !s.reachable
                       ? (f.trusted.empty() ? T("Set up account", "Настройка аккаунта") : T("Offline", "Нет связи"))
                   : !s.authenticated ? T("Signed out", "Нет авторизации")
@@ -142,7 +144,7 @@ void Frame::refreshView() {
     conditions->SetLabelText(
         W(f.server) + "    " + value(ip) + W("    ·    ") +
         (s.foreign  ? T("Read-only. Another user is online.", "Подключение другого пользователя защищено.")
-         : f.paused ? T("Automatic connection paused", "Автоподключение приостановлено")
+         : f.paused ? T("Auto connect paused until reconnect or restart", "Пауза до подключения или перезапуска")
                     : value(s.period)));
     bool known = s.quotaKnown && s.volumeEnabled && s.used >= 0 && s.limit >= 0;
     double remain = known ? std::max(0., s.limit - s.used) : -1;
@@ -199,6 +201,7 @@ void Frame::refreshView() {
     miniRenew->Enable(renew->IsEnabled());
     quick->Enable(open || connect->IsEnabled());
     quick->SetLabel(s.connected ? T("Disconnect", "Отключить") : T("Connect", "Подключить"));
+    loginButton->Enable(ok && !s.authenticated);
     logout->Enable(ok && s.authenticated);
     change->Enable(ok && s.trusted && !f.username.empty());
     wallet->Enable(ok && s.authenticated);

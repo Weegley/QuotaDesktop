@@ -470,7 +470,6 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.loginFailed = s.changeRequired = false;
     }
     if (action == Action::Connect) {
-        s.paused = false;
         reconnect = Reconnect::None;
         startup = resume = false;
         s.hireRequired = s.termsRequired = false;
@@ -545,12 +544,20 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             if ((action != Action::Login && (!o.autoLogin || blockedLogin || !o.remember)) || r.username.empty() ||
                 r.password.empty())
                 return finish(text("Sign in required", "Требуется вход"));
+            if (now < loginRetryAt) {
+                nextPoll = loginRetryAt;
+                return fail("Too many sign-in requests. Try again later", "Слишком много попыток входа. Повторите позже");
+            }
             auto reply = api.post("Authentication/Login", {{"username", r.username},
                                                            {"password", r.password},
                                                            {"rememberMe", o.remember},
                                                            {"checkChangePassword", true}});
             if (!accepted(reply)) {
-                if (reply.status <= 0 || reply.status >= 500)
+                if (reply.status == 429) {
+                    nextPoll = loginRetryAt = now + 300;
+                    return fail("Too many sign-in requests. Try again later", "Слишком много попыток входа. Повторите позже");
+                }
+                if (reply.status <= 0 || reply.status == 408 || reply.status >= 500)
                     throw Failure{reply.status};
                 auto err = Json::parse(reply.body, nullptr, false);
                 stopLogin();
@@ -612,6 +619,9 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             }
             return finish(text("Disconnected", "Отключено"));
         }
+        // Only a freshly verified local session can resume automatic connections.
+        if (s.connected && s.ownerKnown && s.sessionId != r.pausedSession)
+            s.paused = false;
         if (s.foreign) {
             reconnect = Reconnect::None;
             startup = resume = outage = awaitingLogin = false;
@@ -723,7 +733,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 s.quotaBlocked = true;
         }
         if (s.quotaBlocked) {
-            if (s.connected && tick && !s.paused && o.protectWallet && now >= retryAt) {
+            if (s.connected && tick && o.protectWallet && now >= retryAt) {
                 const auto id = s.sessionId;
                 const Id verified = observe(api, s, r.localIp);
                 if (!s.connected || s.sessionId != id || (verified && verified != s.carrierId) ||
@@ -746,6 +756,15 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             }
             return finish(text("Quota limit reached", "Достигнут лимит квоты"));
         }
+        // Only the profile's Keep session alive option controls the renewal timer.
+        auto scheduleRenewal = [&] {
+            duration = (std::max)(duration, s.remaining);
+            const int threshold = (std::min)(std::clamp(o.renewBefore, 1, 86400), (std::max)(1, duration / 5));
+            s.nextRenew = o.keepAlive ? (std::max)(0, s.remaining - threshold) : -1;
+            if (s.nextRenew > 0)
+                nextPoll = (std::min)(nextPoll, now + s.nextRenew);
+            return threshold;
+        };
         if (!s.connected) {
             const bool connect =
                 action == Action::Connect ||
@@ -798,6 +817,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     return finish(text("Waiting for connection", "Ожидание подключения"));
                 }
                 awaitingLogin = false;
+                s.paused = false;
                 seenSession = s.sessionId;
                 sessionExpires = s.remaining >= 0 ? now + s.remaining : -1;
                 sessionIp = r.localIp;
@@ -809,6 +829,11 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 renewBaseline = -1;
                 s.lastRenew.clear();
                 nextQuota = 0;
+                if (s.quotaKnown && s.remaining > 0) {
+                    scheduleRenewal();
+                    if (s.nextRenew == 0)
+                        nextPoll = now;
+                }
                 return finish(text("Connected", "Подключено"));
             }
             if (tick && !o.autoConnect)
@@ -828,11 +853,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 return fail("Check the session timer", "Проверьте таймер сессии");
             return finish();
         }
-        duration = (std::max)(duration, s.remaining);
-        const int threshold = (std::min)(std::clamp(o.renewBefore, 1, 86400), (std::max)(1, duration / 5));
-        const int until = (std::max)(0, s.remaining - threshold);
-        const bool automatic = o.keepAlive && !s.paused;
-        s.nextRenew = automatic ? until : -1;
+        const int threshold = scheduleRenewal();
         if (renewBaseline >= 0 && s.remaining > renewBaseline - (now - lastRenewPost) + 2) {
             s.lastRenew = formatNow("%H:%M:%S");
             renewAttempts = 0;
@@ -844,9 +865,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             nextPoll = (std::min)(nextPoll, now + 5);
             return finish(text("Checking renewal", "Проверка продления"));
         }
-        if (automatic && until > 0)
-            nextPoll = (std::min)(nextPoll, now + until);
-        if (action == Action::Renew || (tick && automatic && until == 0 && now >= retryAt)) {
+        if (action == Action::Renew || (tick && s.nextRenew == 0 && now >= retryAt)) {
             if (action == Action::Renew)
                 renewAttempts = 0;
             if (renewAttempts >= 4)
@@ -857,6 +876,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 (verifiedCarrier && verifiedCarrier != s.carrierId) ||
                 idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                 return fail("Session changed", "Сессия изменилась");
+            scheduleRenewal();
             if (action != Action::Renew && s.remaining > threshold)
                 return finish(text("Timer already updated", "Таймер уже обновлён"));
             ++renewAttempts;

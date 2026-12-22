@@ -355,13 +355,6 @@ void Frame::profileDialog(ProfileAction action) {
             fresh.network.clear();
         }
         if (edit) {
-            // A timer can update these flags while the editor is open.
-            const auto& before = profile().automation;
-            const auto& after = fresh.automation;
-            const bool enabled = (!before.autoConnect && after.autoConnect) ||
-                                 (!before.keepAlive && after.keepAlive) ||
-                                 (!before.autoReconnect && after.autoReconnect);
-            fresh.paused = profile().paused && !enabled;
             refreshPending = true;
             fresh.loggedOut = profile().loggedOut || identity || newPassword;
             profile() = std::move(fresh);

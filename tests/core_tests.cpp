@@ -207,7 +207,8 @@ void testSession() {
     f.req.options.autoConnect = true;
     f.now += 60;
     CHECK(!f.run(Action::Tick).connected && f.posts.size() == 2);
-    CHECK(f.run(Action::Connect).connected && f.posts.size() == 3);
+    auto connected = f.run(Action::Connect);
+    CHECK(connected.connected && connected.nextRenew >= 0 && !f.req.paused && f.posts.size() == 3);
     f.req.disconnectOnLogout = false;
     CHECK(f.run(Action::Logout).loggedOut && f.online && !f.auth && f.posts.size() == 4);
 }
@@ -262,7 +263,40 @@ void testExpectedSession() {
     CHECK(!f.run(Action::Renew).error && f.posts.size() == 1);
     CHECK(!f.run(Action::Logout).error && !f.online && !f.auth && f.posts.size() == 3);
 }
+void testStartupOptions() {
+    for (bool login : {false, true}) {
+        for (bool connect : {false, true}) {
+            Fixture f;
+            f.auth = f.online = false;
+            f.req.options.autoLogin = login;
+            f.req.options.autoConnect = connect;
+            auto s = f.run(Action::Tick);
+            CHECK(s.authenticated == login && s.connected == (login && connect));
+            CHECK(f.posts.size() == (login ? (connect ? 2u : 1u) : 0u));
+            if (login)
+                CHECK(f.posts.front() == "Authentication/Login");
+            if (login && connect)
+                CHECK(f.posts.back() == "Internet/Login");
+        }
+    }
+}
 void testLoginGuards() {
+    for (int code : {0, 408, 429, 503}) {
+        Fixture f;
+        f.auth = false;
+        f.signIn = {code, ""};
+        auto failed = f.run(Action::Tick);
+        CHECK(failed.error && !failed.loggedOut && !failed.loginFailed && f.posts.size() == 1);
+        f.signIn = {200, "true"};
+        if (code == 429) {
+            f.now += 299;
+            f.core.refreshSoon();
+            CHECK(!f.run(Action::Tick).authenticated && f.posts.size() == 1);
+            ++f.now;
+        } else
+            f.now += 5;
+        CHECK(f.run(Action::Tick).authenticated && f.posts.size() == 2);
+    }
     for (int reason : {4, 5}) {
         Fixture pending;
         pending.req.options.afterServer = true;
@@ -442,6 +476,97 @@ void testRecovery() {
     f.now += 90;
     CHECK(f.run(Action::Tick).connected && f.posts.size() == 3);
 }
+void testResumeAfterManualDisconnect() {
+    Fixture f;
+    f.req.options.autoConnect = true;
+    f.req.options.afterServer = true;
+    CHECK(f.run(Action::Tick).connected);
+    f.req.deviceId = f.session;
+    CHECK(f.run(Action::Disconnect).paused && !f.online);
+    f.req.pausedSession = f.session;
+    f.req.deviceId = 0;
+    f.now += 60;
+    CHECK(f.run(Action::Tick).paused && f.posts.size() == 1);
+    f.limitUnknown = true;
+    CHECK(f.run(Action::Connect).paused && f.posts.size() == 1);
+    f.limitUnknown = false;
+    f.online = true; // Delayed server data still shows the old session.
+    f.now += 60;
+    CHECK(f.run(Action::Tick).paused);
+    ++f.session;
+    f.foreign = true;
+    f.now += 60;
+    CHECK(f.run(Action::Tick).paused);
+    f.foreign = false;
+    f.missing = true;
+    f.now += 60;
+    CHECK(f.run(Action::Tick).paused);
+    f.missing = false; // Browser connected the same account on this PC.
+    f.now += 60;
+    auto s = f.run(Action::Tick);
+    CHECK(!s.paused && s.connected && s.nextRenew == 3250 && f.posts.size() == 1);
+    f.online = false;
+    f.now += 60;
+    CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
+
+    Fixture manual;
+    manual.req.options.autoConnect = false;
+    manual.req.options.keepAlive = true;
+    manual.req.paused = true;
+    manual.req.pausedSession = manual.session - 1;
+    auto active = manual.run(Action::Tick);
+    CHECK(!active.paused && active.nextRenew == 3250 && manual.posts.empty());
+    manual.now += 3250;
+    manual.seconds = 300;
+    manual.run(Action::Tick);
+    CHECK(manual.posts.size() == 1 && manual.posts.front() == "Internet/Login/Renew");
+}
+void testRenewWhileConnectionPaused() {
+    Fixture f;
+    f.req.paused = true;
+    f.req.pausedSession = f.session;
+    f.req.options.autoConnect = true;
+    f.req.options.keepAlive = true;
+    auto s = f.run(Action::Tick);
+    CHECK(s.connected && s.paused && s.nextRenew == 3250 && f.posts.empty());
+    f.now += 3250;
+    f.seconds = 300;
+    s = f.run(Action::Tick);
+    CHECK(s.paused && f.posts.size() == 1 && f.posts.front() == "Internet/Login/Renew");
+    f.now += 5;
+    f.seconds = 3595;
+    s = f.run(Action::Tick);
+    CHECK(s.paused && !s.lastRenew.empty() && s.nextRenew == 3295);
+    f.online = false;
+    f.now += 60;
+    s = f.run(Action::Tick);
+    CHECK(s.paused && !s.connected && f.posts.size() == 1);
+
+    Fixture off;
+    off.req.paused = true;
+    off.req.pausedSession = off.session;
+    off.req.options.keepAlive = false;
+    off.seconds = 1;
+    CHECK(off.run(Action::Tick).nextRenew == -1 && off.req.paused && off.posts.empty());
+
+    Fixture empty;
+    empty.req.paused = true;
+    empty.req.pausedSession = empty.session;
+    empty.req.options.keepAlive = true;
+    empty.req.options.protectWallet = false;
+    empty.seconds = 1;
+    empty.mb = 1536;
+    CHECK(empty.run(Action::Tick).quotaBlocked && empty.req.paused && empty.posts.empty());
+}
+void testImmediateRenewalAfterConnect() {
+    Fixture f;
+    f.online = false;
+    f.seconds = 1;
+    CHECK(f.run(Action::Connect).nextRenew == 0 && f.core.due());
+    f.run(Action::Tick);
+    CHECK(f.posts.size() == 2 && f.posts.back() == "Internet/Login/Renew");
+    CHECK(!f.core.due());
+}
 void testRenewRetryLimit() {
     Fixture f;
     f.run(Action::Refresh);
@@ -467,8 +592,12 @@ int main() {
         testHire();
         testProtection();
         testRecovery();
+        testResumeAfterManualDisconnect();
+        testRenewWhileConnectionPaused();
+        testImmediateRenewalAfterConnect();
         testRenewRetryLimit();
         testExpectedSession();
+        testStartupOptions();
         testLoginGuards();
         testExpiryAndCountdown();
         std::cout << "Offline core tests passed\n";

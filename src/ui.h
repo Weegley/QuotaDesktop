@@ -136,8 +136,8 @@ class Frame : public wxFrame {
     wxColour fillColor;
     double fill = -1;
     wxCheckBox *pin{}, *remember{}, *autoScroll{};
-    wxButton *mode{}, *connect{}, *disconnect{}, *renew{}, *quick{}, *miniRenew{}, *logout{}, *change{}, *wallet{},
-        *mail{}, *kick{}, *refresh{}, *readStats{};
+    wxButton *mode{}, *connect{}, *disconnect{}, *renew{}, *quick{}, *miniRenew{}, *loginButton{}, *logout{}, *change{},
+        *wallet{}, *mail{}, *kick{}, *refresh{}, *readStats{};
     wxTextCtrl *host{}, *user{}, *pass{}, *logView{};
     wxChoice *profiles{}, *channel{}, *filter{};
     wxListCtrl *devices{}, *totals{}, *days{};

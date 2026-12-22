@@ -1,3 +1,21 @@
+## v1.0.15
+
+### What's new
+
+- Login and Logout buttons now reflect whether you are signed in, independently of the internet connection.
+- Signing out pauses Auto login until the app restarts. Rejected credentials still require manual sign-in.
+- A temporary network failure during sign-in no longer disables future Auto login with verified credentials. Automatic profile selection retries when the network appears and skips profiles without usable saved credentials.
+- Disconnect pauses automatic connections until you reconnect in the app or browser on this PC or restart the app. The Auto connect setting stays unchanged.
+- Keep session alive renews an active session independently of Auto connect.
+
+### Что нового
+
+- Кнопки «Войти» и «Выйти» теперь учитывают состояние входа в аккаунт независимо от подключения к интернету.
+- После выхода из аккаунта автовход снова работает при перезапуске, если пароль сохранён. После отказа сервера по-прежнему нужен ручной вход.
+- Временный сбой сети при входе с проверенными данными больше не блокирует автовход при запуске. Автовыбор профиля повторяется при появлении сети и пропускает профили без сохранённых данных для входа.
+- После ручного отключения автоподключение приостанавливается до нового подключения на этом ПК через приложение или браузер либо до перезапуска программы. Настройка профиля сохраняется.
+- «Поддерживать сессию» продлевает активную сессию независимо от автоподключения.
+
 ## v1.0.14.5
 
 > [v1.0.14.5](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.14.5)
