@@ -1,0 +1,17 @@
+.deps/
+build/
+dist/
+.vs/
+*.user
+*.log
+*.local
+*.dmp
+
+
+# Local research and account-specific captures
+/research.md
+*.har
+*.apk
+settings.json
+*.pfx
+.env
