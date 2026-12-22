@@ -1,54 +1,69 @@
 # Quota Desktop
 
-Переносимый клиент для обычной учётной записи экипажа Dualog. Целевые системы — Windows 10 22H2 и Windows 11 x64. Это предварительная сборка. Проверки с настоящей учётной записью на отдельном устройстве ещё нужны.
+[![Build and Release](https://github.com/Weegley/QuotaDesktop/actions/workflows/WindowsRelease.yml/badge.svg)](https://github.com/Weegley/QuotaDesktop/actions/workflows/WindowsRelease.yml)
+[![Release](https://img.shields.io/github/v/release/Weegley/QuotaDesktop)](https://github.com/Weegley/QuotaDesktop/releases/latest)
+[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-## Запуск
+**English** · [Русский](README_RU.md)
 
-Распакуйте `QuotaDesktop-Windows-x64.zip` в папку, где у пользователя есть право записи. В архиве один `Quota Desktop.exe`. Установка и права администратора не требуются. Повторный запуск показывает уже открытое окно. Чтобы сменить версию вручную, выберите «Завершить» в меню значка в трее и замените EXE.
+An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x64. See how much data and session time you have left, renew your connection and track usage by provider and day.
 
-Для знакомства без входа и сетевых запросов откройте PowerShell в папке программы и выполните `& ".\Quota Desktop.exe" --demo`. Демо использует вымышленные данные. В этом режиме параметры сеанса, автозапуск и обновления не меняются. Демо работает отдельно от обычного экземпляра.
+**[Download portable ZIP for Windows x64](https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip)** · [Changelog](CHANGELOG.md) · [All releases](https://github.com/Weegley/QuotaDesktop/releases)
 
-1. На вкладке «Ещё» выберите или создайте профиль. По умолчанию используется `dualog.pc`.
-2. «Проверить связь» выполняет один анонимный GET /api/v1/Ship по выбранному маршруту. Проверка не запрашивает геолокацию, не читает пароли, не сохраняет новый адрес и не авторизует приложение. Введённый адрес и учётная запись применяются кнопкой «Войти».
-3. При необходимости в «Ещё → Изменить → Сеть» укажите конкретный адаптер. Клиент привязывает запросы Dualog к нему без изменения маршрутов Windows. Если привязка невозможна, клиент блокирует запрос. Список сохранённых сетей Wi-Fi загружается автоматически при выборе адаптера. После добавления сети в Windows нажмите «Обновить список сетей». Имя текущей сети проверяется через Windows.Networking.Connectivity без сканирования. «Любая сеть» не читает SSID для входа и проверки связи. Если Wi-Fi привязан к профилю, неизвестный SSID не считается совпадением.
-4. Сверьте адрес и данные судна перед входом. HTTP передаёт пароль без шифрования. Для него нужна доверенная сеть. Идентификаторы судна и сети помогают обнаружить изменения, но не обеспечивают защиту TLS.
-5. «Войти» авторизует профиль. «Подключить» создаёт интернет-сессию. При первом запуске автоподключение выключено. Уже активная собственная сессия будет обслуживаться согласно настройкам. Если интернет на ПК принадлежит другому аккаунту, управление этим подключением блокируется.
-6. «Отключить» сохраняет паузу. «Выйти» останавливает автоматический вход. Пользователь отдельно выбирает, отключать ли собственный интернет и удалять ли сохранённый пароль. По умолчанию сворачивание скрывает окно в трее, крестик завершает программу. Эти действия настраиваются независимо. «Завершить» прекращает контроль без отправки Logout и Disconnect.
+![Session and quota](docs/screenshots/internet-en.png)
 
-## Wi-Fi без геолокации
+![Compact mode](docs/screenshots/compact-en.png)
 
-Quota Desktop не запрашивает доступ к геолокации и не сканирует соседние сети. Для проверки текущего подключения приложение читает SSID выбранного адаптера. Для восстановления связи оно передаёт Windows имя сохранённого профиля, однозначно соответствующего выбранной сети. Если Windows не сообщает SSID, вход с привязкой к сети блокируется. Если подходящих профилей несколько или прочитать их не удалось, автоматическое переподключение пропускается.
+<details>
+<summary>Devices, data usage and profiles</summary>
 
-Повторная попытка возможна не чаще раза в 30 секунд при отсутствии подключения. Программа не включает выключенное радио и не отправляет команду отключения Wi-Fi. Если точка вне зоны действия, Windows может отклонить попытку.
+![My Devices](docs/screenshots/devices-en.png)
 
-Если Windows сообщила о ручном отключении, программа приостанавливает восстановление Wi-Fi. Подключение к той же сети на том же адаптере автоматически снимает паузу. Подключение к другой сети её не снимает. Возобновление контроля Wi-Fi не отменяет ручной выход из Dualog или отключение интернет-сессии.
+![Data usage](docs/screenshots/usage-en.png)
 
-## Профили и общие настройки
+![Profiles](docs/screenshots/more-en.png)
 
-На вкладке «Ещё» нажмите «Изменить» для переименования или «Копировать профиль» для создания второго варианта подключения. На вкладке «Сеть» выберите адаптер и при необходимости сеть Wi-Fi. Подтвердите сервер при первом входе в копию. Редактирование локального пароля не меняет пароль на сервере.
+</details>
 
-В «Общих настройках» можно выключить автоматический выбор профиля. Для переключения нужны подтверждённый сервер, сохранённые данные входа и автовход. Приоритет у LAN. Ручной выбор сохраняется до изменения сети. Переключение профиля само по себе не отключает предыдущую интернет-сессию.
+Screenshots show the offline demo with fictional data.
 
-Если включено «Сохранить данные входа», незавершённый ввод на вкладке «Ещё» сохраняется после короткой паузы и при выходе. Пароль защищён DPAPI. До первого успешного ручного входа черновик не используется для автоматической авторизации. При выключенном флажке введённые логин и пароль остаются только в памяти до завершения программы.
+## Getting started
 
-В «Ещё → Изменить → Автоматика» отдельно для каждого профиля настраиваются автовход, автоподключение, поддержание сессии и восстановление связи. При обновлении с версий 1.0.5–1.0.7 каждый профиль получает прежние общие значения. Копия наследует эти настройки. Быстрые переключатели в трее относятся к активному профилю. В «Ещё → Изменить → Сессия» задаются интервалы, условия переподключения, резерв трафика и порог предупреждения для выбранного профиля. При обновлении общие значения переносятся в каждый профиль. Выбор событий для уведомлений, трей и оформление остаются общими. Старый единый флажок трея заменён двумя с новыми значениями по умолчанию. Оба режима окна используют один сохранённый центр.
+Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a single executable. No installer or administrator privileges are required. To explore the interface offline, run `& ".\Quota Desktop.exe" --demo` in PowerShell. The demo runs separately and leaves your profile alone.
 
-## Что важно при использовании
+1. Open **More** and create a profile. The default server is `dualog.pc`. Use **Test connection** to query the ship information without signing in.
+2. Verify the server and ship before entering your credentials. **HTTP sends passwords in clear text.** Only use it on a trusted network.
+3. **Login** signs you into the account. **Connect** starts an internet session. Automatic connection is off initially. The client leaves sessions owned by another account alone.
+4. **Disconnect** pauses reconnection. **Logout** stops automatic login. Exiting from the tray stops monitoring and leaves the session running.
 
-- Интерфейс показывает текущий канал сервера. Вкладка «Расход» загружает данные при открытии и первоначально показывает историю текущего канала. Выбор другого канала меняет только просмотр статистики. Название периода квоты выводится как получено от сервера. Например, Month означает месяц. Статистика и оценка расхода относятся ко всему аккаунту. Прогноз появляется после двух минут наблюдения при увеличении расхода.
-- Автопродление включено по умолчанию. При недостатке подтверждённых данных о владельце или квоте автоматические действия приостанавливаются. При достижении резерва защита кошелька отключает подтверждённую собственную сессию. Из-за задержки обновления статистики возможны списания, особенно при нулевом резерве.
-- «Кошелёк» работает только на чтение. «Демо Sign-On» ничего не отправляет. Согласие с условиями и Webmail открываются в обычном браузере без передачи cookies приложения.
-- Настройки находятся в `%LOCALAPPDATA%\QuotaDesktop\settings.json`. Сохранённый пароль защищён DPAPI текущего пользователя. Логин и данные профиля доступны владельцу файла. Запись журнала по умолчанию выключена. При её включении файлы находятся в `%TEMP%\QuotaDesktop`. Не отправляйте диагностический отчёт в Dualog.
-- В «Ещё → О программе» доступны версия, история изменений, лицензии и проверка обновлений. Загрузка требует согласия. Источник обновлений — [релизы Quota Desktop](https://github.com/Weegley/QuotaDesktop/releases/latest). При переходе со сборок до 1.0.12 один раз распакуйте новый EXE вручную из-за изменения имени файла.
+## Profiles and connections
 
-## Сборка и проверка
+- Under **More → Edit**, choose a physical adapter and optionally a saved Wi-Fi network. Requests to Dualog use the selected adapter without changing Windows routes. If the binding cannot be verified, the request is blocked.
+- Copy a profile for LAN and Wi-Fi. Automatic selection prefers LAN among eligible profiles with a confirmed server, saved credentials and automatic login. A manual selection lasts until the network changes.
+- Set login, connection, renewal, recovery, timeouts and data reserve per profile. Tray behavior, notifications and appearance are shared. Both window sizes use the same center point.
+- Wi-Fi recovery uses saved Windows profiles without scanning nearby networks or requesting location. An unknown SSID cannot match a specific network. If Windows reports a manual disconnect, recovery pauses until you reconnect to that network on the same adapter.
+- **Remember credentials** saves unfinished input even before login. Automatic sign-in requires a successful manual login first. The password is protected with Windows DPAPI. Profile details and usernames are stored in `%LOCALAPPDATA%\QuotaDesktop\settings.json`. Optional logs go to `%TEMP%\QuotaDesktop`. Do not send diagnostic reports to Dualog.
 
-Нужны PowerShell 7, Visual Studio с инструментами C++ x64 и Windows SDK, CMake, Ninja и 7-Zip в PATH. В корне проекта выполните `pwsh -NoProfile -File scripts/build.ps1 -Test -Package`. Скрипт повторно использует `.deps`, проверяет SHA-256 исходных архивов и создаёт EXE и ZIP в `dist`. Для первой сборки без кеша нужен доступ к исходникам wxWidgets и nlohmann/json.
+## Usage and limits
 
-Три числа версии задаются в `BASE_VERSION` файла CMakeLists.txt. Локальная ревизия равна 0. Задание GitHub Actions передаёт `github.run_number` как четвёртую часть и публикует релиз после успешной сборки и тестов при push в main. Изменения только в документации пропускаются. При ручном запуске публикация доступна с флажком publish из main. Номер версии EXE, тег и описание релиза должны совпадать. Описание берётся из CHANGELOG.md.
+The server reports the active provider and quota period. Selecting a provider in **Data Usage** changes the daily history you see. Traffic totals and estimates cover the whole account. The estimate needs at least two minutes of increasing usage.
 
-Для проверки обновления без установки запустите `& ".\Quota Desktop.exe" --verify-update` и дождитесь завершения процесса. Код выхода 0 означает успешную загрузку и проверку более новой версии, 3 — отсутствие обновления, 1 — ошибку. Этот режим не открывает профиль и не обращается к Dualog.
+Automatic renewal pauses if quota or session ownership is unknown or traffic is exhausted. Wallet protection can disconnect your own session when the reserve is reached. Delayed statistics may still result in charges. The wallet is read-only. Sign-On is a preview. Webmail and terms open in your browser without the application's cookies.
 
-Автоматические тесты не подключаются к Dualog. Проверка транспорта использует HTTP-сервер на 127.0.0.1, тесты ядра — подставные ответы и управляемые часы, проверка GUI — демопрофиль, тест обновлений — две отдельные тестовые программы во временном каталоге. В автономные тесты не входят реальная смена пароля, переподключение к точке Wi-Fi, выпуск на GitHub и работа на чистой Windows 10.
+## Updates and builds
 
-Лицензия проекта — MIT. Уведомления библиотек находятся в notices.txt и встроены в приложение.
+Open **More → About** for release history, licenses and update checks. Downloading requires confirmation. The update window shows the percentage and transferred size. Close it during the download to cancel, or choose **Restart in background** to let the app finish and restart. For versions older than 1.0.12, replace the executable manually once because the file name changed. Exit from the tray before replacing it.
+
+Run `& ".\Quota Desktop.exe" --verify-update` to check a newer archive without installation or a Dualog connection. Exit codes are 0 for a verified download, 3 for no update and 1 for failure.
+
+Build with PowerShell 7, Visual Studio C++ x64 tools, the Windows SDK, CMake, Ninja and 7-Zip on PATH.
+
+```powershell
+pwsh -NoProfile -File scripts/build.ps1 -Test -Package
+```
+
+The script reuses `.deps`, fetches missing wxWidgets and nlohmann/json sources, checks their SHA-256 hashes and writes the EXE and ZIP to `dist`. Tests use local fixtures and a demo profile. Live password changes, Wi-Fi recovery and a clean Windows 10 installation require separate checks.
+
+Set `BASE_VERSION` in CMakeLists.txt and write both languages under the matching `## vX.Y.Z` in [CHANGELOG.md](CHANGELOG.md). Local builds end in .0. The [workflow](.github/workflows/WindowsRelease.yml) uses the run number as the fourth component. Code pushes and manual runs on main publish the tested ZIP with only that section in the release notes. After publication the workflow adds the full release link to the changelog. Documentation-only pushes skip the build.
+
+[MIT license](LICENSE) · [Third-party notices](notices.txt)

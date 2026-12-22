@@ -36,6 +36,12 @@ inline wxString quotaCountdown(int seconds, bool russian) {
         return duration(seconds);
     return wxString::Format("%d", seconds / day) + (russian ? W(" дн. ") : W("d ")) + duration(seconds % day);
 }
+inline wxString downloadStatus(std::uint64_t bytes, std::uint64_t total, bool russian) {
+    // Release metadata guarantees a non-zero size of at most 64 MiB.
+    return wxString::Format("%d%%   %.2f / %.2f ", int(bytes * 100 / total), bytes / 1000000.,
+                            total / 1000000.) + W(russian ? "МБ" : "MB") +
+           (bytes == total ? W(russian ? "   Проверка…" : "   Verifying…") : wxString{});
+}
 inline wxString now() {
     return wxDateTime::Now().Format("%H:%M:%S");
 }
@@ -104,7 +110,7 @@ class Frame : public wxFrame {
     Clock::time_point nextProfileProbe{};
     std::future<std::optional<UpdateInfo>> checking;
     std::future<std::function<void()>> downloading;
-    bool offerOpen = false;
+    bool offerOpen = false, discardUpdate = false;
     bool manualCheck = false;
     Clock::time_point tick{}, scan{}, retryCheck{};
     std::string ip, remote, networkKey, secret, nextSecret;

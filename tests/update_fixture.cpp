@@ -3,6 +3,7 @@
 #include <wx/init.h>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <windows.h>
 
@@ -31,7 +32,12 @@ int wmain(int argc, wchar_t** argv) {
     candidate.size = std::filesystem::file_size(folder / "fixture.zip");
     candidate.sha256 = std::string(args[2].begin(), args[2].end());
     try {
-        auto install = quota::PrepareUpdate(candidate);
+        std::uint64_t received = 0;
+        auto install = std::async(std::launch::async, [&] {
+            return quota::PrepareUpdate(candidate, [&](auto count) { received = count; });
+        }).get();
+        if (received != candidate.size)
+            return 6;
         install();
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

@@ -1,4 +1,26 @@
+## v1.0.13
+
+### What's new
+
+- The update window shows download progress, transferred bytes and the verification stage.
+- Fixed update startup when the executable or temporary folder is reached through a Windows directory junction.
+- Update errors identify the step that failed and include the Windows error code when available.
+- Compact mode labels the renewal countdown in the selected language.
+- The update window now shows changes since your installed build, including skipped releases, without repeating the same items.
+- If GitHub cannot return the full history, you can still review the latest release and download the verified update.
+
+### Что нового
+
+- В окне обновления видны процент загрузки, скачанный объём и этап проверки архива.
+- Исправлен запуск обновления при доступе к программе или временной папке через точку соединения Windows.
+- При ошибке обновления виден этап сбоя и, если доступен, код ошибки Windows.
+- В компактном режиме подпись таймера продления отображается на выбранном языке.
+- Окно обновления показывает изменения с установленной сборки, включая пропущенные релизы. Повторяющиеся пункты выводятся один раз.
+- Если GitHub не вернул всю историю, можно прочитать описание последнего релиза и скачать проверенное обновление.
+
 ## v1.0.12
+
+> [v1.0.12.2](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.12.2)
 
 ### What's new
 

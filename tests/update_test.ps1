@@ -1,7 +1,12 @@
-param([string]$Old,[string]$Next)
+param([string]$Old,[string]$Next,[switch]$ViaJunction)
 $ErrorActionPreference = 'Stop'
-$dir = Join-Path ([IO.Path]::GetTempPath()) ("QuotaDesktop test " + [guid]::NewGuid().ToString("N"))
+$dir = Join-Path ([IO.Path]::GetTempPath()) ("QuotaDesktop тест " + [guid]::NewGuid().ToString("N"))
 $null = New-Item -ItemType Directory -Path $dir
+$physical = $dir
+if ($ViaJunction) {
+    $dir = "$physical-link"
+    $null = New-Item -ItemType Junction -Path $dir -Target $physical
+}
 $target = Join-Path $dir 'Quota Desktop.exe'
 $archive = Join-Path $dir 'fixture.zip'
 $marker = Join-Path $dir 'restarted.txt'
@@ -41,5 +46,8 @@ try {
             }
         }
     }
-    if (!(Get-ChildItem -Force -LiteralPath $dir)) {Remove-Item -LiteralPath $dir}
+    if ($ViaJunction -and (Get-Item -LiteralPath $dir).LinkType -eq 'Junction') {
+        Remove-Item -LiteralPath $dir
+    }
+    if (!(Get-ChildItem -Force -LiteralPath $physical)) {Remove-Item -LiteralPath $physical}
 }

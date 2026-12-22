@@ -1,4 +1,5 @@
 #include "ui.h"
+#include <dwmapi.h>
 #include <wx/snglinst.h>
 #include <wx/modalhook.h>
 namespace quota {
@@ -154,7 +155,6 @@ void Frame::simulate(Action a, Device target, bool stop) {
     auto& p = profile();
     ip = "192.0.2.42";
     remote = "192.0.2.1";
-    remote = "192.0.2.1";
     if (a == Action::Probe)
         a = requestLogin ? Action::Login : Action::Refresh;
     requestLogin = false;
@@ -229,6 +229,10 @@ void Frame::selfTest() {
             throw std::runtime_error("UI smoke test");
     };
     check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
+    check(downloadStatus(0, 2000000, false).StartsWith("0%"));
+    check(downloadStatus(999999, 2000000, true).StartsWith("49%"));
+    check(downloadStatus(2000000, 2000000, true).Contains(W("Проверка")));
+    check(downloadStatus(2000000, 2000000, false).Contains("Verifying"));
     check(quotaCountdown(-1, true) == W("—"));
     check(quotaCountdown(86400, true) == "24:00:00");
     check(quotaCountdown(86401, true) == W("1 дн. 00:00:01"));
@@ -359,30 +363,42 @@ void Frame::selfTest() {
         stale.snap.authenticated = false;
         apply(std::move(stale));
         check(session == old && state.authenticated && !profile().loggedOut);
-        if (wxGetenv("QUOTA_UI_CAPTURE") && lang == 2) {
-            wxInitAllImageHandlers();
+        if (wxGetenv("QUOTA_UI_CAPTURE")) {
+            if (lang == 1)
+                wxInitAllImageHandlers();
             auto capturePage = [&](const char* file) {
                 Layout();
                 root->Layout();
-                Update();
-                wxBitmap bitmap(GetClientSize());
+                RedrawWindow(HWND(GetHandle()), nullptr, nullptr,
+                             RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW);
+                wxYieldIfNeeded();
+                wxMilliSleep(220);
+                wxBitmap bitmap(GetSize());
                 wxMemoryDC dc(bitmap);
-                PrintWindow(HWND(GetHandle()), HDC(dc.GetHDC()), PW_CLIENTONLY);
+                check(PrintWindow(HWND(GetHandle()), HDC(dc.GetHDC()), PW_RENDERFULLCONTENT) != FALSE);
                 dc.SelectObject(wxNullBitmap);
-                bitmap.SaveFile(file, wxBITMAP_TYPE_PNG);
+                RECT window{}, frame{};
+                const auto hwnd = HWND(GetHandle());
+                check(GetWindowRect(hwnd, &window) &&
+                      SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &frame, sizeof(frame))));
+                const wxRect visible(frame.left - window.left, frame.top - window.top,
+                                     frame.right - frame.left, frame.bottom - frame.top);
+                check(wxRect(GetSize()).Contains(visible) && !visible.IsEmpty());
+                check(bitmap.GetSubBitmap(visible).SaveFile(W(file) + (lang == 1 ? "-en.png" : "-ru.png"),
+                                                            wxBITMAP_TYPE_PNG));
             };
-            Move(-20000, -20000);
+            CentreOnScreen();
             ShowWithoutActivating();
-            capturePage("internet.png");
+            capturePage("internet");
             book->ChangeSelection(2);
-            capturePage("usage.png");
+            capturePage("usage");
             book->ChangeSelection(3);
-            capturePage("more.png");
+            capturePage("more");
             Hide();
             toggle();
-            Move(-20000, -20000);
+            CentreOnScreen();
             ShowWithoutActivating();
-            capturePage("mini.png");
+            capturePage("compact");
             Hide();
             toggle();
         }

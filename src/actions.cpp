@@ -134,6 +134,8 @@ void Frame::prefsDialog() {
     if (rebuild) {
         capture();
         build();
+        if (demo && !state.period.empty())
+            state.period = T("Daily", "Сутки").utf8_string();
         bindProfileFields();
         renderLists();
         book->ChangeSelection(3);
@@ -306,10 +308,11 @@ void Frame::showAbout() {
     wxString text;
     for (int id : {103, 102}) {
         auto res = FindResourceW(h, MAKEINTRESOURCEW(id), RT_RCDATA);
-        if (res)
-            text += wxString::FromUTF8(static_cast<char*>(LockResource(LoadResource(h, res))),
-                                       SizeofResource(h, res)) +
+        if (res) {
+            std::string_view data(static_cast<char*>(LockResource(LoadResource(h, res))), SizeofResource(h, res));
+            text += (id == 103 ? W(LocalizedChangelog(data, ru)) : wxString::FromUTF8(data.data(), data.size())) +
                     "\n\n";
+        }
     }
     z->Add(new wxTextCtrl(&d, wxID_ANY, text, wxDefaultPosition, wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE), 1,
            wxEXPAND | wxALL, 9);
@@ -343,15 +346,31 @@ void Frame::updatePoll() {
                                                           (state.nextRenew >= 0 && state.nextRenew < 120)));
     };
     if (downloading.valid() && downloading.wait_for(0s) == std::future_status::ready) {
+        if (discardUpdate) {
+            downloading = {};
+            discardUpdate = false;
+            record(0, T("Update cancelled", "Обновление отменено"));
+            return;
+        }
         if (postpone())
             return;
+        auto stage = T("Download and verification", "Загрузка и проверка");
+        auto failed = [&](wxString detail) {
+            refreshView();
+            auto message = T("Update failed", "Не удалось обновить приложение") + "\n" + stage + "\n" + detail;
+            record(3, message);
+            wxMessageBox(message, "Quota Desktop", wxOK | wxICON_ERROR, this);
+        };
         try {
             auto install = downloading.get();
+            stage = T("Starting the update helper", "Запуск помощника обновления");
             install();
+            stage = T("Closing the application", "Завершение приложения");
             quit();
+        } catch (const std::runtime_error& error) {
+            failed(W(error.what()));
         } catch (...) {
-            refreshView();
-            tell(T("Update failed", "Не удалось обновить приложение"));
+            failed(T("Unexpected error", "Непредвиденная ошибка"));
         }
         return;
     }
@@ -391,16 +410,71 @@ void Frame::updatePoll() {
                               wxTE_MULTILINE | wxTE_READONLY),
                1, wxALL | wxEXPAND, 10);
         auto r = row(z);
-        button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] { d.EndModal(wxID_YES); }, 1);
-        button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); }, 1)->SetDefault();
-        if (d.ShowModal() != wxID_YES || closing)
-            return;
-        if (!ready() || postpone()) {
-            tell(T("Try again after the session check", "Повторите после проверки сессии"));
-            return;
+        auto received = std::make_shared<std::atomic_uint64_t>(0);
+        auto cancelled = std::make_shared<std::atomic_bool>(false);
+        auto downloadBar = new wxGauge(&d, wxID_ANY, 100);
+        z->Insert(z->GetItemCount() - 1, downloadBar, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
+        downloadBar->Hide();
+        auto status = label(&d, r, "", false, 1);
+        status->Hide();
+        wxTimer progress(&d);
+        auto renderProgress = [&] {
+            auto bytes = received->load();
+            downloadBar->SetValue(int(bytes * 100 / info->size));
+            status->SetLabel(downloadStatus(bytes, info->size, ru));
+        };
+        d.Bind(wxEVT_TIMER, [&](wxTimerEvent&) {
+            renderProgress();
+            if (downloading.wait_for(0s) == std::future_status::ready) {
+                progress.Stop();
+                d.EndModal(wxID_OK);
+            }
+        }, progress.GetId());
+        auto later = button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); });
+        later->SetDefault();
+        wxButton* start = nullptr;
+        start = button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] {
+            if (closing || downloading.valid())
+                return;
+            if (!ready() || postpone()) {
+                wxMessageBox(T("Try again after the session check", "Повторите после проверки сессии"),
+                             "Quota Desktop", wxOK | wxICON_INFORMATION, &d);
+                return;
+            }
+            try {
+                downloading = std::async(std::launch::async, [v = *info, received, cancelled] {
+                    return PrepareUpdate(v, [received, cancelled](auto n) {
+                        if (cancelled->load())
+                            throw std::runtime_error("Download cancelled");
+                        received->store(n);
+                    });
+                });
+            } catch (...) {
+                d.EndModal(wxID_ABORT);
+                return;
+            }
+            start->Hide();
+            later->SetLabel(T("Restart in background", "В фоне с перезапуском"));
+            later->SetMinSize(later->GetBestSize());
+            later->SetFocus();
+            d.SetTitle(T("Downloading update", "Загрузка обновления"));
+            record(0, d.GetTitle());
+            downloadBar->Show();
+            status->Show();
+            renderProgress();
+            d.Layout();
+            if (!progress.Start(100))
+                d.EndModal(wxID_CANCEL);
+        }, 1);
+        d.SetMinSize(d.FromDIP(wxSize(460, 250)));
+        const int choice = d.ShowModal();
+        progress.Stop();
+        if (choice == wxID_ABORT)
+            tell(T("Cannot start download", "Не удалось начать загрузку"));
+        if (downloading.valid() && choice != wxID_OK && choice != wxID_NO) {
+            cancelled->store(true);
+            discardUpdate = true;
         }
-        downloading = std::async(std::launch::async, [v = *info] { return PrepareUpdate(v); });
-        record(0, T("Downloading update", "Загрузка обновления"));
         refreshView();
     } catch (...) {
         auto error = T("Update service unavailable", "Сервис обновлений недоступен");

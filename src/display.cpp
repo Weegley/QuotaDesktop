@@ -189,7 +189,7 @@ void Frame::refreshView() {
     estimate->SetLabelText(forecast);
     auto time = T("Session   ", "Сессия   ") + duration(s.remaining);
     sessionTime->SetLabelText(time);
-    smallTime->SetLabelText(time + "    Renew   " + duration(s.nextRenew));
+    smallTime->SetLabelText(time + T("    Next renewal   ", "    До продления   ") + duration(s.nextRenew));
     renewTime->SetLabelText(T("Next renewal   ", "До продления   ") + duration(s.nextRenew));
     last->SetLabelText(T("Last renewal   ", "Последнее продление   ") + value(s.lastRenew));
     bool ok = !busy(), can = ok && own(), open = can && s.connected;

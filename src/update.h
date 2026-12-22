@@ -11,6 +11,8 @@ namespace quota {
 
 inline constexpr std::string_view updateRepository = "Weegley/QuotaDesktop";
 
+std::string LocalizedChangelog(std::string_view text, bool russian);
+
 struct UpdateInfo {
     std::string version;
     std::string notes;
@@ -26,7 +28,8 @@ std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion,
 
 // Prepare in background. Invoke returned function only when session work is idle,
 // then exit normally. Dropping it instead cancels and removes the staged files.
-std::function<void()> PrepareUpdate(const UpdateInfo& update);
+using DownloadProgress = std::function<void(std::uint64_t received)>;
+std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProgress& progress = {});
 
 // Call before opening the main window or starting any network activity.
 // A value is the exit code of an internal update operation.
