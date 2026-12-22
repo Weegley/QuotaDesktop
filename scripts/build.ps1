@@ -19,7 +19,7 @@ if (!$vs) {throw 'Visual Studio C++ x64 is required'}
 Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
 Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64' | Out-Null
 New-Item -ItemType Directory -Force .deps\nlohmann | Out-Null
-Get-PinnedFile .deps\nlohmann\json.hpp 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp' '5F09D1EEBE9B3557F21DF155869AF13BCDE79B74A0748F82CA946E8CC088AAA0'
+Get-PinnedFile .deps\nlohmann\json.hpp 'https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp' 'AAF127C04CB31C406E5B04A63F1AE89369FCCDE6D8FA7CDDA1ED4F32DFC5DE63'
 Get-PinnedFile .deps\wx.7z 'https://github.com/wxWidgets/wxWidgets/releases/download/v3.2.8.1/wxWidgets-3.2.8.1.7z' '43B0FF8C6EC21761A4E1C0113AD62674365F308D2A135D15BFB93F6F237020A9'
 if (!(Test-Path .deps\wx\CMakeLists.txt)) {
     Invoke-Checked 7z.exe @('x','-y','.deps\wx.7z','-o.deps\wx')
