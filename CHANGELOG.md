@@ -1,3 +1,17 @@
+## v1.0.17
+
+### What's new
+
+- Quota and session renewal now follow verified provider changes, including switches between Starlink and VSAT. The log records channel changes.
+- When the remaining quota is unknown, you can confirm a manual update download. Downloads stay blocked at the quota limit.
+- Select DEBUG in the log to see request timings, HTTP status codes and the reasons for quota and renewal decisions.
+
+### Что нового
+
+- При смене провайдера, в том числе при переходах между Starlink и VSAT, программа проверяет квоту нового канала и пересчитывает время до продления сессии. Смена канала видна в журнале.
+- Если остаток квоты неизвестен, скачивание обновления можно подтвердить вручную. При достижении лимита загрузка по-прежнему заблокирована.
+- Фильтр DEBUG в журнале показывает длительность запросов, коды ответов HTTP и причины, по которым программа принимает или отклоняет данные о квоте и продлевает сессию.
+
 ## v1.0.17.9
 
 > [v1.0.17.9](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.9)

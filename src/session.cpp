@@ -1,6 +1,42 @@
 #include "ui.h"
+#include <cstdio>
 namespace quota {
+void DebugLog::add(std::string text) {
+    SYSTEMTIME t{};
+    GetLocalTime(&t);
+    char stamp[40];
+    std::snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%03d   DEBUG   ", t.wHour, t.wMinute, t.wSecond,
+                  t.wMilliseconds);
+    std::lock_guard lock(mutex);
+    if (lines.size() >= 2048)
+        lines.pop_front();
+    lines.push_back(stamp + text);
+}
+Response DebugLog::request(Client& client, const std::string& method, const std::string& path,
+                           const std::string& body) {
+    // Only internal endpoint names. Strip queries, device addresses and session IDs.
+    auto route = path.substr(0, path.find('?'));
+    if (route.starts_with("/api/v1/"))
+        route.erase(0, 8);
+    if (auto id = route.find_first_of("0123456789"); id != std::string::npos)
+        route.replace(id, std::string::npos, "{id}");
+    auto label = method + " " + route;
+    add(label + " start");
+    const auto start = Clock::now();
+    auto reply = client.request(method, path, body);
+    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
+    add(label + " HTTP=" + std::to_string(reply.status) + " ms=" + std::to_string(ms) +
+        (reply.status ? "" : " error=" + client.error()));
+    return reply;
+}
 namespace {
+const char* actionName(Action action) {
+    static constexpr const char* names[] = {"Tick", "Refresh", "Probe", "Login", "Logout", "Connect",
+                                             "Disconnect", "Renew", "DisconnectDevice", "ChangePassword",
+                                             "Usage", "Wallet"};
+    static_assert(std::size(names) == static_cast<size_t>(Action::Wallet) + 1);
+    return names[static_cast<size_t>(action)];
+}
 std::string networkMessage(const std::string& error, bool russian) {
     if (russian) {
         if (error == "Cannot verify the current Wi-Fi SSID")
@@ -157,12 +193,17 @@ void Frame::testServer(bool login) {
             refreshView();
             return;
         }
+        debugLog->add("Probe GET Ship start");
         pending = Action::Probe;
         requestLogin = false;
         probeInfo = T("Checking server…", "Проверка сервера…");
-        job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru] {
+        job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru, log = debugLog] {
             Result out;
+            const auto start = Clock::now();
             auto probe = probeServer(server, adapter, lang);
+            log->add("Probe GET Ship ms=" + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()) +
+                " reachable=" + std::to_string(probe.result.reachable));
             out.snap = std::move(probe.result);
             out.ip = probe.local;
             out.remote = probe.remote;
@@ -271,7 +312,11 @@ void Frame::run(Action a, Device target, bool stop) {
         f.pausedSession = r.deviceId;
     }
     pending = a;
-    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r)]() mutable {
+    debugLog->add(std::string("action=") + actionName(a) + " start bound=" + std::to_string(!f.adapter.empty()) +
+                  " keepAlive=" + std::to_string(r.options.keepAlive) +
+                  " autoConnect=" + std::to_string(r.options.autoConnect) +
+                  " reserveMB=" + std::to_string(r.options.reserveMB));
+    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog]() mutable {
         Result out;
         out.source = ctx;
         auto& http = ctx->http;
@@ -283,7 +328,12 @@ void Frame::run(Action a, Device target, bool stop) {
         out.snap.loggedOut = f.loggedOut;
         if (f.keepWifi && resumeConnectedWifi(f.adapter, f.ssid, ctx->cancelled))
             ctx->wifiRetry = {};
-        if (!http.prepare()) {
+        const auto start = Clock::now();
+        const bool prepared = http.prepare();
+        log->add("network prepare ms=" + std::to_string(
+                     std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()) +
+                 (prepared ? " ok" : " error=" + http.error()));
+        if (!prepared) {
             ctx->core.networkLost();
             if (!ctx->cancelled && f.keepWifi && r.action == Action::Tick && !f.adapter.empty() &&
                 !f.ssid.empty() && Clock::now() >= ctx->wifiRetry && !wifiPaused(f.adapter, f.ssid)) {
@@ -309,7 +359,7 @@ void Frame::run(Action a, Device target, bool stop) {
         auto transport = [&](auto& method, auto& path, auto& body) {
             if (ctx->cancelled || ctx->wake)
                 return Response{};
-            return http.request(method, path, body);
+            return log->request(http, method, path, body);
         };
         if (r.action != Action::Probe && r.action != Action::Logout && r.action != Action::Login &&
             r.action != Action::ChangePassword && r.options.autoLogin && r.options.remember &&
@@ -336,6 +386,14 @@ void Frame::apply(Result result) {
     auto& p = profile();
     auto& s = result.snap;
     auto a = pending;
+    debugLog->add(std::string("action=") + actionName(a) + " error=" + std::to_string(s.error) +
+                  " reachable=" + std::to_string(s.reachable) + " authenticated=" + std::to_string(s.authenticated) +
+                  " ownerKnown=" + std::to_string(s.ownerKnown) + " connected=" + std::to_string(s.connected) +
+                  " quotaKnown=" + std::to_string(s.quotaKnown) + " quotaBlocked=" + std::to_string(s.quotaBlocked) +
+                  " remainingSec=" + std::to_string(s.remaining) + " nextRenewSec=" + std::to_string(s.nextRenew));
+    if (!s.debug.empty())
+        debugLog->add(s.debug);
+    flushDebug();
     if (a == Action::Probe && !result.source) {
         probeInfo =
             s.error ? W(s.message)
@@ -436,6 +494,12 @@ void Frame::apply(Result result) {
         save();
     }
     auto& old = state;
+    if (s.connected && old.connected && s.quotaKnown && old.carrierId && old.carrierId != s.carrierId) {
+        auto name = W(s.provider).Left(64);
+        name.Replace("\r", " ");
+        name.Replace("\n", " ");
+        record(0, T("Server channel changed: ", "Канал сервера изменился: ") + name);
+    }
     if (s.connected && s.ownerKnown && (!old.connected || !old.ownerKnown))
         notify(old.sessionId ? 2 : 0, T("Connected", "Подключено"));
     if (old.connected && old.ownerKnown && (!s.connected || !s.ownerKnown))
@@ -511,7 +575,7 @@ void Frame::scanNetwork(bool initial) {
     // A separate, anonymous client validates both the route and installation.
     // No credentials, cookies or mutations cross profiles.
     profileCheck = std::async(std::launch::async, [candidate, server = f.server, adapter = f.adapter,
-                                                   ssid = f.ssid, network = f.network, ship = f.trusted] {
+                                                   ssid = f.ssid, network = f.network, ship = f.trusted, log = debugLog] {
         try {
             Client http(server, adapter, ssid);
             if (!http.prepare() || !http.identified() || http.networkId() != network)
@@ -521,7 +585,7 @@ void Frame::scanNetwork(bool initial) {
             auto verified = Core().run(probe, [&](auto& method, auto& path, auto& body) {
                 if (method != "GET" || path != "/api/v1/Ship" || !body.empty())
                     return Response{};
-                return http.request(method, path);
+                return log->request(http, method, path);
             });
             return verified.reachable && !verified.error && verified.shipKey == ship ? candidate : -1;
         } catch (...) {
@@ -558,6 +622,7 @@ void Frame::poll() {
     } guard{modal};
     modal = true;
     try {
+        flushDebug();
         if (draftDue != Clock::time_point{} && Clock::now() >= draftDue)
             save();
         if (job.valid() && job.wait_for(0s) == std::future_status::ready) {

@@ -236,9 +236,10 @@ void Frame::build() {
     page(T("Log", "Журнал"));
     r = row(z);
     filter = new wxChoice(p, wxID_ANY);
-    for (auto title : {T("All", "Все"), W("INFO"), W("OK"), W("WARN"), W("ERROR")})
-        filter->Append(title);
-    filter->SetSelection(0);
+    for (auto level : {T("All", "Все"), W("INFO"), W("OK"), W("WARN"), W("ERROR"), W("DEBUG"),
+                       T("Without DEBUG", "Без DEBUG")})
+        filter->Append(level);
+    filter->SetSelection(6);
     r->Add(filter, 1, wxRIGHT, 10);
     filter->Bind(wxEVT_CHOICE, [this](auto&) { renderLog(); });
     autoScroll = check(p, r, T("Auto-scroll", "Автопрокрутка"), true);
@@ -249,7 +250,9 @@ void Frame::build() {
     button(
         p, r, T("Clear", "Очистить"),
         [this] {
+            flushDebug();
             history.clear();
+            debugHistory.clear();
             renderLog();
             if (!demo)
                 try {
@@ -278,6 +281,8 @@ void Frame::build() {
     footer = label(root, r, " ", false, 1);
     showUpdateStatus();
     book->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
+        if (e.GetSelection() == 4)
+            renderLog();
         usagePending = e.GetSelection() == 2 && !(job.valid() && pending == Action::Usage);
         if (usagePending && !dispatchUsage())
             refreshView();

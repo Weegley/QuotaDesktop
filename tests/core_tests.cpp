@@ -18,12 +18,12 @@ struct Fixture {
     Id now = 100, current = 310001;
     Core core{[this] { return now; }};
     Request req;
-    Id session = 90000000001234;
+    Id session = 90000000001234, binding = 0;
     int seconds = 3550, stopReason = 4, maxDevices = 2;
     std::string started = "2026-12-22T02:59:10Z", ended = "2026-12-22T03:01:00Z";
     std::string periodStart = "2026-12-22T00:00:00Z", serverNow = "2026-12-22T03:00:00Z",
                 periodEnd = "2026-12-23T00:00:00Z";
-    double mb = 15.5;
+    double mb = 15.5, limit = 1536;
     bool auth = true, online = true, foreign = false, missing = false, switchId = false;
     bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
     int shipRequests = 0;
@@ -91,6 +91,8 @@ struct Fixture {
         Json device = {{"id", session},        {"ipAddress", req.localIp},
                        {"status", 0},          {"remainingTimeSec", seconds},
                        {"logonTime", started}, {"logoutTime", nullptr}};
+        if (binding)
+            device["carrierVesselId"] = binding;
         if (path == "Internet/Login/IsLoggedIn")
             return online && !foreign ? ok(session) : ok(false);
         if (path == "Internet/Login/IsSomeoneLoggedIn") {
@@ -126,7 +128,7 @@ struct Fixture {
                        {"maxNumberOfDevices", limitUnknown ? Json(nullptr) : Json(maxDevices)}});
         if (path == "Internet/Quota/Carrier?carrierId=" + std::to_string(current))
             return ok({{"carrierId", current},
-                       {"freeQuota", 1536},
+                       {"freeQuota", limit},
                        {"periodName", "Day"},
                        {"periodDetails",
                         {{"periodStart", periodStart}, {"currentTime", serverNow}, {"periodEnd", periodEnd}}}});
@@ -242,11 +244,146 @@ void testQuota() {
     f.current++;
     f.mb = 1536;
     f.now += 90;
-    CHECK(!f.run(Action::Tick).quotaKnown && f.posts.size() == 2);
+    CHECK(f.run(Action::Tick).quotaBlocked && f.posts.size() == 2);
+    f.now += 15;
+    CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
     Fixture switched;
     switched.switchId = true;
     switched.mb = 1536;
     CHECK(!switched.run(Action::Tick).quotaKnown && switched.posts.empty());
+    switched.switchId = false;
+    ++switched.current;
+    switched.mb = 1;
+    switched.now += 5;
+    CHECK(switched.run(Action::Tick).quotaKnown && switched.posts.empty());
+
+    Fixture roaming;
+    CHECK(roaming.run(Action::Tick).quotaKnown);
+    ++roaming.current;
+    roaming.limit = 10000;
+    roaming.mb = 2;
+    roaming.now += 15;
+    auto vsat = roaming.run(Action::Tick);
+    CHECK(vsat.connected && vsat.quotaKnown && vsat.limit - vsat.used == 9998 &&
+          vsat.nextRenew > 0 && !vsat.error && roaming.posts.empty());
+    roaming.mb = 10000;
+    for (int i = 0; i < 2; ++i) {
+        roaming.now += 60;
+        auto depleted = roaming.run(Action::Tick);
+        CHECK(depleted.connected && depleted.quotaKnown && depleted.quotaBlocked &&
+              depleted.nextRenew < 0 && roaming.posts.empty());
+    }
+    --roaming.current;
+    roaming.limit = 1536;
+    roaming.mb = 1;
+    roaming.now += 5;
+    auto recovered = roaming.run(Action::Tick);
+    CHECK(recovered.quotaKnown && recovered.limit == 1536 && recovered.nextRenew > 0 && roaming.posts.empty());
+    roaming.binding = roaming.current + 1;
+    CHECK(!roaming.run(Action::Refresh).quotaKnown && roaming.posts.empty());
+    roaming.binding = roaming.current;
+    CHECK(roaming.run(Action::Refresh).quotaKnown && roaming.posts.empty());
+
+    Fixture renew;
+    CHECK(renew.run(Action::Tick).quotaKnown);
+    ++renew.current;
+    renew.seconds = 200;
+    renew.now += 15;
+    auto due = renew.run(Action::Tick);
+    CHECK(due.quotaKnown && due.connected && renew.posts.size() == 1 &&
+          renew.posts.front() == "Internet/Login/Renew");
+
+    Fixture bound;
+    CHECK(bound.run(Action::Tick).quotaKnown);
+    bound.binding = bound.current;
+    CHECK(bound.run(Action::Refresh).quotaKnown);
+    bound.binding = 0;
+    ++bound.current;
+    CHECK(!bound.run(Action::Refresh).quotaKnown && bound.posts.empty());
+    bound.binding = bound.current;
+    CHECK(bound.run(Action::Refresh).quotaKnown && bound.posts.empty());
+
+    Fixture stoppedOnVsat;
+    CHECK(stoppedOnVsat.run(Action::Tick).quotaKnown);
+    ++stoppedOnVsat.current;
+    CHECK(stoppedOnVsat.run(Action::Refresh).quotaKnown);
+    stoppedOnVsat.online = false;
+    stoppedOnVsat.stopReason = 2;
+    CHECK(stoppedOnVsat.run(Action::Refresh).quotaBlocked);
+    CHECK(stoppedOnVsat.run(Action::Connect).quotaBlocked && stoppedOnVsat.posts.empty());
+
+    Fixture uncertain;
+    uncertain.switchId = true;
+    CHECK(!uncertain.run(Action::Tick).quotaKnown);
+    uncertain.switchId = uncertain.online = false;
+    uncertain.stopReason = 2;
+    uncertain.now += 5;
+    CHECK(uncertain.run(Action::Tick).quotaBlocked && uncertain.posts.empty());
+    CHECK(uncertain.run(Action::Connect).quotaBlocked && uncertain.posts.empty());
+    uncertain.periodStart = uncertain.periodEnd;
+    uncertain.periodEnd = "2026-12-24T00:00:00Z";
+    uncertain.serverNow = "2026-12-23T00:00:01Z";
+    CHECK(uncertain.run(Action::Connect).connected && uncertain.posts.size() == 1);
+
+    Fixture stopped;
+    stopped.binding = stopped.current;
+    CHECK(stopped.run(Action::Tick).quotaKnown);
+    ++stopped.current;
+    stopped.periodEnd = "2026-12-22T04:00:00Z";
+    CHECK(!stopped.run(Action::Refresh).quotaKnown);
+    --stopped.current;
+    stopped.online = false;
+    stopped.stopReason = 3;
+    stopped.periodStart = stopped.periodEnd;
+    stopped.serverNow = "2026-12-22T04:30:00Z";
+    stopped.periodEnd = "2026-12-23T00:00:00Z";
+    stopped.now += 5;
+    CHECK(stopped.run(Action::Tick).quotaBlocked && stopped.posts.empty());
+}
+void testDebugTrace() {
+    Fixture f;
+    f.auth = false;
+    f.req.russian = true;
+    f.req.password = "secret-debug-password";
+    auto s = f.run(Action::Tick);
+    CHECK(s.debug.find("session=own") != std::string::npos);
+    CHECK(s.debug.find("carrier=310001") != std::string::npos);
+    CHECK(s.debug.find("quotaCheck=confirmed") != std::string::npos);
+    CHECK(s.debug.find("channel=inferred") != std::string::npos);
+    CHECK(s.debug.find("renew=scheduled nextRenewSec=3250") != std::string::npos);
+    CHECK(s.debug.find("pollInSec=15") != std::string::npos);
+    for (const auto& value : {f.req.localIp, f.req.username, f.req.password, std::to_string(f.session), s.email,
+                              s.vessel, s.provider, s.resetUtc, s.version, s.shipKey})
+        CHECK(!value.empty() && s.debug.find(value) == std::string::npos);
+    CHECK(s.debug.find_first_of("/\r\n") == std::string::npos);
+    CHECK(f.core.countdown().debug.empty() && f.run(Action::Tick).debug.empty());
+    f.now += 15;
+    CHECK(f.run(Action::Tick).debug.find("quotaCheck=cached") != std::string::npos);
+
+    f.switchId = true;
+    s = f.run(Action::Refresh);
+    CHECK(s.debug.find("gateway=310002 quotaCheck=gateway_changed") != std::string::npos);
+    CHECK(s.debug.find("renew=quota_unknown") != std::string::npos);
+    CHECK(s.debug.find("pollInSec=5") != std::string::npos);
+    f.switchId = false;
+    ++f.current;
+    s = f.run(Action::Refresh);
+    CHECK(s.quotaKnown && s.debug.find("channel=gateway") != std::string::npos);
+    f.binding = f.current - 1;
+    s = f.run(Action::Refresh);
+    CHECK(s.debug.find("channel=mismatch") != std::string::npos);
+    CHECK(s.debug.find("renew=channel_mismatch") != std::string::npos);
+    --f.current;
+    f.periodEnd = f.serverNow;
+    CHECK(f.run(Action::Refresh).debug.find("quotaCheck=period_expired") != std::string::npos);
+    f.periodEnd = "2026-12-23T00:00:00Z";
+    f.mb = -1;
+    CHECK(f.run(Action::Refresh).debug.find("quotaCheck=invalid_usage") != std::string::npos);
+    f.unavailable = true;
+    s = f.run(Action::Refresh);
+    CHECK(s.debug.find("failureStatus=0") != std::string::npos);
+    CHECK(s.debug.find("retryInSec=5") != std::string::npos);
+    CHECK(s.debug.find("quotaCheck=") == std::string::npos);
 }
 void testExpectedSession() {
     for (auto action : {Action::Disconnect, Action::Renew, Action::Logout}) {
@@ -574,7 +711,8 @@ void testRenewRetryLimit() {
     for (int attempt = 0; attempt < 6; ++attempt) {
         f.now += 15;
         f.seconds -= 15;
-        f.run(Action::Tick);
+        const auto s = f.run(Action::Tick);
+        CHECK(s.debug.find(attempt < 4 ? "renew=sent" : "renew=retry_limit") != std::string::npos);
     }
     CHECK(f.posts.size() == 4);
     Fixture manual;
@@ -583,11 +721,23 @@ void testRenewRetryLimit() {
     CHECK(manual.run(Action::Renew).error && manual.posts.empty());
 }
 } // namespace
-int main() {
+int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--stress") {
+            Fixture f;
+            const auto carrier = f.current;
+            for (int i = 0; i < 100000; ++i) {
+                f.current = carrier + (i % 4 == 1);
+                f.now += 15;
+                auto s = f.run(i % 20 ? Action::Tick : Action::Usage);
+                CHECK(s.quotaKnown && s.carrierId == f.current && s.nextRenew > 0 && f.posts.empty());
+            }
+            return 0;
+        }
         testOwnership();
         testSession();
         testQuota();
+        testDebugTrace();
         testAuth();
         testHire();
         testProtection();

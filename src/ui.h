@@ -12,6 +12,7 @@
 #include <future>
 #include <atomic>
 #include <deque>
+#include <mutex>
 #include <algorithm>
 #include <fstream>
 
@@ -71,6 +72,14 @@ inline wxCheckBox* check(wxWindow* p, wxSizer* z, wxString text, bool on) {
     z->Add(w, 1, wxALIGN_CENTER_VERTICAL | wxRIGHT, 5);
     return w;
 }
+// Workers never touch wx controls or retain a pointer to the frame.
+struct DebugLog {
+    std::mutex mutex;
+    std::deque<std::string> lines;
+    void add(std::string text);
+    Response request(Client& client, const std::string& method, const std::string& path,
+                     const std::string& body = {});
+};
 struct Session {
     std::atomic_bool cancelled = false, wake = false;
     Core core;
@@ -145,7 +154,16 @@ class Frame : public wxFrame {
     wxTextCtrl *host{}, *user{}, *pass{}, *logView{};
     wxChoice *profiles{}, *channel{}, *filter{};
     wxListCtrl *devices{}, *totals{}, *days{};
-    std::deque<std::pair<int, wxString>> history;
+    struct LogEntry {
+        uint64_t order;
+        int level;
+        wxString line;
+    };
+    uint64_t logOrder = 0;
+    std::deque<LogEntry> history, debugHistory;
+    std::shared_ptr<DebugLog> debugLog = std::make_shared<DebugLog>();
+    void flushDebug();
+    Clock::time_point checkStarted{}, downloadStarted{};
     Id sampleCarrier = 0, selectedCarrier = 0;
     bool usagePending = false;
     bool dispatchUsage();
@@ -213,7 +231,8 @@ class Frame : public wxFrame {
     int restartPage = -1, pendingSettings = -1;
     void reopenSettings();
     std::string restartVersion;
-    bool postponeUpdate() const;
+    enum class DownloadGate { Allow, ConfirmTraffic, Limit, Owner, Renewal };
+    DownloadGate downloadGate() const;
     void offerUpdate(wxWindow* parent, const UpdateInfo& info, int page = -1, bool unsaved = false);
     void showAbout();
     void portal(bool webmail);

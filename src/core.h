@@ -86,6 +86,7 @@ struct Snapshot {
     std::vector<Carrier> carriers;
     std::vector<Transaction> transactions;
     bool error = false, changed = true, hireRequired = false, termsRequired = false;
+    std::string debug; // One poll's decisions. Never include account, device or session identifiers.
 };
 class Core {
 public:
@@ -101,7 +102,8 @@ private:
     Snapshot snapshotAt(Id now) const;
     std::function<Id()> clock_;
     Snapshot state;
-    Id seenSession = 0, sessionCarrier = 0, sessionExpires = -1;
+    Id seenSession = 0, sessionCarrier = 0, sessionPeriodEnd = -1, sessionExpires = -1;
+    bool explicitCarrier = false;
     std::int64_t nextPoll = 0, nextQuota = 0, retryAt = 0, renewAt = 0, measured = 0, quotaMeasured = 0;
     Id loginRetryAt = 0;
     int failureCount = 0, renewAttempts = 0, renewBaseline = -1, duration = 0;
@@ -110,7 +112,7 @@ private:
     bool startup = true, outage = false, resume = false, blockedLogin = false;
     std::string lastIp, lastShip, lastUser;
     Id refusedCarrier = 0, refusedEnd = -1, lastRenewPost = 0;
-    bool awaitingLogin = false, sessionAmbiguous = false;
+    bool awaitingLogin = false;
     std::string sessionIp;
 };
 } // namespace quota

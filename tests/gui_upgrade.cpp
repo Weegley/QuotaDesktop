@@ -32,6 +32,7 @@ wxWindow* findButton(wxWindow* parent, const wxString& name) {
 class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
     Frame* frame{};
     bool restarted{}, compact{}, registered{};
+    int confirmations = 0;
     std::optional<int> code;
 
     void success() {
@@ -44,6 +45,10 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
     }
 
     int Enter(wxDialog* dialog) override {
+        if (auto message = wxDynamicCast(dialog, wxMessageDialog)) {
+            require(compact && message->GetMessage().Contains(W("Остаток квоты неизвестен")));
+            return ++confirmations == 1 ? wxID_NO : wxID_YES;
+        }
         trace("Dialog " + S(dialog->GetTitle()));
         if (dialog->GetTitle() == "General settings") {
             auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
@@ -75,7 +80,16 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                 require(notes == W(compact ? "v1.0.0.13\n• Новое\n\nv1.0.0.12\n• Второе\n\nv1.0.0.11\n• Первое"
                                            : "v1.0.0.13\n• Latest\n\nv1.0.0.12\n• Middle\n\nv1.0.0.11\n• First"));
                 require(loadSettings(configPath()).availableVersion == "1.0.0.13");
-                click(findButton(dialog, W(compact ? "Скачать и перезапустить" : "Download and restart")));
+                auto start = findButton(dialog, W(compact ? "Скачать и перезапустить" : "Download and restart"));
+                if (compact) {
+                    auto& s = frame->state;
+                    s.connected = s.trusted = s.reachable = s.authenticated = s.ownerKnown = true;
+                    s.quotaKnown = false;
+                    click(start);
+                    require(confirmations == 1 && !frame->downloading.valid());
+                }
+                click(start);
+                require(!compact || (confirmations == 2 && frame->downloading.valid()));
             });
         }
         return wxID_NONE;
@@ -88,6 +102,38 @@ public:
             args.emplace_back(argv[i]);
         if ((code = RunUpdateMode(args)))
             return true;
+        if (argc == 2 && args[1] == L"--stress") {
+            struct Dismiss final : wxModalDialogHook {
+                int Enter(wxDialog*) override { return wxID_NO; }
+            } hook;
+            hook.Register();
+            Preferences p;
+            p.profiles = {Profile{}};
+            p.active = 0;
+            p.autoProfile = p.logFile = false;
+            frame = new Frame(std::move(p), true, true);
+            frame->simulate(Action::Login, {}, false);
+            frame->book->SetSelection(4);
+            frame->filter->SetStringSelection("DEBUG");
+            frame->manualCheck = true;
+            UpdateInfo available;
+            available.version = "9.0.0.1";
+            available.size = 2000000;
+            for (int i = 0; i < 1000; ++i) {
+                for (int j = 0; j < 30; ++j)
+                    frame->debugLog->add("GET Internet/Quota/Carrier HTTP=200 ms=25");
+                frame->flushDebug();
+                frame->refreshView();
+                frame->offerUpdate(frame, available);
+                if (i % 10 == 0)
+                    wxYieldIfNeeded();
+            }
+            require(frame->debugHistory.size() == 4000 && !frame->history.empty());
+            hook.Unregister();
+            delete frame;
+            code = 0;
+            return true;
+        }
         restarted = argc == 4 && args[1] == L"--quota-update-cleanup";
         require(std::filesystem::exists("fixture.zip"));
         if (std::filesystem::exists("manual.test")) {

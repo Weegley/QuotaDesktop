@@ -249,10 +249,39 @@ void Frame::portal(bool webmail) {
         origin += "/";
     wxLaunchDefaultBrowser(origin + (webmail ? "webmail" : ""));
 }
+void Frame::flushDebug() {
+    std::deque<std::string> batch;
+    {
+        std::lock_guard lock(debugLog->mutex);
+        batch.swap(debugLog->lines);
+    }
+    if (batch.empty())
+        return;
+    std::string file;
+    for (const auto& line : batch) {
+        debugHistory.push_back({++logOrder, 4, W(line)});
+        if (debugHistory.size() > 4000)
+            debugHistory.pop_front();
+        if (!demo && prefs.logFile) {
+            if (!file.empty())
+                file += "\r\n";
+            file += line;
+        }
+    }
+    if (!file.empty())
+        try {
+            appendLog(logPath(), file);
+        } catch (...) {
+            prefs.logFile = false;
+        }
+    if (logView && book->GetSelection() == 4 && (filter->GetSelection() == 0 || filter->GetSelection() == 5))
+        renderLog();
+}
 void Frame::record(int level, wxString text) {
+    flushDebug();
     static const char* levels[] = {"INFO", "OK", "WARN", "ERROR"};
     auto line = now() + "   " + levels[level] + "   " + text;
-    history.emplace_back(level, line);
+    history.push_back({++logOrder, level, line});
     if (history.size() > 1000)
         history.pop_front();
     if (logView)
@@ -268,9 +297,16 @@ void Frame::renderLog() {
     wxString text;
     int n = filter->GetSelection();
     auto pos = logView->GetInsertionPoint();
-    for (auto& [level, line] : history)
-        if (!n || level + 1 == n)
-            text += line + "\n";
+    // Keep the last 1000 ordinary messages even during rapid quota retries.
+    auto traceIt = n == 0 || n == 5 ? debugHistory.begin() : debugHistory.end();
+    for (const auto& entry : history) {
+        while (traceIt != debugHistory.end() && traceIt->order < entry.order)
+            text += (traceIt++)->line + "\n";
+        if (!n || n == 6 || entry.level + 1 == n)
+            text += entry.line + "\n";
+    }
+    while (traceIt != debugHistory.end())
+        text += (traceIt++)->line + "\n";
     logView->ChangeValue(text);
     logView->ShowPosition(autoScroll->IsChecked() ? logView->GetLastPosition() : pos);
 }
@@ -465,6 +501,8 @@ void Frame::updates(bool manual) {
         return;
     }
     manualCheck = manual;
+    checkStarted = Clock::now();
+    debugLog->add(std::string("update check installed=") + QUOTA_VERSION + " manual=" + std::to_string(manual));
     retryCheck = Clock::now() + 1h;
     checking = std::async(std::launch::async,
                           [lang = ru] { return CheckForUpdate(QUOTA_VERSION, updateRepository, lang); });
@@ -472,7 +510,16 @@ void Frame::updates(bool manual) {
 }
 
 std::optional<UpdateInfo> Frame::finishUpdateCheck() {
-    auto info = checking.get();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - checkStarted);
+    std::optional<UpdateInfo> info;
+    try {
+        info = checking.get();
+    } catch (...) {
+        debugLog->add("update check failed ms=" + std::to_string(elapsed.count()));
+        throw;
+    }
+    debugLog->add("update check ms=" + std::to_string(elapsed.count()) +
+                  " available=" + (info ? info->version : "none"));
     const bool hadPanel = updatePanel->IsShown();
     prefs.availableVersion = info ? info->version : "";
     prefs.checked = std::time(nullptr);
@@ -483,9 +530,18 @@ std::optional<UpdateInfo> Frame::finishUpdateCheck() {
     return info;
 }
 
-bool Frame::postponeUpdate() const {
-    return state.quotaBlocked || (state.connected && (!state.quotaKnown || !state.ownerKnown ||
-                                                      (state.nextRenew >= 0 && state.nextRenew < 120)));
+Frame::DownloadGate Frame::downloadGate() const {
+    if (state.quotaBlocked)
+        return DownloadGate::Limit;
+    if (state.foreign || (state.authenticated && state.reachable && !state.ownerKnown))
+        return DownloadGate::Owner;
+    if (!state.connected)
+        return DownloadGate::Allow;
+    if (!own())
+        return DownloadGate::Owner;
+    if (state.nextRenew >= 0 && state.nextRenew < 120)
+        return DownloadGate::Renewal;
+    return state.quotaKnown ? DownloadGate::Allow : DownloadGate::ConfirmTraffic;
 }
 
 void Frame::updatePoll() {
@@ -499,8 +555,12 @@ void Frame::updatePoll() {
             record(0, T("Update cancelled", "Обновление отменено"));
             return;
         }
-        if (postponeUpdate())
+        // Traffic has already been spent. Only an imminent renewal needs
+        // priority over restarting.
+        if (downloadGate() == DownloadGate::Renewal) {
+            updateLabel->SetLabelText(T("Waiting for session renewal", "Ожидание продления сессии"));
             return;
+        }
         auto stage = T("Download and verification", "Загрузка и проверка");
         auto failed = [&](wxString detail) {
             showUpdateStatus();
@@ -511,6 +571,9 @@ void Frame::updatePoll() {
         };
         try {
             auto install = downloading.get();
+            debugLog->add("update verified ms=" + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - downloadStarted).count()));
+            flushDebug();
             stage = T("Starting the update helper", "Запуск помощника обновления");
             install();
             prefs.resumeVersion = restartVersion;
@@ -560,7 +623,7 @@ void Frame::updatePoll() {
     }
 }
 void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool unsaved) {
-    if (page < 0 && !manualCheck && postponeUpdate())
+    if (page < 0 && !manualCheck && downloadGate() != DownloadGate::Allow)
         return;
     wxDialog d(parent, wxID_ANY, T("Update available", "Доступно обновление"), wxDefaultPosition,
                FromDIP(wxSize(480, 420)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
@@ -608,12 +671,41 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
                            "При перезапуске несохранённые настройки будут потеряны. Продолжить?"),
                          d.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &d) != wxYES)
             return;
-        if (!ready() || postponeUpdate()) {
-            wxMessageBox(T("Try again after the session check", "Повторите после проверки сессии"),
-                         "Quota Desktop", wxOK | wxICON_INFORMATION, &d);
+        bool confirmed = false;
+        if (downloadGate() == DownloadGate::ConfirmTraffic) {
+            debugLog->add("update download requires confirmation: quota unknown");
+            const auto warning = T("Remaining quota is unknown. Traffic may be billed. Download ",
+                                   "Остаток квоты неизвестен. Трафик может быть платным. Скачать ") +
+                                 wxString::Format("%.2f MB?", info.size / 1000000.);
+            if (wxMessageBox(warning, d.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &d) != wxYES)
+                return;
+            confirmed = true;
+        }
+        // Session polling continues while the confirmation is open.
+        if (closing || downloading.valid())
+            return;
+        const bool idle = ready();
+        const auto gate = downloadGate();
+        wxString reason;
+        if (!idle)
+            reason = T("Wait for the session operation to finish", "Дождитесь завершения операции с сессией");
+        else if (gate == DownloadGate::Limit)
+            reason = T("Quota limit reached", "Достигнут лимит квоты");
+        else if (gate == DownloadGate::Owner)
+            reason = T("Cannot verify session owner", "Не удалось определить владельца подключения");
+        else if (gate == DownloadGate::Renewal)
+            reason = T("Try again after session renewal", "Повторите после продления сессии");
+        else if (gate == DownloadGate::ConfirmTraffic && !confirmed)
+            reason = T("Quota changed. Try again", "Квота изменилась. Повторите попытку");
+        if (!reason.empty()) {
+            debugLog->add("update download blocked: " + S(reason));
+            wxMessageBox(reason, "Quota Desktop", wxOK | wxICON_INFORMATION, &d);
             return;
         }
         try {
+            downloadStarted = Clock::now();
+            debugLog->add("update download version=" + info.version + " bytes=" + std::to_string(info.size) +
+                          " trafficConfirmed=" + std::to_string(confirmed));
             downloading = std::async(std::launch::async, [v = info, received, cancelled] {
                 return PrepareUpdate(v, [received, cancelled](auto n) {
                     if (cancelled->load())

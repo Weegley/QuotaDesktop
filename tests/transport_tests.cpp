@@ -10,6 +10,7 @@
 #include <charconv>
 #include <cctype>
 #include <iostream>
+#include <future>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -281,6 +282,7 @@ void exerciseWifiPause(const std::string& id, std::vector<std::wstring>& names) 
     disconnect();
     quota::resumeWifi(id, "Other");
     require(wifiPaused(id, "DemoNet") && !wifiPaused(id, "Other"), "explicit resume scope");
+    quota::resumeWifi(id, "DemoNet"); // Reset synthetic state between stress iterations.
 }
 
 void exercise() {
@@ -452,6 +454,71 @@ int main(int argc, char** argv) {
             throw std::runtime_error("Wi-Fi adapter unavailable");
         }
         exercise();
+        if (argc == 2 && std::string_view(argv[1]) == "--stress") {
+            Loopback server;
+            quota::Client client(server.origin());
+            prepare(client);
+            auto adapter = client.networkId().substr(0, 38);
+            quota::Client bound(server.origin(true), adapter);
+            prepare(bound);
+            for (const std::string_view phase : {"prepare", "reused", "bound", "fresh", "fresh-bound",
+                                                 "async", "cancel", "cookie", "redirect", "dns", "empty", "logout", "new-port"}) {
+                for (int batch = 0; batch < 4; ++batch) {
+                    const bool newPort = phase == "new-port";
+                    for (int i = 0; i < (newPort ? 10 : 50); ++i) {
+                        auto get = [](quota::Client& c) {
+                            const auto r = c.request("GET", "/api/v1/Ship");
+                            require(r.status == 200, "stress GET: " + c.error());
+                        };
+                        if (newPort) {
+                            Loopback temporary;
+                            quota::Client other(temporary.origin(true), adapter);
+                            prepare(other);
+                            get(other);
+                        } else if (phase == "cancel") {
+                            static bool joined;
+                            quota::testSsids = [](const std::string&) {
+                                return std::vector<std::wstring>{joined ? L"DemoNet" : L"Other"};
+                            };
+                            joined = true;
+                            quota::Client wifi(server.origin(), adapter, "DemoNet");
+                            prepare(wifi);
+                            joined = false;
+                            require(!wifi.request("GET", "/api/v1/Ship").status, "cancel before send");
+                        } else if (phase == "cookie") {
+                            client.clearCookies();
+                            expect(client, "Authentication/Login", 200, "true", R"({"mock":true})");
+                        } else if (phase == "redirect") {
+                            expect(client, "Redirect", 302, "");
+                        } else if (phase == "empty") {
+                            expect(client, "NoContent", 204, "");
+                        } else if (phase == "logout") {
+                            quota::Client temp(server.origin(), adapter);
+                            prepare(temp);
+                            expect(temp, "Authentication/Login", 200, "true", R"({"mock":true})");
+                            expect(temp, "Authentication/Logout", 204, "", "{}");
+                        } else if (phase == "dns") {
+                            quota::Client named(server.origin(true));
+                            prepare(named);
+                            get(named);
+                        } else if (phase == "prepare") {
+                            prepare(client);
+                        } else if (phase == "async") {
+                            std::async(std::launch::async, [&] { prepare(bound); get(bound); }).get();
+                        } else {
+                            auto& c = phase.ends_with("bound") ? bound : client;
+                            if (phase.starts_with("fresh"))
+                                c.clearCookies();
+                            get(c);
+                        }
+                    }
+                    Sleep(250);
+                    DWORD handles = 0;
+                    require(GetProcessHandleCount(GetCurrentProcess(), &handles), "handle count");
+                    std::cout << "phase=" << phase << " batch=" << batch << " handles=" << handles << std::endl;
+                }
+            }
+        }
         std::cout << "Loopback transport tests passed\n";
         return 0;
     } catch (const std::exception& e) {

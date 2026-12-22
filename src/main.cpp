@@ -164,6 +164,7 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
+    flushDebug();
     if (helpButton)
         ::ShowWindow(helpButton, SW_HIDE);
     cancelSession();
@@ -256,6 +257,19 @@ void Frame::selfTest() {
             throw std::runtime_error("UI smoke test");
     };
     check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
+    {
+        Client offline("127.0.0.1");
+        debugLog->request(offline, "POST", "/api/v1/Internet/Login/987654?ipAddress=192.0.2.99", "private-body");
+        flushDebug();
+        check(!logView->GetValue().Contains("DEBUG"));
+        filter->SetStringSelection("DEBUG");
+        renderLog();
+        auto log = logView->GetValue();
+        check(log.Contains("DEBUG") && log.Contains("POST Internet/Login/{id}") && log.Contains("HTTP=0") &&
+              !log.Contains("987654") && !log.Contains("192.0.2.99") && !log.Contains("private-body"));
+        filter->SetSelection(6);
+        renderLog();
+    }
     check(downloadStatus(0, 2000000, false).StartsWith("0%"));
     check(downloadStatus(999999, 2000000, true).StartsWith("49%"));
     check(downloadStatus(2000000, 2000000, true).Contains(W("Проверка")));
@@ -575,7 +589,28 @@ void Frame::selfTest() {
             const auto frequency = prefs.frequency;
             prefs.frequency = 0;
             manualCheck = true;
+            const auto saved = state;
+            state.connected = state.ownerKnown = state.trusted = state.reachable = state.authenticated = true;
+            state.quotaBlocked = state.quotaKnown = state.foreign = false;
+            state.nextRenew = -1;
+            check(downloadGate() == DownloadGate::ConfirmTraffic);
             finishCheck(available);
+            state.quotaBlocked = true;
+            check(downloadGate() == DownloadGate::Limit);
+            state.quotaBlocked = state.ownerKnown = false;
+            check(downloadGate() == DownloadGate::Owner);
+            state.ownerKnown = state.quotaKnown = true;
+            state.nextRenew = 119;
+            check(downloadGate() == DownloadGate::Renewal);
+            state.nextRenew = 120;
+            check(downloadGate() == DownloadGate::Allow);
+            state.connected = false;
+            state.foreign = true;
+            check(downloadGate() == DownloadGate::Owner);
+            state.foreign = state.ownerKnown = false;
+            check(downloadGate() == DownloadGate::Owner);
+            state = saved;
+            refreshView();
             check(offer.seen && !prefs.hideUpdateDialog && updatePanel->IsShown());
             manualCheck = false;
             prefs.frequency = frequency;
