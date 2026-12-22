@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Weegley/QuotaDesktop)](https://github.com/Weegley/QuotaDesktop/releases/latest)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-**English** · [Русский](README_RU.md)
+**English** · [Русский](README_RU.md) · [Website](https://weegley.github.io/QuotaDesktop/)
 
 An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x64. See how much data and session time you have left, renew your connection and track usage by provider and day.
 

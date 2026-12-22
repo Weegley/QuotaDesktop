@@ -4,7 +4,7 @@
 [![Release](https://img.shields.io/github/v/release/Weegley/QuotaDesktop)](https://github.com/Weegley/QuotaDesktop/releases/latest)
 [![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[English](README.md) · **Русский**
+[English](README.md) · **Русский** · [Сайт программы](https://weegley.github.io/QuotaDesktop/ru/) · [Автопродление](https://weegley.github.io/QuotaDesktop/ru/dualog-session/)
 
 Неофициальный клиент Dualog для экипажа судна. Показывает остаток трафика и время сессии, продлевает подключение и помогает следить за расходом по каналам и дням. Работает на Windows 10 22H2 и Windows 11 x64.
 

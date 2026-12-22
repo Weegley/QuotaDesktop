@@ -12,6 +12,17 @@
 
 !/docs/
 /docs/*
+!/docs/index.html
+!/docs/style.css
+!/docs/icon.ico
+!/docs/.nojekyll
+!/docs/sitemap.xml
+!/docs/ru/
+/docs/ru/*
+!/docs/ru/index.html
+!/docs/ru/dualog-session/
+/docs/ru/dualog-session/*
+!/docs/ru/dualog-session/index.html
 !/docs/screenshots/
 /docs/screenshots/*
 !/docs/screenshots/internet-en.png
