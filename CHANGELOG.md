@@ -1,0 +1,157 @@
+## v1.0.12
+
+### What's new
+
+- First GitHub release of Quota Desktop for Windows x64. Extract the single portable executable, Quota Desktop.exe.
+- The window title includes the version. The built-in updater checks stable releases on GitHub.
+- Users of builds before 1.0.12 should extract this version manually once because the executable was renamed.
+
+### Что нового
+
+- Первый релиз Quota Desktop для Windows x64 на GitHub. В архиве один переносимый файл Quota Desktop.exe.
+- Номер версии добавлен в заголовок окна. Программа проверяет стабильные релизы на GitHub.
+- При переходе с версий до 1.0.12 один раз распакуйте новый файл вручную из-за переименования EXE.
+
+## v1.0.11
+
+### What's new
+
+- Refresh Data Usage when opened, including after a pending request. Select the active channel by default and distinguish missing daily entries from loading errors.
+- Configure session timing, quota protection and low quota alerts separately for each profile.
+- Label the server version and clarify the server channel heading.
+
+### Что нового
+
+- «Расход» обновляется при открытии, даже если в этот момент выполнялся другой запрос. По умолчанию выбран текущий канал. Для пустой истории и ошибок загрузки предусмотрены разные сообщения.
+- Вкладка «Сессия» перенесена в настройки профиля вместе с интервалами, резервом и порогом предупреждения.
+- В шапке добавлено двоеточие после «Канал сервера». Версия сервера подписана в строке с IP-адресами.
+
+## v1.0.10
+
+### What's new
+
+- Give the provider summary more space on the Data Usage tab while keeping daily history visible.
+
+### Что нового
+
+- На вкладке «Расход» увеличена таблица каналов и уменьшена таблица расхода по дням.
+
+## v1.0.9
+
+### What's new
+
+- The full window now fits the tallest tab at the current display scale. Compact mode is unchanged.
+
+### Что нового
+
+- Высота полного окна подстраивается под самую высокую вкладку с учётом масштаба Windows. Компактный режим не изменился.
+
+## v1.0.8
+
+### What's new
+
+- Resume Wi-Fi maintenance when the selected adapter rejoins the chosen network.
+- Configure auto login, auto connect, session renewal and reconnection separately under Edit profile → Automation.
+
+### Что нового
+
+- Поддержание Wi-Fi возобновляется после возвращения выбранного адаптера в нужную сеть.
+- Автовход, автоподключение, поддержание сессии и восстановление связи перенесены в «Изменить профиль → Автоматика». У каждого профиля свои значения.
+
+## v1.0.7
+
+### What's new
+
+- Remember unfinished sign-in details across restarts when requested. Require manual sign-in before using them automatically.
+- Check Wi-Fi and reconnect through saved Windows profiles without requesting location access. Distinguish an unknown SSID from a different network.
+
+### Что нового
+
+- «Сохранить данные входа» работает ещё до первого входа. Автовход с новыми данными возможен после успешного ручного входа.
+- Для проверки Wi-Fi и восстановления связи по сохранённому профилю Windows геолокация не требуется. Отдельные сообщения поясняют, когда сеть не совпадает и когда её имя неизвестно.
+
+## v1.0.6
+
+### What's new
+
+- Keep unfinished sign-in fields separate for each profile when switching profiles or changing the language. Drafts stay in memory until exit.
+
+### Что нового
+
+- При смене профиля или языка незавершённый ввод сохраняется отдельно для каждого профиля до закрытия приложения.
+
+## v1.0.5
+
+### What's new
+
+- Bind Dualog requests to a physical adapter and prefer verified Ethernet profiles over Wi-Fi.
+- Edit, rename and copy profiles. Network settings stay with each profile. Session and notification preferences apply to all profiles.
+- Keep the same window center in both fixed-size modes. Minimize to tray is on by default and close to tray is off.
+
+### Что нового
+
+- Запросы Dualog идут через выбранный адаптер. При автоматическом выборе профиля приоритет у проверенного подключения LAN.
+- Профили можно изменить, переименовать и скопировать. У каждого своя сеть. Параметры сессии и уведомлений общие.
+- Полный и компактный режимы сохраняют общий центр окна. По умолчанию сворачивание скрывает окно в трее, а крестик завершает программу.
+
+## v1.0.4
+
+### What's new
+
+- List only physical network adapters, excluding virtual interfaces and duplicate Wi-Fi ports.
+
+### Что нового
+
+- В списке сетевых адаптеров остались только физические устройства. Виртуальные интерфейсы и дополнительные порты одной карты Wi-Fi скрыты.
+
+## v1.0.3
+
+### What's new
+
+- Hide VMware and recognized VPN adapters in the network selector.
+- Show days in the quota reset countdown when more than 24 hours remain.
+
+### Что нового
+
+- В списке сетевых адаптеров скрыты VMware и распознанные VPN.
+- Если до обновления квоты больше 24 часов, таймер показывает дни, часы, минуты и секунды.
+
+## v1.0.2
+
+### What's new
+
+- Network settings now list saved Wi-Fi networks automatically for the selected adapter, without scanning.
+- The network tab reports unavailable profiles and preserves a previously selected network.
+
+### Что нового
+
+- При выборе адаптера автоматически загружаются сохранённые сети Wi-Fi без сканирования эфира.
+- Вкладка сети показывает ошибки чтения профилей и сохраняет ранее выбранную сеть, даже если она временно недоступна.
+
+## v1.0.1
+
+### What's new
+
+- Test a server without Wi-Fi location access or account credentials.
+- Check session identity before manual commands and wait for a verified quota reset.
+- Keep monitoring the connection during update checks and downloads.
+
+### Что нового
+
+- Для проверки сервера больше не нужны геолокация и данные аккаунта.
+- Перед ручными командами приложение сверяет сессию, а после исчерпания квоты ждёт подтверждения нового периода.
+- Контроль подключения продолжается во время проверки и загрузки обновлений.
+
+## v1.0.0
+
+### What's new
+
+- First portable Windows release of Quota Desktop.
+- Manage your own Dualog session, check quota and usage, and renew automatically.
+- Save profiles, use the compact window and monitor status from the system tray.
+
+### Что нового
+
+- Первая переносимая версия Quota Desktop для Windows.
+- Управление своей сессией Dualog, просмотр квоты и расхода, автоматическое продление.
+- Сохранение профилей, компактное окно и состояние подключения в системном трее.

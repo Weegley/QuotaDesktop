@@ -1,0 +1,461 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <ipifcons.h>
+#include <objbase.h>
+#include <wlanapi.h>
+#include "platform.h"
+
+#include <algorithm>
+#include <atomic>
+#include <charconv>
+#include <cctype>
+#include <iostream>
+#include <stdexcept>
+#include <string_view>
+#include <thread>
+
+namespace quota {
+std::vector<std::wstring> (*testSsids)(const std::string&) = nullptr;
+void testWifiEvent(WLAN_NOTIFICATION_DATA& event);
+} // namespace quota
+
+namespace {
+
+void require(bool condition, const std::string& why) {
+    if (!condition)
+        throw std::runtime_error(why);
+}
+
+struct Winsock {
+    Winsock() {
+        WSADATA data{};
+        require(WSAStartup(MAKEWORD(2, 2), &data) == 0, "WSAStartup");
+    }
+    ~Winsock() { WSACleanup(); }
+};
+
+struct Socket {
+    SOCKET value = INVALID_SOCKET;
+    ~Socket() {
+        if (value != INVALID_SOCKET)
+            closesocket(value);
+    }
+};
+
+bool sendAll(SOCKET socket, std::string_view bytes) {
+    while (!bytes.empty()) {
+        int n = send(socket, bytes.data(), static_cast<int>(bytes.size()), 0);
+        if (n <= 0)
+            return false;
+        bytes.remove_prefix(n);
+    }
+    return true;
+}
+
+std::string readMessage(SOCKET socket) {
+    std::string message;
+    char buf[2048];
+    std::size_t expected = std::string::npos;
+    while (message.size() < expected && message.size() < 16384) {
+        int n = recv(socket, buf, sizeof(buf), 0);
+        if (n <= 0)
+            return {};
+        message.append(buf, n);
+        auto boundary = message.find("\r\n\r\n");
+        if (expected != std::string::npos || boundary == std::string::npos)
+            continue;
+        expected = boundary + 4;
+        auto headers = message.substr(0, boundary);
+        std::transform(headers.begin(), headers.end(), headers.begin(),
+                       [](unsigned char c) { return char(std::tolower(c)); });
+        constexpr std::string_view field = "\r\ncontent-length:";
+        auto length = headers.find(field);
+        if (length != std::string::npos) {
+            auto pos = headers.find_first_not_of(" \t", length + field.size());
+            if (pos == std::string::npos)
+                return {};
+            std::size_t body = 0;
+            if (std::from_chars(headers.data() + pos, headers.data() + headers.size(), body).ec != std::errc{} ||
+                body > 8192)
+                return {};
+            expected += body;
+        }
+        if (headers.find("\r\nexpect: 100-continue") != std::string::npos)
+            sendAll(socket, "HTTP/1.1 100 Continue\r\n\r\n");
+    }
+    return message.size() == expected ? message : std::string{};
+}
+
+class Loopback {
+    Socket server{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
+    std::atomic<unsigned> received{}, mutations{};
+    std::atomic_bool another{true};
+    bool connected = false;
+    std::string port;
+    std::jthread worker;
+
+    void reply(SOCKET socket) {
+        DWORD timeout = 2500;
+        setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
+        const auto input = readMessage(socket);
+        if (input.empty())
+            return;
+        ++received;
+        if (input.starts_with("POST "))
+            ++mutations;
+        const bool cookie = input.find("QuotaMock=isolated") != std::string::npos;
+        std::string status = "200 OK";
+        std::string headers;
+        std::string body;
+        const std::string device =
+            R"({"id":90000000001299,"ipAddress":"127.0.0.1","status":0,"remainingTimeSec":2700,"logoutTime":null,"logonTime":"2026-12-22T02:45:00Z"})";
+        if (input.starts_with("GET /api/v1/Ship ")) {
+            body = R"({"id":1,"serial":"mock","name":"Test vessel"})";
+        } else if (input.starts_with("POST /api/v1/Authentication/Login ") &&
+                   input.ends_with(R"({"mock":true})")) {
+            headers = "Set-Cookie: QuotaMock=isolated; Path=/api/v1/; HttpOnly\r\n";
+            body = "true";
+        } else if (input.starts_with("POST /api/v1/Authentication/Login ") &&
+                   input.find(R"("username":"crew@example.invalid")") != std::string::npos) {
+            status = "204 No Content";
+            headers = "Set-Cookie: QuotaMock=isolated; Path=/api/v1/; HttpOnly\r\n";
+        } else if (input.starts_with("GET /api/v1/Authentication/IsLoggedIn ")) {
+            body = cookie ? "true" : "false";
+        } else if (cookie && input.starts_with("GET /api/v1/Account/AccountInfo ")) {
+            body = R"({"email":"crew@example.invalid","username":"crew"})";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Login/IsLoggedIn ")) {
+            body = connected ? "true" : "false";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Login/IsSomeoneLoggedIn ")) {
+            if (!another && !connected)
+                body = "false";
+            else
+                body = std::string(R"({"loginInfo":)") + device + R"(,"userInfo":{"email":")" +
+                       (another ? "other" : "crew") + R"(@example.invalid"}})";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Login/Active ")) {
+            body = connected ? "[" + device + "]" : "[]";
+        } else if (cookie && input.starts_with("GET /api/v1/Carrier/CurrentCarrier ")) {
+            body = R"({"id":25,"description":"Mock link"})";
+        } else if (cookie && input.starts_with("GET /api/v1/Carrier/CurrentCarrierId ")) {
+            body = "25";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Quota/Overview ")) {
+            body =
+                R"({"maxNumberOfDevices":2,"mbQuotaEnabled":true,"timeQuotaEnabled":false,"quotaCurrency":"USD"})";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Quota/Carrier?carrierId=25 ")) {
+            body =
+                R"({"carrierId":25,"freeQuota":500,"periodDetails":{"periodStart":"2026-12-22T00:00:00Z","currentTime":"2026-12-22T03:00:00Z","periodEnd":"2026-12-23T00:00:00Z"}})";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Traffic/Me/Quota?methodId=25 ")) {
+            body = R"({"carrierId":25,"freeQuotaUsed":12.25,"userBalance":0})";
+        } else if (cookie && input.starts_with("POST /api/v1/Internet/Login ") &&
+                   input.ends_with(R"({"ipAddress":""})") && !another && !connected) {
+            connected = true;
+            body = "true";
+        } else if (cookie && input.starts_with("POST /api/v1/Internet/Login/Renew ") &&
+                   input.ends_with(R"({"ipAddress":"127.0.0.1"})") && connected && !another) {
+            body = "true";
+        } else if (cookie && input.starts_with("POST /api/v1/Internet/Login/Logout?ipAddress=127.0.0.1 ") &&
+                   connected && !another) {
+            connected = false;
+            body = "true";
+        } else if (cookie && input.starts_with("POST /api/v1/Authentication/Logout ")) {
+            status = "204 No Content";
+        } else if (input.starts_with("GET /api/v1/Redirect ")) {
+            status = "302 Found";
+            headers = "Location: " + origin() + "/api/v1/Ship\r\n";
+        } else if (input.starts_with("GET /api/v1/NoContent ")) {
+            status = "204 No Content";
+        } else {
+            status = "400 Bad Request";
+        }
+        std::string response = "HTTP/1.1 " + status + "\r\nConnection: close\r\n" + headers;
+        if (status != "204 No Content")
+            response += "Content-Length: " + std::to_string(body.size()) + "\r\n";
+        response += "\r\n" + body;
+        sendAll(socket, response);
+        shutdown(socket, SD_SEND);
+    }
+
+public:
+    Loopback() {
+        require(server.value != INVALID_SOCKET, "socket");
+        BOOL exclusive = TRUE;
+        require(setsockopt(server.value, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
+                           reinterpret_cast<const char*>(&exclusive), sizeof(exclusive)) == 0,
+                "exclusive bind");
+        sockaddr_in local{};
+        local.sin_family = AF_INET;
+        local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        require(bind(server.value, reinterpret_cast<sockaddr*>(&local), sizeof(local)) == 0, "loopback bind");
+        int len = sizeof(local);
+        require(getsockname(server.value, reinterpret_cast<sockaddr*>(&local), &len) == 0, "getsockname");
+        port = std::to_string(ntohs(local.sin_port));
+        require(listen(server.value, SOMAXCONN) == 0, "listen");
+        // The worker is destroyed before the socket. select bounds shutdown
+        // latency even when the client rejects the request before connecting.
+        worker = std::jthread([this](std::stop_token stop) {
+            while (!stop.stop_requested()) {
+                fd_set readSet;
+                FD_ZERO(&readSet);
+                FD_SET(server.value, &readSet);
+                timeval wait{0, 100000};
+                if (select(0, &readSet, nullptr, nullptr, &wait) <= 0)
+                    continue;
+                Socket peer{accept(server.value, nullptr, nullptr)};
+                if (peer.value != INVALID_SOCKET)
+                    reply(peer.value);
+            }
+        });
+    }
+
+    std::string origin(bool dns = false) const {
+        return std::string(dns ? "http://localhost:" : "http://127.0.0.1:") + port;
+    }
+    unsigned count() const { return received.load(); }
+    unsigned posts() const { return mutations.load(); }
+    void freeLocalAddress() { another = false; }
+};
+
+void prepare(quota::Client& client) {
+    bool ok = client.prepare();
+    require(ok, "prepare failed: " + client.error());
+    require(client.serverIp() == "127.0.0.1" && client.localIp() == "127.0.0.1", "not loopback");
+}
+
+void expect(quota::Client& client, const std::string& resource, int code, const std::string& result,
+            const std::string& data = {}) {
+    auto response = client.request(data.empty() ? "GET" : "POST", "/api/v1/" + resource, data);
+    require(response.status == code && response.body == result,
+            resource + ": HTTP " + std::to_string(response.status) + ", " + client.error());
+}
+
+void wifiEvent(const std::string& id, DWORD code, DWORD reason, std::string_view ssid = {}) {
+    WLAN_NOTIFICATION_DATA event{};
+    require(SUCCEEDED(CLSIDFromString(std::wstring(id.begin(), id.end()).c_str(), &event.InterfaceGuid)),
+            "synthetic adapter");
+    WLAN_CONNECTION_NOTIFICATION_DATA data{};
+    data.wlanReasonCode = reason;
+    require(ssid.size() <= DOT11_SSID_MAX_LENGTH, "synthetic SSID");
+    data.dot11Ssid.uSSIDLength = ULONG(ssid.size());
+    std::copy(ssid.begin(), ssid.end(), data.dot11Ssid.ucSSID);
+    event.NotificationSource = WLAN_NOTIFICATION_SOURCE_ACM;
+    event.NotificationCode = code;
+    event.dwDataSize = sizeof(data);
+    event.pData = &data;
+    quota::testWifiEvent(event);
+}
+
+void exerciseWifiPause(const std::string& id, std::vector<std::wstring>& names) {
+    using quota::wifiPaused;
+    const std::string other = "{00000000-0000-0000-0000-000000000001}";
+    std::atomic_bool cancelled = false;
+    auto resume = [&] { return quota::resumeConnectedWifi(id, "DemoNet", cancelled); };
+    auto disconnect = [&] { wifiEvent(id, wlan_notification_acm_disconnected, WLAN_REASON_CODE_USER_CANCELLED); };
+    wifiEvent(id, wlan_notification_acm_disconnected, WLAN_REASON_CODE_SUCCESS);
+    require(!wifiPaused(id, "DemoNet"), "signal loss should not pause recovery");
+    disconnect();
+    require(wifiPaused(id, "DemoNet") && !wifiPaused(other, "DemoNet"), "manual disconnect scope");
+    wifiEvent(other, wlan_notification_acm_connection_complete, WLAN_REASON_CODE_SUCCESS, "DemoNet");
+    wifiEvent(id, wlan_notification_acm_connection_complete, WLAN_REASON_CODE_USER_CANCELLED, "DemoNet");
+    wifiEvent(id, wlan_notification_acm_connection_complete, WLAN_REASON_CODE_SUCCESS);
+    wifiEvent(id, wlan_notification_acm_connection_complete, WLAN_REASON_CODE_SUCCESS, "demonet");
+    require(wifiPaused(id, "DemoNet") && !wifiPaused(id, "demonet"), "only the joined SSID may resume");
+    names = {L"Other"};
+    require(!resume() && wifiPaused(id, "DemoNet"), "wrong current network");
+    names = {L"DemoNet", L"Other"};
+    require(!resume() && wifiPaused(id, "DemoNet"), "ambiguous current network");
+    names = {L"DemoNet"};
+    cancelled = true;
+    require(!resume() && wifiPaused(id, "DemoNet"), "cancelled profile resumed");
+    cancelled = false;
+    auto saved = quota::testSsids;
+    quota::testSsids = [](const std::string& adapter) {
+        wifiEvent(adapter, wlan_notification_acm_disconnected, WLAN_REASON_CODE_USER_CANCELLED);
+        return std::vector<std::wstring>{L"DemoNet"};
+    };
+    require(!resume() && wifiPaused(id, "DemoNet"), "new disconnect during SSID verification");
+    quota::testSsids = saved;
+    require(resume() && !wifiPaused(id, "DemoNet") && wifiPaused(id, "Other"), "verified rejoin");
+    disconnect();
+    wifiEvent(id, wlan_notification_acm_connection_complete, WLAN_REASON_CODE_SUCCESS, "DemoNet");
+    require(!wifiPaused(id, "DemoNet") && wifiPaused(id, "Other"), "rejoin without an active session");
+    disconnect();
+    quota::resumeWifi(id, "Other");
+    require(wifiPaused(id, "DemoNet") && !wifiPaused(id, "Other"), "explicit resume scope");
+}
+
+void exercise() {
+    static std::string expectedAdapter;
+    static std::vector<std::wstring> activeSsids;
+    quota::testSsids = [](const std::string& id) {
+        require(!expectedAdapter.empty() && id == expectedAdapter, "unexpected SSID lookup");
+        return activeSsids;
+    };
+    Loopback server;
+    quota::Client first(server.origin());
+    require(first.request("GET", "/api/v1/Ship").status == 0, "request before prepare");
+    prepare(first);
+    require(first.request("GET", "/api/v1/../other").status == 0, "path traversal");
+    require(first.request("GET", "/api/v1/Ship\r\nExtra: true").status == 0, "header injection");
+    require(first.request("GET", server.origin()).status == 0, "absolute URL");
+    require(first.request("POST", "/other").status == 0, "non-API path");
+    quota::Client invalid(server.origin() + "/unexpected");
+    require(!invalid.prepare(), "non-origin URL");
+    quota::Client wrongAdapter(server.origin(), "missing-interface");
+    require(!wrongAdapter.prepare() && wrongAdapter.request("GET", "/api/v1/Ship").status == 0, "wrong adapter");
+    require(server.count() == 0, "blocked request left the client");
+
+    auto probe = quota::probeServer(server.origin(), {}, true);
+    require(server.count() == 1 && !probe.result.error && probe.result.vessel == "Test vessel" &&
+                !probe.result.authenticated && !probe.result.trusted && probe.local == "127.0.0.1" &&
+                probe.remote == "127.0.0.1",
+            "anonymous probe should be one GET");
+    auto wrong = quota::probeServer(server.origin(), "missing-interface", false);
+    require(wrong.result.error && server.count() == 1, "wrong adapter must not send probe");
+    expect(first, "Ship", 200, R"({"id":1,"serial":"mock","name":"Test vessel"})");
+    expect(first, "Authentication/Login", 200, "true", R"({"mock":true})");
+    prepare(first);
+    expect(first, "Authentication/IsLoggedIn", 200, "true");
+    quota::Client second(server.origin());
+    prepare(second);
+    expect(second, "Authentication/IsLoggedIn", 200, "false");
+    expect(first, "Authentication/IsLoggedIn", 200, "true");
+    first.clearCookies();
+    expect(first, "Authentication/IsLoggedIn", 200, "false");
+
+    unsigned before = server.count();
+    expect(first, "Redirect", 302, "");
+    require(server.count() == before + 1, "followed redirect");
+    expect(first, "NoContent", 204, "");
+    quota::Client named(server.origin(true));
+    prepare(named);
+    expect(named, "Ship", 200, R"({"id":1,"serial":"mock","name":"Test vessel"})");
+
+    // Use Windows' actual loopback GUID for the interface-constrained path.
+    // localhost must stay local even if DNS on other interfaces is available.
+    const auto network = first.networkId();
+    const auto loopback = network.substr(0, network.find('|'));
+    require(loopback.size() == 38, "loopback GUID");
+    quota::Client bound(server.origin(true), loopback);
+    prepare(bound);
+    require(bound.networkId() == network, "bound network identity");
+    expect(bound, "Authentication/Login", 200, "true", R"({"mock":true})");
+    prepare(bound);
+    expect(bound, "Authentication/IsLoggedIn", 200, "true");
+    expect(named, "Authentication/IsLoggedIn", 200, "false");
+    bound.clearCookies();
+    expect(bound, "Authentication/IsLoggedIn", 200, "false");
+    auto boundProbe = quota::probeServer(server.origin(), loopback, false);
+    require(!boundProbe.result.error && boundProbe.local == "127.0.0.1" && boundProbe.remote == "127.0.0.1",
+            "bound anonymous probe");
+    before = server.count();
+    quota::Client absent(server.origin(true), "{00000000-0000-0000-0000-000000000000}");
+    require(!absent.prepare() && absent.request("POST", "/api/v1/Authentication/Login", "{}").status == 0 &&
+                server.count() == before,
+            "unavailable adapter must not fall back to the default route");
+
+    // No WLAN calls. Verify exact SSID matching, including route changes
+    // between prepare and a request carrying synthetic credentials.
+    expectedAdapter = loopback;
+    exerciseWifiPause(loopback, activeSsids);
+    quota::Client wifi(server.origin(), loopback, "DemoNet");
+    for (const auto& names : std::vector<std::vector<std::wstring>>{{},
+                                                                    {L""},
+                                                                    {L"demonet"},
+                                                                    {L"DemoNet "},
+                                                                    {L"DemoNet", L"Other"},
+                                                                    {std::wstring(L"DemoNet\0Other", 13)}}) {
+        activeSsids = names;
+        require(!wifi.prepare() && wifi.request("GET", "/api/v1/Ship").status == 0, "unverified SSID");
+    }
+    activeSsids = {L"DemoNet"};
+    prepare(wifi);
+    require(wifi.networkId().ends_with("|DemoNet"), "SSID in network identity");
+    activeSsids = {L"Other"};
+    require(wifi.request("POST", "/api/v1/Authentication/Login", "{}").status == 0 && server.count() == before,
+            "changed SSID must block request");
+    activeSsids = {L"Сеть"};
+    quota::Client utf8Wifi(server.origin(), loopback, "Сеть");
+    prepare(utf8Wifi);
+    expect(utf8Wifi, "NoContent", 204, "");
+    expectedAdapter.clear();
+
+    // Real WinHTTP and cookie storage, synthetic portal and credentials.
+    quota::Core core;
+    quota::Client client(server.origin(), loopback);
+    quota::Request req;
+    req.trustedShip = probe.result.shipKey;
+    req.username = "crew@example.invalid";
+    req.password = "mock";
+    req.options.autoConnect = true;
+    auto attempt = [&](quota::Action a) {
+        prepare(client);
+        req.localIp = client.localIp();
+        req.action = a;
+        auto result = core.run(req, [&](auto& m, auto& p, auto& body) { return client.request(m, p, body); });
+        req.paused = result.paused;
+        req.loggedOut = result.loggedOut;
+        return result;
+    };
+    using quota::Action;
+    unsigned start = server.posts();
+    auto loggedIn = attempt(Action::Login);
+    require(loggedIn.authenticated && loggedIn.foreign && loggedIn.used == 12.25, "HTTP 204 + foreign session");
+    for (auto a : {Action::Refresh, Action::Connect, Action::Renew, Action::Disconnect}) {
+        auto s = attempt(a);
+        require(!s.connected && s.ownerKnown && s.foreign && server.posts() == start + 1,
+                "foreign account changed");
+    }
+    server.freeLocalAddress();
+    auto online = attempt(Action::Connect);
+    require(online.connected && online.sessionId == 90000000001299 && server.posts() == start + 2,
+            "loopback connect");
+    req.deviceId = online.sessionId;
+    require(!attempt(Action::Renew).error && server.posts() == start + 3, "loopback renewal");
+    auto paused = attempt(Action::Disconnect);
+    require(!paused.connected && paused.paused && server.posts() == start + 4, "loopback disconnect");
+    req.disconnectOnLogout = false;
+    require(attempt(Action::Logout).loggedOut && server.posts() == start + 5, "loopback logout");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    try {
+        Winsock winsock;
+        using quota::hiddenAdapter;
+        require(quota::physicalDriver(0x84) && quota::physicalDriver(0x4), "physical network drivers");
+        require(!quota::physicalDriver(0x81) && !quota::physicalDriver(0x2) && !quota::physicalDriver(0),
+                "virtual or unknown drivers");
+        require(!quota::physicalDriver(0xc) && !quota::physicalDriver(0x5), "hidden and virtual interfaces");
+        require(hiddenAdapter(IF_TYPE_ETHERNET_CSMACD, "Ethernet 2", "VMware Virtual Ethernet Adapter for VMnet8"),
+                "VMware");
+        require(hiddenAdapter(IF_TYPE_ETHERNET_CSMACD, "VPN - VPN Client", ""), "VPN client");
+        require(hiddenAdapter(IF_TYPE_ETHERNET_CSMACD, "Ethernet 3", "WireSock Virtual Adapter"), "WireSock");
+        require(hiddenAdapter(IF_TYPE_TUNNEL, "Tunnel", ""), "tunnel");
+        require(!hiddenAdapter(IF_TYPE_IEEE80211, "WiFi", "Intel Wi-Fi 7"), "Wi-Fi");
+        require(!hiddenAdapter(IF_TYPE_ETHERNET_CSMACD, "Ethernet", "Realtek PCIe"), "Ethernet");
+        if (argc == 2 && std::string_view(argv[1]) == "--list-adapters") {
+            for (const auto& adapter : quota::adapters())
+                std::cout << adapter.name << '\n';
+            return 0;
+        }
+        if (argc == 4 && std::string_view(argv[1]) == "--check-ssid") {
+            for (const auto& adapter : quota::adapters(quota::AdapterQuery::PhysicalWithSsid)) {
+                if (adapter.id != argv[2])
+                    continue;
+                require(adapter.wifi && !adapter.ip.empty(), "Wi-Fi adapter inactive");
+                require(!adapter.ssid.empty(), "SSID unavailable");
+                require(adapter.ssid == argv[3], "SSID mismatch");
+                std::cout << "Connected SSID matches\n";
+                return 0;
+            }
+            throw std::runtime_error("Wi-Fi adapter unavailable");
+        }
+        exercise();
+        std::cout << "Loopback transport tests passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -1,0 +1,114 @@
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <vector>
+
+namespace quota {
+using Id = std::int64_t;
+struct Response {
+    int status = 0;
+    std::string body;
+};
+using Transport = std::function<Response(const std::string&, const std::string&, const std::string&)>;
+enum class HireState { Unknown, Form, Pending, Accepted, Rejected, Expired, Login };
+HireState readHire(Response response, bool wasPending = false);
+std::string hireRequest(std::string fromUtc, std::string toUtc);
+
+enum class Action {
+    Tick,
+    Refresh,
+    Probe,
+    Login,
+    Logout,
+    Connect,
+    Disconnect,
+    Renew,
+    DisconnectDevice,
+    ChangePassword,
+    Usage,
+    Wallet
+};
+struct Automation {
+    bool autoLogin = true, autoConnect = false, keepAlive = true, autoReconnect = true;
+    bool operator==(const Automation&) const = default;
+};
+struct SessionSettings {
+    bool afterServer = false, afterReset = true, protectWallet = true;
+    int reserveMB = 0, renewBefore = 300, pollSeconds = 15;
+};
+struct Options : Automation, SessionSettings {
+    bool remember = true;
+};
+struct Request {
+    Action action = Action::Tick;
+    std::string username, password, newPassword, localIp, trustedShip, deviceIp;
+    Id deviceId = 0; // Device selection or expected local session for a manual command.
+    Options options;
+    bool paused = false, loggedOut = false, disconnectOnLogout = true, russian = false;
+    bool requirePasswordCheck = false;
+};
+struct Device {
+    Id id = 0;
+    std::string ip, since;
+    int remaining = -1;
+};
+struct Day {
+    std::string date;
+    double mb = 0;
+};
+enum class DailyStatus { Available, Empty, Missing, Unavailable, Invalid, Partial };
+struct Carrier {
+    Id id = 0;
+    std::string name, period, resetUtc;
+    double limit = -1, used = -1;
+    std::vector<Day> days;
+    DailyStatus dailyStatus = DailyStatus::Available;
+    int dailyHttp = 0;
+};
+struct Transaction {
+    std::string date, type;
+    double amount = 0;
+};
+struct Snapshot {
+    bool reachable = false, trusted = false, authenticated = false, connected = false;
+    bool foreign = false, ownerKnown = false, paused = false, loggedOut = false;
+    bool changeRequired = false, loginFailed = false, quotaBlocked = false, passwordChanged = false;
+    bool webmail = false, devicesKnown = false, quotaKnown = false, volumeEnabled = false;
+    std::string vessel, version, shipKey, email, provider, period, resetUtc, message, lastRenew;
+    Id sessionId = 0, carrierId = 0;
+    int remaining = -1, nextRenew = -1, maxDevices = -1, resetSeconds = -1, timeLeft = -1;
+    double limit = -1, used = -1, balance = -1;
+    std::string currency;
+    std::vector<Device> devices;
+    bool usageLoaded = false;
+    std::vector<Carrier> carriers;
+    std::vector<Transaction> transactions;
+    bool error = false, changed = true, hireRequired = false, termsRequired = false;
+};
+class Core {
+public:
+    explicit Core(std::function<Id()> clock = {}) : clock_(clock) {}
+    void networkLost();
+    void refreshSoon() { nextPoll = nextQuota = 0; }
+    bool due() const;
+    Snapshot countdown() const;
+    Snapshot run(const Request&, const Transport&);
+
+private:
+    Id timeNow() const;
+    Snapshot snapshotAt(Id now) const;
+    std::function<Id()> clock_;
+    Snapshot state;
+    Id seenSession = 0, sessionCarrier = 0, sessionExpires = -1;
+    std::int64_t nextPoll = 0, nextQuota = 0, retryAt = 0, renewAt = 0, measured = 0, quotaMeasured = 0;
+    int failureCount = 0, renewAttempts = 0, renewBaseline = -1, duration = 0;
+    enum class Reconnect { None, Outage, Server };
+    Reconnect reconnect = Reconnect::None;
+    bool startup = true, outage = false, resume = false, blockedLogin = false;
+    std::string lastIp, lastShip, lastUser;
+    Id refusedCarrier = 0, refusedEnd = -1, lastRenewPost = 0;
+    bool awaitingLogin = false, sessionAmbiguous = false;
+    std::string sessionIp;
+};
+} // namespace quota

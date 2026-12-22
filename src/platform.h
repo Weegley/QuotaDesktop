@@ -1,0 +1,71 @@
+#pragma once
+
+#include "core.h"
+#include <atomic>
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace quota {
+
+// All strings crossing this interface are UTF-8. An empty adapter id means
+// automatic routing. A non-empty id is the stable Windows interface GUID.
+struct Adapter {
+    std::string id, name, ip, ssid;
+    bool wifi = false, ethernet = false;
+};
+bool physicalDriver(unsigned flags);
+bool hiddenAdapter(unsigned type, const std::string& name, const std::string& description);
+enum class AdapterQuery { Physical, PhysicalWithSsid };
+std::vector<Adapter> adapters(AdapterQuery query = AdapterQuery::Physical);
+struct WifiProfiles {
+    std::vector<std::string> names;
+    unsigned long error = 0;
+    unsigned skipped = 0;
+};
+WifiProfiles wifiProfiles(const std::string& adapterId);
+std::wstring wifiReconnectProfile(const std::string& adapterId, const std::string& ssid);
+bool reconnectWifi(const std::string& adapterId, const std::string& ssid, const std::atomic_bool& cancelled);
+// A manual disconnect pauses the adapter. Re-arm only the network that was
+// actually joined again, or for which the user explicitly enabled recovery.
+void resumeWifi(const std::string& adapterId, const std::string& ssid);
+bool resumeConnectedWifi(const std::string& adapterId, const std::string& ssid, const std::atomic_bool& cancelled);
+bool wifiPaused(const std::string& adapterId, const std::string& ssid);
+
+// Per-Windows-user DPAPI. The returned ciphertext is safe for INI/JSON.
+// Empty input round trips as empty. Other failures throw std::runtime_error.
+std::string protect(const std::string& plain);
+std::string unprotect(const std::string& encoded);
+bool setStartup(bool enabled);
+
+// Anonymous GET /Ship only. Never requests SSID/scan access, cookies or credentials.
+struct ProbeResult {
+    Snapshot result;
+    std::string local, remote;
+};
+ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian);
+
+// One instance per active profile on a single worker thread. prepare() must
+// succeed before invoking Core::run. A failed preparation blocks requests.
+class Client {
+public:
+    explicit Client(std::string server, std::string adapterId = {}, std::string ssid = {});
+    ~Client();
+    Client(Client&&) noexcept;
+    Client& operator=(Client&&) noexcept;
+
+    bool prepare();
+    Response request(const std::string& method, const std::string& path, const std::string& body = {});
+    std::string localIp() const;
+    std::string serverIp() const;
+    std::string networkId() const;
+    bool identified() const;
+    std::string error() const;
+    void clearCookies();
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+};
+
+} // namespace quota

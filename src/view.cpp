@@ -1,0 +1,273 @@
+#include "ui.h"
+#include <wx/statline.h>
+namespace quota {
+static wxListCtrl* table(wxWindow* parent, wxSizer* z, std::initializer_list<std::pair<wxString, int>> columns,
+                         int stretch) {
+    auto l = new wxListCtrl(parent, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                            wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES);
+    for (auto& [title, width] : columns)
+        l->AppendColumn(title, wxLIST_FORMAT_LEFT, parent->FromDIP(width));
+    l->SetMinSize(parent->FromDIP(wxSize(150, 75)));
+    z->Add(l, stretch, wxEXPAND | wxTOP | wxBOTTOM, 5);
+    return l;
+}
+void Frame::build() {
+    usagePending = false;
+    Freeze();
+    if (root) {
+        GetSizer()->Detach(root);
+        root->Destroy();
+    } else
+        SetSizer(new wxBoxSizer(wxVERTICAL));
+    ru = prefs.language == 2 || (!prefs.language && PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN);
+    root = new wxPanel(this);
+    GetSizer()->Add(root, 1, wxEXPAND);
+    auto outer = new wxBoxSizer(wxVERTICAL);
+    root->SetSizer(outer);
+    auto top = new wxPanel(root);
+    top->SetBackgroundColour("#12344A");
+    outer->Add(top, 0, wxEXPAND);
+    auto h = new wxBoxSizer(wxHORIZONTAL);
+    top->SetSizer(h);
+    auto left = new wxBoxSizer(wxVERTICAL);
+    h->Add(left, 1, wxALL | wxALIGN_CENTER_VERTICAL, FromDIP(10));
+    headline = label(top, row(left), "Quota Desktop", true, 1);
+    headline->SetFont(GetFont().Larger().Bold());
+    headline->SetForegroundColour(*wxWHITE);
+    headline->SetMinSize({1, headline->GetCharHeight() + 4});
+    detail = label(top, row(left), " ", false, 1);
+    detail->SetForegroundColour("#9BE4D9");
+    auto tools = new wxBoxSizer(wxHORIZONTAL);
+    h->Add(tools, 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, 6);
+    pin = check(top, tools, T("On top", "Поверх"), prefs.pin);
+    pin->SetForegroundColour(*wxWHITE);
+    pin->Bind(wxEVT_CHECKBOX, [this](auto&) {
+        prefs.pin = pin->IsChecked();
+        ToggleWindowStyle(wxSTAY_ON_TOP);
+        save();
+    });
+    mode = button(top, tools, " ", [this] { toggle(); });
+    mini = new wxPanel(root);
+    outer->Add(mini, 1, wxEXPAND | wxALL, 9);
+    auto mz = new wxBoxSizer(wxVERTICAL);
+    mini->SetSizer(mz);
+    small = label(mini, row(mz), " ", true, 1);
+    smallGauge = quotaBar(mini, 10);
+    mz->Add(smallGauge, 0, wxEXPAND);
+    smallTime = label(mini, row(mz), " ", false, 1);
+    mz->AddStretchSpacer();
+    auto mr = row(mz);
+    miniRenew = button(mini, mr, T("Renew", "Продлить"), [this] { run(Action::Renew); }, 1);
+    quick = button(
+        mini, mr, T("Disconnect", "Отключить"),
+        [this] { run(state.connected ? Action::Disconnect : Action::Connect); }, 1);
+    book = new wxNotebook(root, wxID_ANY);
+    outer->Add(book, 1, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
+    wxWindow* p;
+    wxBoxSizer* z;
+    auto page = [&](wxString text) {
+        auto scroll = new wxScrolledWindow(book, wxID_ANY, wxDefaultPosition, wxDefaultSize,
+                                           wxHSCROLL | wxVSCROLL | wxTAB_TRAVERSAL);
+        scroll->SetScrollRate(FromDIP(12), FromDIP(12));
+        p = scroll;
+        z = new wxBoxSizer(wxVERTICAL);
+        auto border = new wxBoxSizer(wxVERTICAL);
+        p->SetSizer(border);
+        border->Add(z, 1, wxEXPAND | wxALL, FromDIP(10));
+        book->AddPage(p, text);
+    };
+    auto line = [&] { z->Add(new wxStaticLine(p), 0, wxEXPAND | wxTOP | wxBOTTOM, 7); };
+    page(T("Internet", "Интернет"));
+    account = label(p, row(z), " ", true, 1);
+    conditions = label(p, row(z), " ", false, 1);
+    line();
+    usage = label(p, row(z), " ", true, 1);
+    gauge = quotaBar(p, 14);
+    z->Add(gauge, 0, wxEXPAND | wxBOTTOM, 4);
+    reset = label(p, row(z), " ", false, 1);
+    estimate = label(p, row(z), " ", false, 1);
+    line();
+    auto r = row(z);
+    sessionTime = label(p, r, " ", true, 1);
+    renew = button(p, r, T("Renew", "Продлить"), [this] { run(Action::Renew); });
+    renewTime = label(p, row(z), " ", false, 1);
+    last = label(p, row(z), " ", false, 1);
+    line();
+
+    z->AddStretchSpacer();
+    r = row(z);
+    connect = button(p, r, T("Connect", "Подключить"), [this] { run(Action::Connect); }, 1);
+    disconnect = button(p, r, T("Disconnect", "Отключить"), [this] { run(Action::Disconnect); }, 1);
+    page(T("My Devices", "Устройства"));
+    deviceTitle = label(p, row(z), " ", true, 1);
+    devices = table(p, z,
+                    {{T("Device", "Устройство"), 105},
+                     {"IP", 120},
+                     {T("Since (UTC)", "С (UTC)"), 175},
+                     {T("Time left", "Осталось"), 93}},
+                    1);
+    r = row(z);
+    refresh = button(p, r, T("Refresh", "Обновить"), [this] { run(Action::Refresh); });
+    r->AddStretchSpacer();
+    kick = button(p, r, T("Disconnect device", "Отключить устройство"), [this] { disconnectDevice(); });
+    page(T("Data Usage", "Расход"));
+    label(p, row(z), T("Account usage by provider", "Расход аккаунта по каналам"), true, 1);
+    totals =
+        table(p, z, {{T("Provider", "Канал"), 155}, {T("Used / limit", "Расход / лимит"), 180}, {"%", 150}}, 54);
+    r = row(z);
+    label(p, r, T("Daily usage", "По дням"), true);
+    channel = new wxChoice(p, wxID_ANY);
+    channel->SetMinSize(FromDIP(wxSize(100, -1)));
+    r->Add(channel, 1);
+    channel->Bind(wxEVT_CHOICE, [this](auto&) {
+        const auto index = channel->GetSelection();
+        if (index >= 0 && size_t(index) < state.carriers.size())
+            selectedCarrier = state.carriers[index].id;
+        renderDays();
+    });
+    days = table(p, z,
+                 {{T("Date", "Дата"), 110},
+                  {T("Traffic", "Расход"), 115},
+                  {T("Relative to peak", "Относительно пика"), 250}},
+                 46);
+    r = row(z);
+    readStats = button(p, r, T("Refresh", "Обновить"), [this] { run(Action::Usage); });
+    dailyNote = label(p, r, " ", false, 1);
+    button(p, r, T("Export CSV", "Экспорт CSV"), [this] { writeFile(true); });
+    page(T("More", "Ещё"));
+    r = row(z);
+    label(p, r, T("Profile", "Профиль"), true);
+    profiles = new wxChoice(p, wxID_ANY);
+    profiles->SetMinSize(FromDIP(wxSize(120, -1)));
+    r->Add(profiles, 1, wxRIGHT, 6);
+    profiles->Bind(wxEVT_CHOICE, [this](auto&) {
+        if (profiles->GetSelection() == prefs.active)
+            return;
+        if (!ready() || !stashLogin()) {
+            profiles->SetSelection(prefs.active);
+            return;
+        }
+        prefs.active = profiles->GetSelection();
+        loadProfile();
+    });
+    r = row(z);
+    button(p, r, T("New", "Создать"), [this] { profileDialog(ProfileAction::Create); }, 1);
+    button(p, r, T("Edit", "Изменить"), [this] { profileDialog(ProfileAction::Edit); }, 1);
+    button(p, r, T("Copy profile", "Копировать профиль"), [this] { profileDialog(ProfileAction::Copy); }, 2);
+    button(
+        p, r, T("Delete", "Удалить"),
+        [this] {
+            if (!ready() || !ask(T("Delete profile ", "Удалить профиль ") + W(profile().name) + "?") || !ready())
+                return;
+            prefs.profiles.erase(prefs.profiles.begin() + prefs.active);
+            if (prefs.profiles.empty())
+                prefs.profiles.emplace_back();
+            prefs.active = 0;
+            loadProfile();
+        },
+        1);
+    auto field = [&](wxString title, bool password = false) {
+        r = row(z);
+        auto t = label(p, r, title);
+        t->SetMinSize({FromDIP(80), -1});
+        auto edit =
+            new wxTextCtrl(p, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, password ? wxTE_PASSWORD : 0);
+        r->Add(edit, 1, wxRIGHT, 6);
+        edit->Bind(wxEVT_TEXT, [this](auto&) {
+            dirty = true;
+            if (profile().remember && !demo)
+                draftDue = Clock::now() + 500ms;
+            probeInfo.clear();
+        });
+        return edit;
+    };
+    host = field(T("Server", "Сервер"));
+    button(p, r, T("Test connection", "Проверить связь"), [this] { testServer(false); });
+    user = field(T("Login", "Логин"));
+    pass = field(T("Password", "Пароль"), true);
+    button(p, r, T("Show / hide", "Показать"), [this] {
+        auto hwnd = HWND(pass->GetHandle());
+        auto mask = SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0);
+        SendMessageW(hwnd, EM_SETPASSWORDCHAR, mask ? 0 : 0x25cf, 0);
+        pass->Refresh();
+    });
+    r = row(z);
+    remember = check(p, r, T("Remember credentials", "Сохранить данные входа"), true);
+    remember->Bind(wxEVT_CHECKBOX, [this](auto&) {
+        profile().remember = remember->IsChecked();
+        draftDue = dirty && profile().remember ? Clock::now() : Clock::time_point{};
+        if (!remember->IsChecked()) {
+            profile().encrypted.clear();
+            pass->SetHint("");
+        }
+        save();
+    });
+    button(p, r, T("Forget password", "Забыть пароль"), [this] {
+        if (ready() && ask(T("Delete saved password?", "Удалить сохранённый пароль?")) && ready()) {
+            profile().encrypted.clear();
+            pass->ChangeValue("");
+            profile().draft.protectedPassword.clear();
+            pass->SetHint("");
+            save();
+        }
+    });
+    r = row(z);
+    button(p, r, T("Login", "Войти"), [this] { testServer(true); }, 1);
+    logout = button(p, r, T("Logout", "Выйти"), [this] { signOut(); }, 1);
+    change = button(p, r, T("Change password", "Сменить пароль"), [this] { password(); }, 1);
+    address = label(p, row(z), " ", false, 1);
+    line();
+    r = row(z);
+    wallet = button(p, r, T("My wallet", "Кошелёк"), [this] { run(Action::Wallet); }, 1);
+    mail = button(p, r, "Webmail", [this] { portal(true); }, 1);
+    button(p, r, T("Portal", "Портал"), [this] { portal(false); }, 1);
+    r = row(z);
+    button(p, r, T("General settings", "Общие настройки"), [this] { prefsDialog(); }, 1);
+    button(p, r, T("Diagnostics", "Диагностика"), [this] { report(); }, 1);
+    button(p, r, T("About", "О программе"), [this] { showAbout(); }, 1);
+    r = row(z);
+    button(p, r, T("Sign-On preview", "Демо Sign-On"), [this] { previewHire(this, ru); }, 1);
+    button(p, r, T("Reset settings", "Сброс настроек"), [this] { removeData(false); }, 1);
+    button(p, r, T("Erase all data", "Удалить данные"), [this] { removeData(true); }, 1);
+    page(T("Log", "Журнал"));
+    r = row(z);
+    filter = new wxChoice(p, wxID_ANY);
+    for (auto title : {T("All", "Все"), W("INFO"), W("OK"), W("WARN"), W("ERROR")})
+        filter->Append(title);
+    filter->SetSelection(0);
+    r->Add(filter, 1, wxRIGHT, 10);
+    filter->Bind(wxEVT_CHOICE, [this](auto&) { renderLog(); });
+    autoScroll = check(p, r, T("Auto-scroll", "Автопрокрутка"), true);
+    logView = new wxTextCtrl(p, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
+                             wxTE_READONLY | wxTE_MULTILINE | wxTE_DONTWRAP);
+    z->Add(logView, 1, wxEXPAND | wxTOP | wxBOTTOM, 5);
+    r = row(z);
+    button(
+        p, r, T("Clear", "Очистить"),
+        [this] {
+            history.clear();
+            renderLog();
+            if (!demo)
+                try {
+                    clearLogs(logPath());
+                } catch (...) {
+                    tell(T("File in use", "Файл занят"));
+                }
+        },
+        1);
+    button(p, r, T("Copy", "Копировать"), [this] { copy(logView->GetValue()); }, 1);
+    button(p, r, T("Save to file", "Сохранить"), [this] { writeFile(false); }, 1);
+    r = row(outer);
+    r->AddSpacer(8);
+    footer = label(root, r, " ", false, 1);
+    label(root, r, W("v" QUOTA_VERSION));
+    book->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
+        usagePending = e.GetSelection() == 2 && !(job.valid() && pending == Action::Usage);
+        if (usagePending && !dispatchUsage())
+            refreshView();
+        e.Skip();
+    });
+    renderLog();
+    Thaw();
+}
+} // namespace quota

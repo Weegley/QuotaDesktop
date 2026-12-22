@@ -1,0 +1,28 @@
+#include <windows.h>
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION @QUOTA_VERSION_COMMAS@
+ PRODUCTVERSION @QUOTA_VERSION_COMMAS@
+ FILEFLAGSMASK VS_FFI_FILEFLAGSMASK
+ FILEFLAGS 0
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "Quota Desktop\0"
+            VALUE "FileVersion", "@QUOTA_VERSION@\0"
+            VALUE "InternalName", "QuotaDesktop\0"
+            VALUE "OriginalFilename", "Quota Desktop.exe\0"
+            VALUE "ProductName", "Quota Desktop\0"
+            VALUE "ProductVersion", "@QUOTA_VERSION@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

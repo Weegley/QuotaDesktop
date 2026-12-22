@@ -1,0 +1,412 @@
+#include "ui.h"
+#include <wx/filedlg.h>
+namespace quota {
+void Frame::signOut() {
+    if (!ready())
+        return;
+    wxDialog d(this, wxID_ANY, T("Sign out", "Выход из аккаунта"));
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    Device expected{state.sessionId, ip};
+    auto stop =
+        check(&d, row(z), T("Disconnect this PC", "Отключить интернет на этом ПК"), own() && state.connected);
+    stop->Enable(own() && state.connected);
+    auto forget = check(&d, row(z), T("Delete saved password", "Удалить сохранённый пароль"), false);
+    z->Add(d.CreateButtonSizer(wxOK | wxCANCEL), 0, wxALIGN_CENTER | wxALL, 12);
+    d.Fit();
+    if (d.ShowModal() == wxID_OK)
+        confirmLogout(expected, stop->GetValue(), forget->GetValue());
+}
+void Frame::confirmLogout(Device expected, bool stop, bool forget) {
+    usagePending = false;
+    selectedCarrier = 0;
+    checkingProfile = -1;
+    startupCheck = false;
+    // Persist the local decision even when a poll is in flight or the
+    // confirmed connection no longer exists. No later result may undo it.
+    auto& p = profile();
+    p.loggedOut = p.paused = true;
+    if (forget) {
+        p.encrypted.clear();
+        p.draft.protectedPassword.clear();
+        pass->ChangeValue("");
+        pass->SetHint("");
+    }
+    secret.clear();
+    nextSecret.clear();
+    save();
+    bool same =
+        stop && expected.id && own() && state.connected && expected.id == state.sessionId && expected.ip == ip;
+    logoutIntent = same ? expected : Device{};
+    if (job.valid() && session)
+        session->cancelled = true;
+    state = {};
+    state.loggedOut = state.paused = true;
+    renderLists();
+    refreshView();
+    dispatchLogout();
+}
+void Frame::dispatchLogout() {
+    if (!logoutIntent || job.valid() || closing)
+        return;
+    auto expected = *logoutIntent;
+    logoutIntent.reset();
+    if (session)
+        session->cancelled = false;
+    run(Action::Logout, expected, expected.id != 0);
+}
+void Frame::password() {
+    if (!ready() || !state.trusted)
+        return;
+    if (dirty && (S(host->GetValue().Trim().Trim(false)) != profile().server ||
+                  S(user->GetValue().Trim().Trim(false)) != profile().username)) {
+        tell(T("Sign in to the edited account before changing its password.",
+               "Перед сменой пароля войдите в указанный аккаунт."));
+        return;
+    }
+    wxDialog d(this, wxID_ANY, T("Change password", "Смена пароля"));
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    auto input = [&](wxString text) {
+        z->Add(new wxStaticText(&d, wxID_ANY, text), 0, wxLEFT | wxTOP, 10);
+        auto w = new wxTextCtrl(&d, wxID_ANY, "", wxDefaultPosition, FromDIP(wxSize(305, -1)), wxTE_PASSWORD);
+        z->Add(w, 0, wxALL | wxEXPAND, 10);
+        return w;
+    };
+    auto old = input(T("Current password", "Старый пароль")),
+         next = input(T("New password (8+ characters)", "Новый пароль (от 8 символов)")),
+         again = input(T("Confirm password", "Подтвердите пароль"));
+    z->Add(d.CreateButtonSizer(wxOK | wxCANCEL), 0, wxALIGN_RIGHT | wxALL, 10);
+    d.Fit();
+    while (d.ShowModal() == wxID_OK) {
+        if (!ready())
+            return;
+        if (old->IsEmpty() || next->GetValue().length() < 8 || next->GetValue() != again->GetValue()) {
+            tell(T("Check all three fields", "Проверьте все три поля"));
+            continue;
+        }
+        secret = S(old->GetValue());
+        nextSecret = S(next->GetValue());
+        run(Action::ChangePassword);
+        return;
+    }
+}
+void Frame::disconnectDevice() {
+    if (!ready())
+        return;
+    long n = devices->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+    if (n < 0 || size_t(n) >= state.devices.size()) {
+        tell(T("Select a device", "Выберите устройство"));
+        return;
+    }
+    auto d = state.devices[n];
+    if (d.ip == ip && (!own() || d.id != state.sessionId))
+        return;
+    if (ask(T("Disconnect device ", "Отключить устройство ") + W(d.ip) + "?"))
+        run(Action::DisconnectDevice, d);
+}
+void Frame::prefsDialog() {
+    if (!ready())
+        return;
+    auto next = prefs;
+    if (!editOptions(this, next, ru))
+        return;
+
+    bool rebuild = next.language != prefs.language;
+    if (rebuild && !stashLogin())
+        return;
+    if (!demo && next.startup != prefs.startup && !setStartup(next.startup)) {
+        tell(T("Could not change startup", "Не удалось изменить автозапуск"));
+        return;
+    }
+
+    if (next.autoProfile != prefs.autoProfile) {
+        checkingProfile = -1;
+        manualProfile = false;
+        nextProfileProbe = scan = {};
+    }
+
+    next.checked = prefs.checked;
+    next.profiles = prefs.profiles;
+    next.active = prefs.active;
+    prefs = std::move(next);
+    lastTip.clear();
+    if (rebuild) {
+        capture();
+        build();
+        bindProfileFields();
+        renderLists();
+        book->ChangeSelection(3);
+        position();
+    }
+    refreshPending = true;
+    refreshView();
+    save();
+}
+void Frame::removeData(bool all) {
+    if (!ready() || !ask(all ? T("Delete all profiles, credentials, preferences and logs, then exit?",
+                                 "Удалить все профили, пароли, настройки и журналы и закрыть приложение?")
+                             : T("Reset preferences and automation? Keep accounts.",
+                                 "Сбросить настройки и автоматику, сохранив аккаунты?")))
+        return;
+    if (!ready())
+        return;
+    if (!all && !stashLogin())
+        return;
+    if (!demo && !setStartup(false)) {
+        tell(T("Could not disable startup", "Не удалось отключить автозапуск"));
+        return;
+    }
+    if (all) {
+        if (!demo)
+            try {
+                clearLogs(logPath());
+                auto path = configPath();
+                std::filesystem::remove(path);
+                path += L".tmp";
+                std::filesystem::remove(path);
+            } catch (...) {
+                tell(T("Some files could not be deleted", "Не все файлы удалось удалить"));
+                return;
+            }
+        cancelSession();
+        closing = true;
+        timer.Stop();
+        Destroy();
+        return;
+    }
+    Preferences clean;
+    clean.active = prefs.active;
+    clean.profiles = prefs.profiles;
+    for (auto& f : clean.profiles) {
+        f.keepWifi = false;
+        f.automation = {};
+        f.flags = {};
+        f.warning = Profile{}.warning;
+    }
+    prefs = clean;
+    if (HasFlag(wxSTAY_ON_TOP))
+        ToggleWindowStyle(wxSTAY_ON_TOP);
+    build();
+    loadProfile();
+}
+void Frame::portal(bool webmail) {
+    if (demo || !state.trusted) {
+        tell(T("Confirm the server first", "Сначала подтвердите сервер"));
+        return;
+    }
+    auto origin = W(profile().server);
+    if (!origin.Contains("://"))
+        origin = "http://" + origin;
+    if (!origin.EndsWith("/"))
+        origin += "/";
+    wxLaunchDefaultBrowser(origin + (webmail ? "webmail" : ""));
+}
+void Frame::record(int level, wxString text) {
+    static const char* levels[] = {"INFO", "OK", "WARN", "ERROR"};
+    auto line = now() + "   " + levels[level] + "   " + text;
+    history.emplace_back(level, line);
+    if (history.size() > 1000)
+        history.pop_front();
+    if (logView)
+        renderLog();
+    if (!demo && prefs.logFile)
+        try {
+            appendLog(logPath(), S(line));
+        } catch (...) {
+            prefs.logFile = false;
+        }
+}
+void Frame::renderLog() {
+    wxString text;
+    int n = filter->GetSelection();
+    auto pos = logView->GetInsertionPoint();
+    for (auto& [level, line] : history)
+        if (!n || level + 1 == n)
+            text += line + "\n";
+    logView->ChangeValue(text);
+    logView->ShowPosition(autoScroll->IsChecked() ? logView->GetLastPosition() : pos);
+}
+void Frame::notify(int bit, wxString text) {
+    record(bit == 0 || bit == 2 || bit == 3 || bit == 7 ? 1 : 2, text);
+    if (tray && prefs.notify && (prefs.notifications & (1 << bit)))
+        tray->ShowBalloon("Quota Desktop", text);
+}
+void Frame::copy(wxString text) {
+    if (wxTheClipboard->Open()) {
+        wxTheClipboard->SetData(new wxTextDataObject(text));
+        wxTheClipboard->Flush();
+        wxTheClipboard->Close();
+    }
+}
+void Frame::report() {
+    wxDialog d(this, wxID_ANY, T("Diagnostics", "Диагностика"));
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    z->Add(new wxStaticText(&d, wxID_ANY,
+                            T("Do not send this report to Dualog", "Не отправляйте этот отчёт в Dualog")),
+           0, wxALL, 12);
+    auto anon = check(&d, row(z), T("Hide network details", "Обезличить отчёт"), true);
+    auto t = new wxTextCtrl(&d, wxID_ANY, "", wxDefaultPosition, FromDIP(wxSize(410, 205)),
+                            wxTE_MULTILINE | wxTE_READONLY);
+    z->Add(t, 1, wxALL, 10);
+    auto fillReport = [&] {
+        wxString msg =
+            W("Quota Desktop " QUOTA_VERSION "\n") + wxGetOsDescription() +
+            wxString::Format("\nServer reachable: %d\nTrusted: %d\nAuthenticated: %d\nConnected: %d\nOwner "
+                             "verified: %d\nQuota known: %d\n",
+                             int(state.reachable), int(state.trusted), int(state.authenticated),
+                             int(state.connected), int(state.ownerKnown && !state.foreign), int(state.quotaKnown));
+        if (!anon->GetValue())
+            msg += address->GetLabel() + "\n" + W(profile().server) + "   " + W(state.vessel) + "\n" +
+                   W(profile().ssid);
+        t->ChangeValue(msg);
+    };
+    fillReport();
+    anon->Bind(wxEVT_CHECKBOX, [&](auto&) { fillReport(); });
+    auto r = row(z);
+    button(&d, r, T("Copy", "Копировать"), [&] { copy(t->GetValue()); }, 1);
+    button(&d, r, T("Close", "Закрыть"), [&] { d.EndModal(wxID_CLOSE); }, 1);
+    d.Fit();
+    d.ShowModal();
+}
+void Frame::writeFile(bool csv) {
+    wxFileDialog dlg(this, T("Save", "Сохранить"), "", csv ? "usage.csv" : "quota.log",
+                     csv ? "CSV|*.csv" : "Log|*.log", wxFD_SAVE | wxFD_OVERWRITE_PROMPT);
+    if (dlg.ShowModal() != wxID_OK)
+        return;
+    std::ofstream out(std::filesystem::path(dlg.GetPath().ToStdWstring()), std::ios::binary);
+    out << "\xef\xbb\xbf";
+    if (csv) {
+        auto quote = [](std::string v) {
+            if (!v.empty() && v.find_first_of("=+-@\t\r\n ") == 0)
+                v = "'" + v;
+            std::string text = "\"";
+            for (char ch : v)
+                text += ch == '"' ? "\"\"" : std::string(1, ch);
+            return text + "\"";
+        };
+        out << "Provider,Date,MB\r\n";
+        for (auto& c : state.carriers)
+            for (auto& d : c.days)
+                out << quote(c.name) << "," << quote(d.date) << "," << d.mb << "\r\n";
+    } else
+        out << S(logView->GetValue());
+    out.close();
+    if (!out)
+        tell(T("Save failed", "Ошибка сохранения"));
+}
+void Frame::showAbout() {
+    wxDialog d(this, wxID_ANY, T("About", "О программе"), wxDefaultPosition, FromDIP(wxSize(520, 410)),
+               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    label(&d, row(z), W("Quota Desktop   " QUOTA_VERSION "   /   Windows x64"), true, 1);
+    auto h = GetModuleHandleW(nullptr);
+    wxString text;
+    for (int id : {103, 102}) {
+        auto res = FindResourceW(h, MAKEINTRESOURCEW(id), RT_RCDATA);
+        if (res)
+            text += wxString::FromUTF8(static_cast<char*>(LockResource(LoadResource(h, res))),
+                                       SizeofResource(h, res)) +
+                    "\n\n";
+    }
+    z->Add(new wxTextCtrl(&d, wxID_ANY, text, wxDefaultPosition, wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE), 1,
+           wxEXPAND | wxALL, 9);
+    auto r = row(z);
+    button(&d, r, T("Check for updates", "Проверить обновления"), [&] { d.EndModal(wxID_YES); }, 1);
+    button(&d, r, T("Help", "Справка"), [&] {
+        if (!demo)
+            wxLaunchDefaultBrowser("https://support.dualog.com/");
+    });
+    button(&d, r, "OK", [&] { d.EndModal(wxID_OK); });
+    if (d.ShowModal() == wxID_YES)
+        updates(true);
+}
+void Frame::updates(bool manual) {
+    if (demo || checking.valid() || downloading.valid() || offerOpen) {
+        if (manual)
+            tell(T("Unavailable in demo or busy", "Недоступно в демо или занято"));
+        return;
+    }
+    manualCheck = manual;
+    retryCheck = Clock::now() + 1h;
+    checking = std::async(std::launch::async,
+                          [lang = ru] { return CheckForUpdate(QUOTA_VERSION, updateRepository, lang); });
+    record(0, T("Checking for updates", "Проверка обновлений"));
+}
+void Frame::updatePoll() {
+    if (offerOpen || !IsEnabled() || busy())
+        return;
+    auto postpone = [this] {
+        return state.quotaBlocked || (state.connected && (!state.quotaKnown || !state.ownerKnown ||
+                                                          (state.nextRenew >= 0 && state.nextRenew < 120)));
+    };
+    if (downloading.valid() && downloading.wait_for(0s) == std::future_status::ready) {
+        if (postpone())
+            return;
+        try {
+            auto install = downloading.get();
+            install();
+            quit();
+        } catch (...) {
+            refreshView();
+            tell(T("Update failed", "Не удалось обновить приложение"));
+        }
+        return;
+    }
+    if (!checking.valid() || checking.wait_for(0s) != std::future_status::ready || busy() || !IsEnabled())
+        return;
+    offerOpen = true;
+    struct Release {
+        bool& flag;
+        ~Release() { flag = false; }
+    } release{offerOpen};
+    try {
+        auto info = checking.get();
+        prefs.checked = std::time(nullptr);
+        save();
+        if (!info) {
+            if (manualCheck)
+                tell(T("Up to date", "Установлена актуальная версия"));
+            return;
+        }
+        notify(9, T("Update available  ", "Доступно обновление  ") + W(info->version));
+        if (!manualCheck && (!IsShown() || !(prefs.notifications & (1 << 9)) || !prefs.notify))
+            return;
+        if (postpone()) {
+            if (manualCheck)
+                tell(T("Download postponed due to quota or renewal",
+                       "Загрузка отложена из-за квоты или продления"));
+            return;
+        }
+        wxDialog d(this, wxID_ANY, T("Update available", "Доступно обновление"), wxDefaultPosition,
+                   FromDIP(wxSize(480, 420)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+        auto z = new wxBoxSizer(wxVERTICAL);
+        d.SetSizer(z);
+        label(&d, row(z),
+              "Quota Desktop   " + W(info->version) + wxString::Format("     %.2f MB", info->size / 1000000.),
+              true, 1);
+        z->Add(new wxTextCtrl(&d, wxID_ANY, W(info->notes), wxDefaultPosition, wxDefaultSize,
+                              wxTE_MULTILINE | wxTE_READONLY),
+               1, wxALL | wxEXPAND, 10);
+        auto r = row(z);
+        button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] { d.EndModal(wxID_YES); }, 1);
+        button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); }, 1)->SetDefault();
+        if (d.ShowModal() != wxID_YES || closing)
+            return;
+        if (!ready() || postpone()) {
+            tell(T("Try again after the session check", "Повторите после проверки сессии"));
+            return;
+        }
+        downloading = std::async(std::launch::async, [v = *info] { return PrepareUpdate(v); });
+        record(0, T("Downloading update", "Загрузка обновления"));
+        refreshView();
+    } catch (...) {
+        auto error = T("Update service unavailable", "Сервис обновлений недоступен");
+        record(2, error);
+        if (manualCheck)
+            tell(error);
+    }
+}
+} // namespace quota

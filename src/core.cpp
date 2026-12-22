@@ -1,0 +1,909 @@
+#include "core.h"
+#include <nlohmann/json.hpp>
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <ctime>
+#include <limits>
+#include <utility>
+
+namespace quota {
+namespace {
+using Json = nlohmann::json;
+using namespace std::chrono;
+
+const Json& field(const Json& j, const char* key) {
+    static const Json nil;
+    auto it = j.find(key);
+    return it == j.end() ? nil : *it;
+}
+std::string str(const Json& j, const char* key) {
+    const Json& v = field(j, key);
+    return v.is_string() ? v.get<std::string>() : std::string{};
+}
+Id idOf(const Json& j) {
+    if (j.is_number_unsigned() && j.get<std::uint64_t>() > std::uint64_t((std::numeric_limits<Id>::max)()))
+        return 0;
+    return j.is_number_integer() && j.get<Id>() > 0 ? j.get<Id>() : 0;
+}
+int count(const Json& j, const char* key) {
+    const auto& n = field(j, key);
+    return n.is_number_integer() && n >= 0 && n <= 2147483647 ? n.get<int>() : -1;
+}
+double amount(const Json& j, const char* key) {
+    const auto& n = field(j, key);
+    return n.is_number() && std::isfinite(n.get<double>()) ? n.get<double>() : -1;
+}
+std::string fold(std::string s) {
+    for (auto& c : s)
+        if (c >= 'A' && c <= 'Z')
+            c += 32;
+    return s;
+}
+bool validIP(const std::string& s) {
+    if (s.empty() || s.size() > 15 || s.front() == '.' || s.back() == '.' || s == "0.0.0.0")
+        return false;
+    int dots = 0, n = 0, len = 0;
+    for (char c : s) {
+        if (c == '.') {
+            if (!len)
+                return false;
+            ++dots;
+            n = len = 0;
+        } else if (c >= '0' && c <= '9') {
+            if ((len && !n) || ++len > 3 || (n = n * 10 + c - '0') > 255)
+                return false;
+        } else
+            return false;
+    }
+    return dots == 3;
+}
+Id utc(const std::string& s) {
+    // Dualog returns UTC with optional fractional seconds.
+    if (s.size() < 20 || s.back() != 'Z')
+        return -1;
+    constexpr char pattern[] = "0000-00-00T00:00:00";
+    for (size_t i = 0; i < 19; ++i) {
+        if (pattern[i] == '0' ? (s[i] < '0' || s[i] > '9') : s[i] != pattern[i])
+            return -1;
+    }
+    if (s.size() > 20 && (s.size() == 21 || s[19] != '.' ||
+                          !std::all_of(s.begin() + 20, s.end() - 1, [](char c) { return c >= '0' && c <= '9'; })))
+        return -1;
+    int y, m, d, h, mi, sec;
+    if (sscanf_s(s.c_str(), "%4d-%2d-%2dT%2d:%2d:%2d", &y, &m, &d, &h, &mi, &sec) != 6)
+        return -1;
+    year_month_day date{year(y), month(unsigned(m)), day(unsigned(d))};
+    if (!date.ok() || h < 0 || h > 23 || mi < 0 || mi > 59 || sec < 0 || sec > 59)
+        return -1;
+    return duration_cast<seconds>(sys_days(date).time_since_epoch()).count() + 3600 * h + 60 * mi + sec;
+}
+std::string formatNow(const char* format, int daysAgo = 0) {
+    std::time_t now = std::time(nullptr) - daysAgo * 86400;
+    std::tm parts{};
+    if (daysAgo)
+        gmtime_s(&parts, &now);
+    else
+        localtime_s(&parts, &now);
+    char out[64]{};
+    std::strftime(out, sizeof(out), format, &parts);
+    return out;
+}
+int timeLeft(int value, Id elapsed) {
+    return value < 0 ? -1 : int((std::max)(Id(0), value - (std::max)(Id(0), elapsed)));
+}
+struct Failure {
+    int status;
+};
+bool success(int http) {
+    return http >= 200 && http < 300;
+}
+Json parse(const Response& r) {
+    if (!success(r.status))
+        throw Failure{r.status};
+    if (r.status == 204)
+        return nullptr;
+    auto j = Json::parse(r.body, nullptr, false);
+    if (j.is_discarded())
+        throw Failure{-1};
+    return j;
+}
+
+struct Api {
+    const Transport& transport;
+    Response send(const std::string& method, const std::string& path, const std::string& body = {}) const {
+        try {
+            return transport(method, "/api/v1/" + path, body);
+        } catch (...) {
+            throw Failure{0};
+        }
+    }
+    Json get(const std::string& path) const { return parse(send("GET", path)); }
+    Response post(const std::string& path, const Json& body = nullptr) const {
+        return send("POST", path, body.is_null() ? std::string{} : body.dump());
+    }
+};
+bool accepted(const Response& r, bool explicitConfirmation = false) {
+    if (!success(r.status))
+        return false;
+    if (r.status == 204)
+        return true;
+    if (r.body.empty())
+        return !explicitConfirmation;
+    const auto j = Json::parse(r.body, nullptr, false);
+    if (j.is_discarded() || j.is_null())
+        return false;
+    if (j.is_boolean())
+        return j.get<bool>();
+    if (!j.is_object())
+        return !explicitConfirmation && idOf(j) > 0;
+    if (!field(j, "error").is_null() || !field(j, "errors").empty() || count(j, "status") >= 400)
+        return false;
+    if (j.contains("success"))
+        return field(j, "success") == true;
+    return !explicitConfirmation && !j.empty() && !j.contains("detail");
+}
+std::vector<Device> activeDevices(const Api& api) {
+    auto rows = api.get("Internet/Login/Active");
+    if (!rows.is_array())
+        throw Failure{-1};
+    std::vector<Device> list;
+    for (const auto& row : rows) {
+        Device d{idOf(field(row, "id")), str(row, "ipAddress"), str(row, "logonTime"),
+                 count(row, "remainingTimeSec")};
+        if (!d.id || !validIP(d.ip) || field(row, "status") != 0 || !field(row, "logoutTime").is_null())
+            throw Failure{-1};
+        list.push_back(std::move(d));
+    }
+    return list;
+}
+bool hasDevice(const std::vector<Device>& rows, Id id, const std::string& ip) {
+    return id > 0 && validIP(ip) &&
+           std::count_if(rows.begin(), rows.end(), [&](const Device& d) { return d.ip == ip; }) == 1 &&
+           std::any_of(rows.begin(), rows.end(), [&](const Device& d) { return d.id == id && d.ip == ip; });
+}
+
+// Do not infer ownership from IsLoggedIn alone. Another account may use the
+// same local IP while the profile's own Active list is empty.
+Id observe(const Api& api, Snapshot& s, const std::string& ip) {
+    s.ownerKnown = s.foreign = s.connected = s.devicesKnown = false;
+    s.sessionId = 0;
+    s.remaining = s.nextRenew = -1;
+    s.devices.clear();
+    const auto mine = api.get("Internet/Login/IsLoggedIn");
+    const auto local = api.get("Internet/Login/IsSomeoneLoggedIn");
+    s.devices = activeDevices(api);
+    s.devicesKnown = true;
+    if (!validIP(ip))
+        return 0;
+    const bool listed = std::any_of(s.devices.begin(), s.devices.end(), [&](const auto& x) { return x.ip == ip; });
+    const auto& info = field(local, "loginInfo");
+    const auto who = fold(str(field(local, "userInfo"), "email"));
+    if (!listed && (mine == false || mine == 0) &&
+        (local == false || local.is_null() ||
+         (local.contains("loginInfo") && info.is_null() && field(local, "userInfo").is_null()))) {
+        s.ownerKnown = true;
+        return 0;
+    }
+    if (who.empty() || s.email.empty() || str(info, "ipAddress") != ip)
+        return 0;
+    if (who != fold(s.email)) {
+        s.foreign = s.ownerKnown = true;
+        return 0;
+    }
+    auto id = idOf(field(info, "id"));
+    if (!(mine == true || idOf(mine) == id) || field(info, "status") != 0 ||
+        !field(info, "logoutTime").is_null() || !hasDevice(s.devices, id, ip))
+        return 0;
+    s.ownerKnown = s.connected = true;
+    s.sessionId = id;
+    s.remaining = count(info, "remainingTimeSec");
+    return idOf(field(info, "carrierVesselId"));
+}
+
+struct Period {
+    Id start = -1, now = -1, end = -1;
+    bool follows(Id previousEnd) const {
+        return previousEnd >= 0 && start >= previousEnd && now >= start && end > now;
+    }
+};
+int readQuota(const Api& api, Snapshot& s, const Json& current, int reserve, int& duration, Period& period) {
+    s.limit = s.used = s.balance = -1;
+    s.period.clear();
+    s.resetUtc.clear();
+    s.resetSeconds = s.timeLeft = -1;
+    s.quotaKnown = s.quotaBlocked = false;
+    auto overview = api.get("Internet/Quota/Overview");
+    s.currency = str(overview, "quotaCurrency");
+    s.maxDevices = count(overview, "maxNumberOfDevices");
+    const auto& max = field(overview, "maxNumberOfDevices");
+    if (max.is_number_integer() && max <= 0)
+        s.maxDevices = 0;
+    const auto& mb = field(overview, "mbQuotaEnabled");
+    const auto& time = field(overview, "timeQuotaEnabled");
+    if (!mb.is_boolean() || !time.is_boolean() || !s.carrierId)
+        return 15;
+    s.volumeEnabled = mb == true;
+    int interval = 60;
+    if (s.volumeEnabled) {
+        auto key = std::to_string(s.carrierId);
+        const auto q = api.get("Internet/Quota/Carrier?carrierId=" + key);
+        const auto used = api.get("Internet/Traffic/Me/Quota?methodId=" + key);
+        if (field(q, "carrierId") != s.carrierId || field(used, "carrierId") != s.carrierId)
+            return 5;
+        const auto& dates = field(q, "periodDetails");
+        const auto now = utc(str(dates, "currentTime")), end = utc(str(dates, "periodEnd"));
+        period = {utc(str(dates, "periodStart")), now, end};
+        if (s.connected && s.remaining >= 0 && !duration) {
+            for (const auto& d : s.devices)
+                if (d.id == s.sessionId) {
+                    const Id start = utc(d.since);
+                    if (start >= 0 && start <= now && now - start + s.remaining <= 2147483647)
+                        duration = int(now - start + s.remaining);
+                }
+        }
+        s.period = str(q, "periodName");
+        s.resetUtc = str(dates, "periodEnd");
+        if (now >= 0 && end > now && end - now < 2147483647)
+            s.resetSeconds = int(end - now);
+        if (now >= 0 && end >= 0 && end <= now)
+            return 5;
+        s.limit = amount(q, "freeQuota");
+        s.used = amount(used, "freeQuotaUsed");
+        s.balance = amount(used, "userBalance");
+        if (s.limit < 0 || s.used < 0)
+            return 15;
+        const double left = s.limit - s.used;
+        interval = left > 200 ? 60 : left > 100 ? 30 : left >= 20 ? 10 : 5;
+        s.quotaBlocked = reserve >= 0 ? left <= reserve : (left <= 0 && s.balance <= 0);
+    }
+    if (time == true) {
+        auto t = api.get("Internet/Traffic/Me/Time");
+        int total = count(t, "totalTimeSec"), used = count(t, "spentTimeSec");
+        if (total < 0 || used < 0)
+            return 15;
+        if (total > 0) {
+            s.timeLeft = (std::max)(0, total - used);
+            if (!s.timeLeft)
+                s.quotaBlocked = true;
+            else
+                interval = (std::min)(interval, s.timeLeft);
+        }
+    }
+    if (field(current, "id") != api.get("Carrier/CurrentCarrierId"))
+        return 5;
+    if (s.resetSeconds > 0)
+        interval = (std::min)(interval, s.resetSeconds);
+    s.quotaKnown = true;
+    return interval;
+}
+
+void readUsage(const Api& api, Snapshot& s) {
+    s.usageLoaded = false;
+    s.carriers.clear();
+    auto channels = api.get("Carrier/Available");
+    if (!channels.is_array())
+        throw Failure{-1};
+    Json usage;
+    // Daily history is optional. A malformed response must not invalidate session ownership or quota.
+    int dailyHttp = 0;
+    try {
+        const auto r = api.send("GET", "Internet/Traffic/Me/DailyUsage");
+        dailyHttp = r.status;
+        if (success(dailyHttp))
+            usage = Json::parse(r.body, nullptr, false);
+    } catch (const Failure& failure) {
+        dailyHttp = failure.status;
+    }
+    const auto& days = field(usage, "carrierUsage");
+    for (const auto& channel : channels) {
+        Carrier carrier;
+        carrier.id = idOf(field(channel, "id"));
+        if (!carrier.id)
+            continue;
+        carrier.name = str(channel, "description");
+        const auto key = std::to_string(carrier.id);
+        const auto& rows = field(days, key.c_str());
+        carrier.dailyHttp = dailyHttp;
+        if (!success(dailyHttp))
+            carrier.dailyStatus = DailyStatus::Unavailable;
+        else if (dailyHttp == 204 || (days.is_object() && !days.contains(key)))
+            carrier.dailyStatus = DailyStatus::Missing;
+        else if (!days.is_object() || !rows.is_array())
+            carrier.dailyStatus = DailyStatus::Invalid;
+        else if (rows.empty())
+            carrier.dailyStatus = DailyStatus::Empty;
+        else {
+            for (const auto& row : rows) {
+                auto mb = amount(row, "megabyteUsage");
+                auto date = str(row, "date");
+                if (mb >= 0 && (date.size() == 10 || (date.size() > 10 && date[10] == 'T')) &&
+                    utc(date.substr(0, 10) + "T00:00:00Z") >= 0)
+                    carrier.days.push_back({date.substr(0, 10), mb});
+            }
+            if (carrier.days.size() != rows.size())
+                carrier.dailyStatus = carrier.days.empty() ? DailyStatus::Invalid : DailyStatus::Partial;
+        }
+        if (s.quotaKnown && s.carrierId == carrier.id) {
+            carrier.limit = s.limit;
+            carrier.used = s.used;
+            carrier.period = s.period;
+            carrier.resetUtc = s.resetUtc;
+        } else if (s.volumeEnabled) {
+            auto qr = api.send("GET", "Internet/Quota/Carrier?carrierId=" + key);
+            auto tr = api.send("GET", "Internet/Traffic/Me/Quota?methodId=" + key);
+            if (success(qr.status) && success(tr.status)) {
+                auto q = parse(qr), t = parse(tr);
+                if (field(q, "carrierId") == carrier.id && field(t, "carrierId") == carrier.id) {
+                    carrier.limit = amount(q, "freeQuota");
+                    carrier.used = amount(t, "freeQuotaUsed");
+                    carrier.period = str(q, "periodName");
+                    carrier.resetUtc = str(field(q, "periodDetails"), "periodEnd");
+                }
+            }
+        }
+        s.carriers.push_back(std::move(carrier));
+    }
+    s.usageLoaded = true;
+}
+void readWallet(const Api& api, Snapshot& s) {
+    s.transactions.clear();
+    auto rows =
+        api.get("Internet/Quota/Transactions?fromDate=" + formatNow("%Y-%m-%d", 90) + "&offset=0&maxSize=100");
+    if (!rows.is_array())
+        throw Failure{-1};
+    for (const auto& row : rows)
+        s.transactions.push_back({str(row, "timestamp"), str(row, "type"), amount(row, "topUpValue")});
+}
+} // namespace
+
+HireState readHire(Response response, bool wasPending) {
+    if (response.status == 401)
+        return HireState::Login;
+    if (response.status == 204)
+        return wasPending ? HireState::Rejected : HireState::Form;
+    const auto j = Json::parse(response.body, nullptr, false);
+    if (str(j, "detail") == "User must have a hire")
+        return HireState::Expired;
+    const auto& status = field(j, "status");
+    if (!success(response.status) || !status.is_number_integer())
+        return HireState::Unknown;
+    if (status == 1)
+        return HireState::Accepted;
+    if (status == 0)
+        return HireState::Pending;
+    if (status == -1)
+        return wasPending ? HireState::Rejected : HireState::Form;
+    return HireState::Unknown;
+}
+std::string hireRequest(std::string fromUtc, std::string toUtc) {
+    const auto a = utc(fromUtc), b = utc(toUtc);
+    if (fromUtc.size() != 20 || toUtc.size() != 20 || a < 0 || b < a)
+        return {};
+    return Json{{"fromDate", fromUtc}, {"toDate", toUtc}}.dump();
+}
+
+void Core::networkLost() {
+    outage = seenSession != 0;
+    nextPoll = nextQuota = retryAt = 0;
+    state.ownerKnown = state.quotaKnown = state.devicesKnown = state.reachable = false;
+    state.remaining = state.nextRenew = -1;
+}
+
+Id Core::timeNow() const {
+    return clock_ ? clock_() : duration_cast<seconds>(steady_clock::now().time_since_epoch()).count();
+}
+bool Core::due() const {
+    return timeNow() >= nextPoll;
+}
+Snapshot Core::snapshotAt(Id now) const {
+    Snapshot out = state;
+    out.remaining = timeLeft(state.remaining, now - measured);
+    out.nextRenew = timeLeft(state.nextRenew, now - measured);
+    out.resetSeconds = timeLeft(state.resetSeconds, now - quotaMeasured);
+    out.timeLeft = timeLeft(state.timeLeft, now - quotaMeasured);
+    return out;
+}
+Snapshot Core::countdown() const {
+    auto result = snapshotAt(timeNow());
+    result.changed = false;
+    result.passwordChanged = false;
+    return result;
+}
+
+Snapshot Core::run(const Request& r, const Transport& transport) {
+    const auto action = r.action;
+    const auto& o = r.options;
+    const bool tick = action == Action::Tick;
+    const Id now = timeNow();
+    if (lastUser != r.username || lastShip != r.trustedShip) {
+        *this = Core(clock_);
+        lastUser = r.username;
+        lastShip = r.trustedShip;
+    }
+    if (lastIp != r.localIp) {
+        if (!lastIp.empty())
+            networkLost();
+        lastIp = r.localIp;
+    }
+    // A pending retry may outlive a profile or tray setting change.
+    if ((reconnect == Reconnect::Outage && !o.autoReconnect) || (reconnect == Reconnect::Server && !o.afterServer))
+        reconnect = Reconnect::None;
+    auto& s = state;
+    s.changed = true;
+    s.passwordChanged = false;
+    s.paused = r.paused;
+    s.loggedOut = r.loggedOut || blockedLogin;
+    auto text = [&](const char* en, const char* ru) { return std::string(r.russian ? ru : en); };
+    auto finish = [&](std::string message = {}, bool error = false) {
+        s.message = std::move(message);
+        s.error = error;
+        if (blockedLogin)
+            s.loggedOut = true;
+        return snapshotAt(now);
+    };
+    auto fail = [&](const char* en, const char* ru) { return finish(text(en, ru), true); };
+    auto stopLogin = [&] {
+        s.loggedOut = blockedLogin = true;
+        reconnect = Reconnect::None;
+        startup = resume = outage = false;
+    };
+    auto cleared = [&] {
+        Snapshot clean;
+        clean.version = s.version;
+        clean.vessel = s.vessel;
+        clean.shipKey = s.shipKey;
+        clean.reachable = s.reachable;
+        clean.trusted = s.trusted;
+        clean.loggedOut = s.loggedOut;
+        clean.paused = s.paused;
+        s = std::move(clean);
+    };
+    if (action == Action::Disconnect || action == Action::Logout ||
+        (action == Action::DisconnectDevice && r.deviceIp == r.localIp))
+        s.paused = true;
+    if (action == Action::Logout)
+        s.loggedOut = true;
+    if (action == Action::Login) {
+        s.loggedOut = false;
+        s.loginFailed = s.changeRequired = false;
+    }
+    if (action == Action::Connect) {
+        s.paused = false;
+        reconnect = Reconnect::None;
+        startup = resume = false;
+        s.hireRequired = s.termsRequired = false;
+    }
+    if (s.paused || s.loggedOut) {
+        reconnect = Reconnect::None;
+        resume = outage = false;
+        startup = false;
+    }
+    if (tick && (now < nextPoll || s.loggedOut || blockedLogin)) {
+        s.changed = false;
+        return finish(s.message, s.error);
+    }
+    nextPoll = now + std::clamp(o.pollSeconds, 1, 300);
+    const Api api{transport};
+    bool signedInNow = false;
+    auto backoff = [&]() {
+        constexpr int delays[] = {5, 15, 30, 60, 120, 300};
+        nextPoll = retryAt = now + delays[failureCount];
+        failureCount = (std::min)(5, failureCount + 1);
+    };
+    try {
+        auto ship = api.get("Ship");
+        if (str(ship, "name").empty() || !idOf(field(ship, "id")) || str(ship, "serial").empty())
+            throw Failure{-1};
+        s.vessel = str(ship, "name");
+        s.version = str(ship, "version");
+        s.shipKey = Json::array({ship["id"], ship["serial"], s.vessel}).dump();
+        s.reachable = true;
+        s.trusted = !r.trustedShip.empty() && r.trustedShip == s.shipKey;
+        if (!s.trusted || action == Action::Probe) {
+            cleared();
+            if (action == Action::Probe)
+                return finish(text("Server found", "Сервер найден"));
+            stopLogin();
+            return fail("Confirm this server before signing in", "Подтвердите сервер перед входом");
+        }
+        if (!validIP(r.localIp)) {
+            cleared();
+            return fail("Local IPv4 unavailable", "Локальный IPv4 недоступен");
+        }
+        if (action == Action::ChangePassword) {
+            if (r.username.empty() || r.password.empty() || r.newPassword.empty())
+                return fail("Enter email and both passwords", "Укажите почту и оба пароля");
+            const auto email = s.authenticated && !s.email.empty() ? s.email : r.username;
+            auto reply = api.post("Password/Change",
+                                  {{"email", email}, {"oldPassword", r.password}, {"newPassword", r.newPassword}});
+            if (!accepted(reply, true))
+                return fail("Password change was not confirmed", "Смена пароля не подтверждена");
+            cleared();
+            s.passwordChanged = true;
+            s.loggedOut = blockedLogin = false;
+            return finish(text("Password changed", "Пароль изменён"));
+        }
+        if (s.loggedOut && action != Action::Logout) {
+            cleared();
+            return fail("Sign in manually", "Войдите вручную");
+        }
+        auto auth = api.get("Authentication/IsLoggedIn");
+        if (!auth.is_boolean())
+            throw Failure{-1};
+        if (auth == true && action == Action::Login && r.requirePasswordCheck) {
+            cleared();
+            stopLogin();
+            return fail("An existing session prevented password verification",
+                        "Сервер уже авторизовал сессию. Проверить новый пароль не удалось");
+        }
+        if (auth == false) {
+            cleared();
+            if (action == Action::Logout)
+                return finish(text("Signed out", "Вы вышли из аккаунта"));
+            if ((action != Action::Login && (!o.autoLogin || blockedLogin || !o.remember)) || r.username.empty() ||
+                r.password.empty())
+                return finish(text("Sign in required", "Требуется вход"));
+            auto reply = api.post("Authentication/Login", {{"username", r.username},
+                                                           {"password", r.password},
+                                                           {"rememberMe", o.remember},
+                                                           {"checkChangePassword", true}});
+            if (!accepted(reply)) {
+                if (reply.status <= 0 || reply.status >= 500)
+                    throw Failure{reply.status};
+                auto err = Json::parse(reply.body, nullptr, false);
+                stopLogin();
+                s.loginFailed = true;
+                s.changeRequired = reply.status == 401 || str(err, "detail") == "UserMustChangePassword" ||
+                                   reply.body == "UserMustChangePassword" || err == "UserMustChangePassword";
+                if (s.changeRequired)
+                    return fail("Password change may be required", "Возможно, требуется смена пароля");
+                return fail("Sign-in rejected. Check your credentials", "Вход отклонён. Проверьте логин и пароль");
+            }
+            signedInNow = true;
+        }
+        auto me = api.get("Account/AccountInfo");
+        s.email = str(me, "email");
+        if (s.email.empty() || r.username.empty() ||
+            (fold(s.email) != fold(r.username) && fold(str(me, "username")) != fold(r.username))) {
+            cleared();
+            stopLogin();
+            return fail("Portal account mismatch", "Учётная запись портала не совпадает с профилем");
+        }
+        if (action == Action::Login)
+            blockedLogin = false;
+        s.authenticated = true;
+        s.webmail = field(field(me, "webmailAccess"), "access") == true;
+        s.loginFailed = s.changeRequired = false;
+        auto binding = observe(api, s, r.localIp);
+        measured = now;
+        const bool localCommand = action == Action::Disconnect || action == Action::Renew ||
+                                  (action == Action::Logout && r.disconnectOnLogout);
+        if (localCommand && r.deviceId != 0 && (!s.connected || s.sessionId != r.deviceId))
+            return fail("Device or session changed", "Устройство или сессия изменились");
+        if (s.connected)
+            sessionExpires = s.remaining >= 0 ? now + s.remaining : -1;
+        if (action == Action::Logout || action == Action::Disconnect || action == Action::DisconnectDevice) {
+            bool device = action == Action::DisconnectDevice && r.deviceIp != r.localIp;
+            if (!device)
+                awaitingLogin = false;
+            bool stop = action != Action::Logout || (r.disconnectOnLogout && s.connected);
+            if (stop) {
+                const auto& ip = device ? r.deviceIp : r.localIp;
+                const Id expected = action == Action::DisconnectDevice ? r.deviceId : s.sessionId;
+                if ((!device && (!s.connected || s.sessionId != expected)) || !hasDevice(s.devices, expected, ip))
+                    return fail("Device or session changed", "Устройство или сессия изменились");
+                auto reply = api.post("Internet/Login/Logout?ipAddress=" + ip);
+                if (!accepted(reply))
+                    return fail("Disconnect not confirmed", "Отключение не подтверждено");
+                if (!device)
+                    seenSession = 0;
+                observe(api, s, r.localIp);
+                if (hasDevice(s.devices, expected, ip))
+                    return fail("Waiting for disconnect", "Ожидание отключения");
+            }
+            if (action == Action::Logout) {
+                auto reply = api.post("Authentication/Logout");
+                cleared();
+                if (!accepted(reply))
+                    return fail("Portal logout not confirmed", "Выход с портала не подтверждён");
+                return finish(text("Signed out", "Вы вышли из аккаунта"));
+            }
+            return finish(text("Disconnected", "Отключено"));
+        }
+        if (s.foreign) {
+            reconnect = Reconnect::None;
+            startup = resume = outage = awaitingLogin = false;
+            seenSession = 0;
+        }
+        auto current = api.get("Carrier/CurrentCarrier");
+        auto previous = s.carrierId;
+        s.carrierId = idOf(field(current, "id"));
+        s.provider = str(current, "description");
+        if (s.provider.empty())
+            s.provider = str(current, "carrier");
+        if (!s.carrierId)
+            throw Failure{-1};
+
+        // Record the first observed channel for this session. Changing the
+        // system gateway alone cannot justify disconnecting a live device.
+        bool sessionEnded = false;
+        const bool newSession = s.connected && seenSession != s.sessionId;
+        if (s.connected) {
+            if (seenSession != s.sessionId) {
+                sessionCarrier = binding ? binding : s.carrierId;
+                sessionAmbiguous = false;
+                renewBaseline = -1;
+                duration = renewAttempts = 0;
+                s.lastRenew.clear();
+            }
+            if (binding) {
+                sessionCarrier = binding;
+                sessionAmbiguous = false;
+            }
+            if (sessionCarrier != s.carrierId)
+                sessionAmbiguous = true;
+            seenSession = s.sessionId;
+            sessionIp = r.localIp;
+            reconnect = Reconnect::None;
+            startup = resume = outage = awaitingLogin = false;
+            s.hireRequired = s.termsRequired = false;
+            refusedCarrier = 0;
+        } else if (s.ownerKnown && seenSession && !s.foreign) {
+            const auto old = api.get("Internet/Login/" + std::to_string(seenSession));
+            if (field(old, "id") != seenSession || str(old, "ipAddress") != sessionIp)
+                throw Failure{-1};
+            const auto reason = count(old, "status");
+            if (reason == 0 && sessionIp != r.localIp) {
+                seenSession = 0;
+                reconnect = outage && o.autoReconnect && !s.paused ? Reconnect::Outage : Reconnect::None;
+            } else if (reason <= 0)
+                return fail("Rechecking session", "Повторная проверка сессии");
+            const auto lost = outage;
+            outage = false;
+            seenSession = 0;
+            sessionEnded = true;
+            if (!s.paused && action != Action::Connect && reason > 0) {
+                if (reason == 2 || reason == 3) {
+                    refusedCarrier = sessionCarrier;
+                    refusedEnd = utc(s.resetUtc);
+                    resume = o.afterReset;
+                } else if (reason == 4)
+                    reconnect = o.afterServer ? Reconnect::Server : Reconnect::None;
+                else if (reason == 5 && lost && o.autoReconnect)
+                    reconnect = o.keepAlive || sessionExpires > now ? Reconnect::Outage : Reconnect::None;
+                else
+                    reconnect = Reconnect::None;
+            }
+        }
+
+        const bool refreshQuota = !tick || previous != s.carrierId || !s.quotaKnown || now >= nextQuota ||
+                                  (s.connected && s.remaining >= 0 && s.remaining <= o.renewBefore) || startup ||
+                                  reconnect != Reconnect::None || sessionEnded || newSession;
+        Period period;
+        if (refreshQuota) {
+            const int interval =
+                readQuota(api, s, current, o.protectWallet ? (std::max)(0, o.reserveMB) : -1, duration, period);
+            nextQuota = now + interval;
+            quotaMeasured = now;
+        }
+        if (!s.quotaKnown || (sessionAmbiguous && s.connected)) {
+            s.quotaKnown = s.quotaBlocked = false;
+            nextPoll = now + 5;
+        } else {
+            nextPoll = (std::min)(nextPoll, nextQuota);
+        }
+        if (action == Action::Usage)
+            readUsage(api, s);
+        if (action == Action::Wallet) {
+            try {
+                readWallet(api, s);
+            } catch (const Failure& e) {
+                if (e.status != 403 && e.status != 404)
+                    throw;
+                return fail("Wallet history unavailable", "История кошелька недоступна");
+            }
+        }
+
+        if (s.foreign)
+            return fail("Another account is online on this device",
+                        "На устройстве активно подключение другого аккаунта");
+        if (!s.ownerKnown)
+            return fail("Cannot verify session owner", "Не удалось определить владельца подключения");
+        if (!s.quotaKnown)
+            return fail("Quota or gateway not confirmed", "Квота или канал не подтверждены");
+        // Only server dates can release a quota stop. Revised usage in the
+        // same period and the quota of another channel are insufficient.
+        if (refusedCarrier && !s.connected) {
+            if (s.carrierId == refusedCarrier && period.follows(refusedEnd) && !s.quotaBlocked &&
+                s.volumeEnabled && s.limit > s.used)
+                refusedCarrier = 0;
+            else if (action != Action::Connect || s.carrierId == refusedCarrier)
+                s.quotaBlocked = true;
+        }
+        if (s.quotaBlocked) {
+            if (s.connected && tick && !s.paused && o.protectWallet && now >= retryAt) {
+                const auto id = s.sessionId;
+                const Id verified = observe(api, s, r.localIp);
+                if (!s.connected || s.sessionId != id || (verified && verified != s.carrierId) ||
+                    idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
+                    return fail("Session changed", "Сессия изменилась");
+                auto reply = api.post("Internet/Login/Logout?ipAddress=" + r.localIp);
+                if (!accepted(reply)) {
+                    backoff();
+                    return fail("Quota disconnect failed", "Не удалось отключиться по лимиту");
+                }
+                refusedCarrier = s.carrierId;
+                refusedEnd = utc(s.resetUtc);
+                resume = o.afterReset;
+                seenSession = 0;
+                observe(api, s, r.localIp);
+                if (s.connected) {
+                    backoff();
+                    return fail("Waiting for disconnect", "Ожидание отключения");
+                }
+            }
+            return finish(text("Quota limit reached", "Достигнут лимит квоты"));
+        }
+        if (!s.connected) {
+            const bool connect =
+                action == Action::Connect ||
+                (tick && !s.paused && now >= retryAt &&
+                 ((startup && o.autoConnect) || reconnect != Reconnect::None || (resume && o.afterReset)));
+            if (connect) {
+                if (s.maxDevices < 0)
+                    return fail("Device limit unknown", "Не удалось проверить лимит устройств");
+                if (awaitingLogin && action != Action::Connect)
+                    return fail("Previous connection unconfirmed", "Предыдущее подключение не подтверждено");
+                // Revalidate ownership after the quota requests. A different
+                // account could have connected while the display was stale.
+                observe(api, s, r.localIp);
+                if (!s.ownerKnown || s.foreign || s.connected ||
+                    idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
+                    return fail("Session changed", "Сессия изменилась");
+                if (s.maxDevices > 0 && s.devices.size() >= static_cast<size_t>(s.maxDevices))
+                    return fail("Device limit reached. Open My Devices",
+                                "Достигнут лимит устройств. Откройте My Devices");
+                reconnect = Reconnect::None;
+                startup = resume = false;
+                awaitingLogin = true;
+                const auto reply = api.post("Internet/Login", {{"ipAddress", ""}});
+                if (!accepted(reply)) {
+                    if (reply.status <= 0)
+                        throw Failure{0};
+                    awaitingLogin = false;
+                    auto err = Json::parse(reply.body, nullptr, false);
+                    auto detail = str(err, "detail");
+                    if (detail == "MB quota exceeded") {
+                        refusedCarrier = s.carrierId;
+                        refusedEnd = utc(s.resetUtc);
+                        resume = o.afterReset;
+                        s.quotaBlocked = true;
+                        return fail("Quota exceeded", "Квота исчерпана");
+                    }
+                    if (detail == "User must have a hire") {
+                        s.hireRequired = true;
+                        return fail("Sign-On required", "Требуется регистрация на судне");
+                    }
+                    if (detail == "Terms and conditions must be approved") {
+                        s.termsRequired = true;
+                        return fail("Review terms in the portal", "Ознакомьтесь с условиями на портале");
+                    }
+                    return fail("Connection rejected", "Подключение отклонено");
+                }
+                auto onlineCarrier = observe(api, s, r.localIp);
+                if (!s.connected) {
+                    nextPoll = now + 5;
+                    return finish(text("Waiting for connection", "Ожидание подключения"));
+                }
+                awaitingLogin = false;
+                seenSession = s.sessionId;
+                sessionExpires = s.remaining >= 0 ? now + s.remaining : -1;
+                sessionIp = r.localIp;
+                sessionCarrier = onlineCarrier ? onlineCarrier : s.carrierId;
+                sessionAmbiguous = sessionCarrier != s.carrierId;
+                if (sessionAmbiguous)
+                    s.quotaKnown = false;
+                renewAttempts = duration = 0;
+                renewBaseline = -1;
+                s.lastRenew.clear();
+                nextQuota = 0;
+                return finish(text("Connected", "Подключено"));
+            }
+            if (tick && !o.autoConnect)
+                startup = false;
+            failureCount = 0;
+            if (sessionEnded)
+                return finish(text("Session ended", "Сессия завершена"));
+            if (awaitingLogin)
+                return fail("Previous connection unconfirmed", "Предыдущее подключение не подтверждено");
+            if (action == Action::Renew)
+                return fail("No active session", "Нет активной сессии");
+            return finish();
+        }
+
+        if (s.remaining <= 0) {
+            if (action == Action::Renew || s.remaining == 0)
+                return fail("Check the session timer", "Проверьте таймер сессии");
+            return finish();
+        }
+        duration = (std::max)(duration, s.remaining);
+        const int threshold = (std::min)(std::clamp(o.renewBefore, 1, 86400), (std::max)(1, duration / 5));
+        const int until = (std::max)(0, s.remaining - threshold);
+        const bool automatic = o.keepAlive && !s.paused;
+        s.nextRenew = automatic ? until : -1;
+        if (renewBaseline >= 0 && s.remaining > renewBaseline - (now - lastRenewPost) + 2) {
+            s.lastRenew = formatNow("%H:%M:%S");
+            renewAttempts = 0;
+            renewBaseline = -1;
+            failureCount = 0;
+            return finish(text("Session renewed", "Сессия продлена"));
+        }
+        if (renewBaseline >= 0 && now < renewAt) {
+            nextPoll = (std::min)(nextPoll, now + 5);
+            return finish(text("Checking renewal", "Проверка продления"));
+        }
+        if (automatic && until > 0)
+            nextPoll = (std::min)(nextPoll, now + until);
+        if (action == Action::Renew || (tick && automatic && until == 0 && now >= retryAt)) {
+            if (action == Action::Renew)
+                renewAttempts = 0;
+            if (renewAttempts >= 4)
+                return fail("Renew failed. Check manually", "Продление не удалось. Проверьте вручную");
+            auto id = s.sessionId;
+            auto verifiedCarrier = observe(api, s, r.localIp);
+            if (!s.connected || s.sessionId != id || s.remaining <= 0 ||
+                (verifiedCarrier && verifiedCarrier != s.carrierId) ||
+                idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
+                return fail("Session changed", "Сессия изменилась");
+            if (action != Action::Renew && s.remaining > threshold)
+                return finish(text("Timer already updated", "Таймер уже обновлён"));
+            ++renewAttempts;
+            renewBaseline = s.remaining;
+            lastRenewPost = now;
+            renewAt = now + 15;
+            nextPoll = now + 5;
+            auto reply = api.post("Internet/Login/Renew", {{"ipAddress", r.localIp}});
+            if (!accepted(reply)) {
+                if (reply.status <= 0 || reply.status >= 500)
+                    throw Failure{reply.status};
+                // A definite quota or account rejection needs intervention.
+                // A 2xx alone is still not proof of a longer session.
+                if (reply.status >= 400 && reply.status < 500)
+                    renewAttempts = 4;
+                return fail("Renewal not confirmed", "Продление не подтверждено");
+            }
+            return finish(text("Renew request sent", "Запрос продления отправлен"));
+        }
+        failureCount = 0;
+        return finish();
+    } catch (const Failure& f) {
+        if (f.status == 0)
+            outage = seenSession != 0;
+        if (f.status == 401) {
+            cleared();
+            if (signedInNow) {
+                stopLogin();
+                s.loginFailed = true;
+                return fail("Automatic sign-in stopped. Sign in manually", "Автовход остановлен. Войдите вручную");
+            }
+        }
+        if (f.status <= 0 || f.status >= 500)
+            s.reachable = false;
+        s.quotaKnown = s.ownerKnown = s.devicesKnown = false;
+        s.remaining = s.nextRenew = -1;
+        backoff();
+        if (f.status == 0)
+            return fail("Server unavailable", "Сервер недоступен");
+        if (f.status == -1)
+            return fail("Unexpected server response", "Неожиданный ответ сервера");
+        return finish(text("Request failed. HTTP ", "Ошибка запроса. HTTP ") + std::to_string(f.status), true);
+    } catch (...) {
+        s.quotaKnown = s.ownerKnown = s.devicesKnown = false;
+        s.remaining = s.nextRenew = -1;
+        backoff();
+        return fail("Could not process response", "Не удалось обработать ответ");
+    }
+}
+} // namespace quota

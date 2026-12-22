@@ -1,0 +1,512 @@
+#include "ui.h"
+#include <wx/snglinst.h>
+#include <wx/modalhook.h>
+namespace quota {
+namespace {
+const wchar_t* instanceMarker(bool demo) {
+    return demo ? L"Weegley.QuotaDesktop.Demo" : L"Weegley.QuotaDesktop.Main";
+}
+BOOL CALLBACK activateInstance(HWND window, LPARAM demo) {
+    if (!GetPropW(window, instanceMarker(demo != 0)))
+        return TRUE;
+    PostMessageW(window, WM_APP + 74, 0, 0);
+    return FALSE;
+}
+} // namespace
+Tray::Tray(Frame& f) : owner(f) {
+    Bind(wxEVT_TASKBAR_LEFT_DCLICK, [this](auto&) { owner.restore(); });
+}
+wxMenu* Tray::CreatePopupMenu() {
+    if (!owner.IsEnabled() || owner.closing)
+        return nullptr;
+    auto m = new wxMenu;
+    auto& f = owner;
+    auto item = [&](wxString title, std::function<void()> fn, bool enabled = true, int checked = -1) {
+        auto id = wxWindow::NewControlId();
+        auto w = m->Append(id, title, "", checked == -1 ? wxITEM_NORMAL : wxITEM_CHECK);
+        if (checked != -1)
+            w->Check(checked != 0);
+        w->Enable(enabled);
+        m->Bind(wxEVT_MENU, [fn](auto&) { fn(); }, id);
+    };
+    item(f.T("Show", "Открыть"), [&f] { f.restore(); });
+    item(
+        f.T("Compact", "Компактный"),
+        [&f] {
+            f.restore();
+            f.toggle();
+        },
+        true, f.prefs.compact);
+    m->AppendSeparator();
+    item(
+        f.quick->GetLabel(), [&f] { f.run(f.state.connected ? Action::Disconnect : Action::Connect); },
+        f.quick->IsEnabled());
+    item(f.renew->GetLabel(), [&f] { f.run(Action::Renew); }, f.renew->IsEnabled());
+    auto toggleAutomation = [&](wxString label, bool Automation::* field) {
+        item(
+            label,
+            [&f, field, index = f.prefs.active] {
+                if (!f.ready() || f.prefs.active != index)
+                    return;
+                auto& profile = f.profile();
+                auto& enabled = profile.automation.*field;
+                enabled = !enabled;
+                if (enabled)
+                    profile.paused = false;
+                f.refreshPending = true;
+                f.save();
+                f.refreshView();
+            },
+            !f.busy(), f.profile().automation.*field);
+    };
+    toggleAutomation(f.T("Keep session alive", "Поддерживать сессию"), &Automation::keepAlive);
+    toggleAutomation(f.T("Auto reconnect", "Восстанавливать связь"), &Automation::autoReconnect);
+    m->AppendSeparator();
+    item(
+        f.T("General settings", "Общие настройки"),
+        [&f] {
+            f.restore();
+            f.prefsDialog();
+        },
+        !f.busy());
+    item(f.T("Exit", "Завершить"), [&f] { f.quit(); });
+    return m;
+}
+Frame::Frame(Preferences p, bool demoMode, bool test)
+    : wxFrame(nullptr, wxID_ANY, wxString("Quota Desktop v" QUOTA_VERSION) + (demoMode ? " [DEMO]" : ""),
+              wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_STYLE & ~(wxRESIZE_BORDER | wxMAXIMIZE_BOX)),
+      prefs(std::move(p)), demo(demoMode), testing(test) {
+    if (!testing)
+        SetPropW(HWND(GetHandle()), instanceMarker(demo), GetHandle());
+    icon.CreateFromHICON(
+        (WXHICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, 0));
+    SetIcon(icon);
+    if (prefs.pin)
+        ToggleWindowStyle(wxSTAY_ON_TOP);
+    if (!testing)
+        tray = std::make_unique<Tray>(*this);
+    build();
+    loadProfile(false);
+    scanNetwork(true);
+    record(0, T("Application started", "Приложение запущено"));
+    if (!demo && prefs.startup && !setStartup(true))
+        record(2, T("Startup registration failed", "Ошибка автозапуска"));
+    Bind(wxEVT_TIMER, [this](auto&) { poll(); });
+    Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& e) {
+        e.Skip();
+        // Let wxWidgets rescale native fonts and child windows first.
+        CallAfter([this] {
+            if (!closing && !IsIconized())
+                position(true);
+        });
+    });
+    Bind(wxEVT_DISPLAY_CHANGED, [this](wxDisplayChangedEvent& e) {
+        e.Skip();
+        CallAfter([this] {
+            if (!closing && !IsIconized())
+                position(true);
+        });
+    });
+    Bind(wxEVT_CLOSE_WINDOW, [this](wxCloseEvent& e) {
+        if (e.CanVeto() && prefs.closeToTray && tray && tray->IsIconInstalled()) {
+            capture();
+            save();
+            Hide();
+            e.Veto();
+            return;
+        }
+        quit();
+    });
+    Bind(wxEVT_ICONIZE, [this](wxIconizeEvent& e) {
+        if (e.IsIconized() && prefs.minimizeToTray && tray && tray->IsIconInstalled())
+            Hide();
+        if (!e.IsIconized())
+            CallAfter([this] {
+                if (!closing && !IsIconized())
+                    position(true);
+            });
+        e.Skip();
+    });
+    if (!testing) {
+        timer.Start(250);
+        const bool startMinimized = prefs.startHidden && book->GetSelection() != 3;
+        if (!startMinimized || !prefs.minimizeToTray || !tray->IsIconInstalled()) {
+            Show();
+            if (startMinimized)
+                Iconize();
+        }
+    }
+}
+void Frame::quit() {
+    if (closing)
+        return;
+    timer.Stop();
+    cancelSession();
+    capture();
+    save();
+    closing = true;
+    if (tray)
+        tray->RemoveIcon();
+    Destroy();
+}
+void Frame::simulate(Action a, Device target, bool stop) {
+    auto& s = state;
+    auto& p = profile();
+    ip = "192.0.2.42";
+    remote = "192.0.2.1";
+    remote = "192.0.2.1";
+    if (a == Action::Probe)
+        a = requestLogin ? Action::Login : Action::Refresh;
+    requestLogin = false;
+    secret.clear();
+    nextSecret.clear();
+    if (a == Action::Login) {
+        p.paused = false;
+        s = {};
+        s.reachable = s.trusted = s.authenticated = s.connected = s.ownerKnown = s.quotaKnown = s.volumeEnabled =
+            s.devicesKnown = true;
+        s.vessel = "Aurora";
+        s.version = "5.06";
+        s.email = "demo@example.org";
+        s.provider = "Starlink";
+        s.period = T("Daily", "Сутки").utf8_string();
+        s.limit = 1536;
+        s.used = 368.25;
+        s.remaining = 2541;
+        s.nextRenew = 2241;
+        s.resetSeconds = 21950;
+        s.sessionId = 42;
+        s.carrierId = 1;
+        s.maxDevices = 2;
+        s.devices = {{42, ip, "2026-12-22 09:00", 2541}, {45, "192.0.2.50", "2026-12-22 09:15", 3220}};
+        s.carriers = {{1,
+                       "Starlink",
+                       "",
+                       "",
+                       1536,
+                       368.25,
+                       {{"2026-12-22", 368.25}, {"2026-12-21", 1052}, {"2026-12-20", 430}}},
+                      {2, "VSAT", "", "", 750, 12, {{"2026-12-22", 12}, {"2026-12-21", 209}}}};
+        s.balance = 0;
+        s.currency = "USD";
+        book->ChangeSelection(0);
+    } else if (a == Action::Renew) {
+        s.remaining = 3600;
+        s.nextRenew = 3300;
+        s.lastRenew = S(now());
+    } else if (a == Action::Connect) {
+        s.connected = true;
+        s.sessionId = 42;
+        s.remaining = 3600;
+        s.nextRenew = 3300;
+        s.devices.push_back({42, ip, "2026-12-22 10:00", 3600});
+        p.paused = false;
+    } else if (a == Action::Wallet) {
+        tell(T("Demo balance   0 USD", "Демо-баланс   0 USD"));
+        return;
+    } else if (a == Action::Disconnect || a == Action::DisconnectDevice || (a == Action::Logout && stop)) {
+        auto id = a == Action::DisconnectDevice ? target.id : s.sessionId;
+        std::erase_if(s.devices, [&](auto& d) { return d.id == id; });
+        if (id == s.sessionId) {
+            s.connected = false;
+            s.sessionId = 0;
+            s.remaining = s.nextRenew = -1;
+            p.paused = true;
+        }
+    }
+    if (a == Action::Logout) {
+        s = {};
+        book->ChangeSelection(3);
+    }
+    updated = now();
+    record(0, T("Local simulation", "Локальная демонстрация"));
+    renderLists();
+    refreshView();
+}
+void Frame::selfTest() {
+    auto check = [](bool ok) {
+        if (!ok)
+            throw std::runtime_error("UI smoke test");
+    };
+    check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
+    check(quotaCountdown(-1, true) == W("—"));
+    check(quotaCountdown(86400, true) == "24:00:00");
+    check(quotaCountdown(86401, true) == W("1 дн. 00:00:01"));
+    check(quotaCountdown(235 * 3600 + 34 * 60 + 15, true) == W("9 дн. 19:34:15"));
+    check(quotaCountdown(172800, false) == "2d 00:00:00");
+    for (int lang : {1, 2}) {
+        prefs.language = lang;
+        build();
+        loadProfile();
+        position();
+        {
+            struct EditorHook final : wxModalDialogHook {
+                int step = 0;
+                int Enter(wxDialog* dialog) override {
+                    auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                    if (!tabs || tabs->GetPageCount() != (step == 2 ? 3u : 4u))
+                        return wxID_CANCEL;
+                    if (step == 2) {
+                        ++step;
+                        return wxID_CANCEL;
+                    }
+                    for (auto child : tabs->GetPage(3)->GetChildren())
+                        if (auto box = wxDynamicCast(child, wxCheckBox)) {
+                            box->SetValue(!box->GetValue());
+                            break;
+                        }
+                    int checks = 0;
+                    for (auto child : tabs->GetPage(2)->GetChildren())
+                        if (auto box = wxDynamicCast(child, wxCheckBox)) {
+                            ++checks;
+                            box->SetValue(!box->GetValue());
+                        }
+                    if (checks != 4)
+                        return wxID_CANCEL;
+                    for (auto child : tabs->GetPage(0)->GetChildren())
+                        if (auto text = wxDynamicCast(child, wxTextCtrl)) {
+                            text->ChangeValue(step ? "LAN Copy" : "Renamed");
+                            break;
+                        }
+                    if (step)
+                        for (auto child : tabs->GetPage(1)->GetChildren())
+                            if (auto choice = wxDynamicCast(child, wxChoice)) {
+                                choice->SetSelection(2);
+                                wxCommandEvent changed(wxEVT_CHOICE, choice->GetId());
+                                choice->GetEventHandler()->ProcessEvent(changed);
+                                break;
+                            }
+                    ++step;
+                    return wxID_OK;
+                }
+            } hook;
+            hook.Register();
+            const auto saved = prefs;
+            auto currentSession = session;
+            profileDialog(ProfileAction::Edit);
+            check(profile().name == "Renamed" && session == currentSession && profile().trusted == "demo");
+            check(profile().automation == Automation{false, true, false, false} && profile().flags.afterServer);
+            user->SetValue("draft@example.org");
+            pass->SetValue("temporary-test");
+            book->SetSelection(0);
+            book->SetSelection(3);
+            check(dirty && pass->GetValue() == "temporary-test");
+            check(stashLogin());
+            const auto path = std::filesystem::temp_directory_path() /
+                              ("quota-draft-test-" + std::to_string(GetCurrentProcessId()) + ".json");
+            saveSettings(prefs, path);
+            prefs = loadSettings(path);
+            std::filesystem::remove(path);
+            loadProfile();
+            check(dirty && user->GetValue() == "draft@example.org" && pass->GetValue() == "temporary-test");
+            profileDialog(ProfileAction::Copy);
+            check(profile().name == "LAN Copy" && profile().adapter == "lan" && profile().trusted.empty() &&
+                  prefs.profiles.size() == 2 && prefs.profiles.front().name == "Renamed");
+            check(pass->IsEmpty() && user->GetValue() != "draft@example.org");
+            check(!profile().flags.afterServer && prefs.profiles.front().flags.afterServer);
+            check(profile().automation == Automation{} &&
+                  prefs.profiles.front().automation == Automation{false, true, false, false});
+            auto selectProfile = [&](int index) {
+                profiles->SetSelection(index);
+                wxCommandEvent changed(wxEVT_CHOICE, profiles->GetId());
+                profiles->GetEventHandler()->ProcessEvent(changed);
+            };
+            profile().remember = false;
+            host->SetValue("other.invalid");
+            user->SetValue("other");
+            pass->SetValue("other-test");
+            selectProfile(0);
+            check(dirty && user->GetValue() == "draft@example.org" && pass->GetValue() == "temporary-test" &&
+                  profile().username == saved.profiles.front().username && profile().encrypted == "mock");
+            selectProfile(1);
+            check(!profile().remember && host->GetValue() == "other.invalid" && user->GetValue() == "other" &&
+                  pass->GetValue() == "other-test");
+            check(stashLogin());
+            build();
+            bindProfileFields();
+            check(dirty && pass->GetValue() == "other-test" && user->GetValue() == "other");
+            prefsDialog();
+            check(hook.step == 3);
+            check(profile().draft.active && profile().draft.username == "other");
+            prefs = saved;
+            loadProfile();
+        }
+        // Opening Usage while another request is running must queue a single refresh.
+        book->SetSelection(0);
+        pending = Action::Tick;
+        std::promise<Result> inFlight;
+        job = inFlight.get_future();
+        book->SetSelection(2);
+        check(usagePending && !dispatchUsage());
+        book->SetSelection(1);
+        check(!usagePending);
+        book->SetSelection(2);
+        inFlight.set_value(Result{});
+        job.get();
+        check(dispatchUsage() && !usagePending && !dispatchUsage());
+        state.carrierId = 2;
+        state.carriers[1].dailyStatus = DailyStatus::Empty;
+        state.carriers[1].days.clear();
+        renderLists();
+        check(channel->GetSelection() == 1 && !dailyNote->GetLabel().empty());
+        state.carrierId = 1;
+        renderLists();
+        book->SetSelection(0);
+        auto old = session;
+        Result stale;
+        stale.source = std::make_shared<Session>(profile());
+        stale.snap.loggedOut = true;
+        stale.snap.authenticated = false;
+        apply(std::move(stale));
+        check(session == old && state.authenticated && !profile().loggedOut);
+        if (wxGetenv("QUOTA_UI_CAPTURE") && lang == 2) {
+            wxInitAllImageHandlers();
+            auto capturePage = [&](const char* file) {
+                Layout();
+                root->Layout();
+                Update();
+                wxBitmap bitmap(GetClientSize());
+                wxMemoryDC dc(bitmap);
+                PrintWindow(HWND(GetHandle()), HDC(dc.GetHDC()), PW_CLIENTONLY);
+                dc.SelectObject(wxNullBitmap);
+                bitmap.SaveFile(file, wxBITMAP_TYPE_PNG);
+            };
+            Move(-20000, -20000);
+            ShowWithoutActivating();
+            capturePage("internet.png");
+            book->ChangeSelection(2);
+            capturePage("usage.png");
+            book->ChangeSelection(3);
+            capturePage("more.png");
+            Hide();
+            toggle();
+            Move(-20000, -20000);
+            ShowWithoutActivating();
+            capturePage("mini.png");
+            Hide();
+            toggle();
+        }
+        layoutTests();
+        check(book->GetPageCount() == 5 && devices->GetItemCount() == 2 && days->GetItemCount() == 3);
+        for (size_t i = 0; i < 5; i++) {
+            book->ChangeSelection(i);
+            book->GetPage(i)->Layout();
+            if (i == 2)
+                check(totals->GetSize().y > days->GetSize().y && days->GetCountPerPage() >= 3);
+        }
+        toggle();
+        check(mini->IsShown() && !book->IsShown());
+        toggle();
+        run(Action::Renew);
+        check(state.remaining == 3600);
+        run(Action::Disconnect);
+        check(!state.connected && profile().paused);
+        run(Action::Connect);
+        check(state.connected && state.devices.size() == 2);
+        state.foreign = true;
+        refreshView();
+        check(!disconnect->IsEnabled() && !renew->IsEnabled() && !connect->IsEnabled());
+        state.foreign = false;
+        state.quotaBlocked = true;
+        refreshView();
+        check(!renew->IsEnabled());
+        auto expected = Device{state.sessionId, ip};
+        state.foreign = true;
+        session = std::make_shared<Session>(profile());
+        pending = Action::Tick;
+        job = std::async(std::launch::async, [ctx = session] {
+            Result delayed;
+            delayed.source = ctx;
+            delayed.snap.authenticated = true;
+            delayed.snap.loggedOut = false;
+            return delayed;
+        });
+        confirmLogout(expected, true, true);
+        check(session->cancelled && logoutIntent && logoutIntent->id == 0);
+        apply(job.get());
+        dispatchLogout();
+        check(!logoutIntent && !state.authenticated && profile().loggedOut && profile().paused &&
+              profile().encrypted.empty());
+        profile().loggedOut = false;
+        profile().encrypted = "mock";
+    }
+}
+class App final : public wxApp {
+    std::unique_ptr<wxSingleInstanceChecker> instance;
+    std::optional<int> code;
+
+public:
+    bool OnInit() override {
+        std::vector<std::wstring> args;
+        for (int i = 0; i < argc; i++)
+            args.emplace_back(argv[i]);
+        if ((code = RunUpdateMode(args)))
+            return true;
+        // Explicit diagnostics only. Do not open a profile or start the installer.
+        if (argc == 2 && args[1] == L"--verify-update") {
+            wxLogNull quiet;
+            try {
+                auto update = CheckForUpdate(QUOTA_VERSION);
+                if (update) {
+                    auto staged = PrepareUpdate(*update);
+                    code = staged ? 0 : 1;
+                } else
+                    code = 3;
+            } catch (...) {
+                code = 1;
+            }
+            return true;
+        }
+        const bool test = argc == 2 && args[1] == L"--self-test";
+        const bool demo = test || (argc == 2 && args[1] == L"--demo");
+        if (!demo && argc > 1 && args[1] != L"--quota-update-cleanup") {
+            code = 2;
+            return true;
+        }
+        if (!test) {
+            instance = std::make_unique<wxSingleInstanceChecker>((demo ? "QuotaDesktopDemo-" : "QuotaDesktop-") +
+                                                                 wxGetUserId());
+            if (instance->IsAnotherRunning()) {
+                if (EnumWindows(activateInstance, demo))
+                    if (auto h = FindWindowW(nullptr, demo ? L"Quota Desktop [DEMO]" : L"Quota Desktop"))
+                        PostMessageW(h, WM_APP + 74, 0, 0);
+                code = 0;
+                return true;
+            }
+        }
+        try {
+            Preferences p;
+            if (!demo)
+                p = loadSettings(configPath());
+            else {
+                p.current().username = "demo@example.org";
+                p.current().name = "Demo";
+                p.current().trusted = "demo";
+                p.current().encrypted = "mock";
+            }
+            if (test) {
+                wxLogNull quiet;
+                settingsTests();
+                RunUpdateSelfTests();
+                auto f = new Frame(std::move(p), true, true);
+                f->selfTest();
+                delete f;
+                code = 0;
+            } else
+                SetTopWindow(new Frame(std::move(p), demo, false));
+        } catch (...) {
+            if (!test)
+                wxMessageBox("Could not load Quota Desktop. Check %LOCALAPPDATA%\\QuotaDesktop\\settings.json.",
+                             "Quota Desktop", wxOK | wxICON_ERROR);
+            code = 1;
+        }
+        return true;
+    }
+    int OnRun() override {
+        if (code)
+            return *code;
+        return wxApp::OnRun();
+    }
+};
+} // namespace quota
+wxIMPLEMENT_APP(quota::App);

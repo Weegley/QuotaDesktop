@@ -1,0 +1,604 @@
+#include "ui.h"
+namespace quota {
+namespace {
+std::string networkMessage(const std::string& error, bool russian) {
+    if (russian) {
+        if (error == "Cannot verify the current Wi-Fi SSID")
+            return "Windows не сообщила имя текущей сети Wi-Fi";
+        if (error == "Connected to a different Wi-Fi network")
+            return "Текущая сеть Wi-Fi не совпадает с выбранной в профиле";
+        if (error == "Selected network adapter unavailable")
+            return "Выбранный сетевой адаптер недоступен";
+        if (error == "No matching route to server on selected network")
+            return "В выбранной сети нет маршрута к серверу";
+        if (error == "Cannot resolve server address")
+            return "Не удалось определить адрес сервера";
+    }
+    return error;
+}
+struct NetworkView {
+    std::vector<Adapter> nets;
+    std::string key;
+};
+NetworkView currentNetwork(const Preferences& prefs) {
+    bool needNames = std::any_of(prefs.profiles.begin(), prefs.profiles.end(),
+                                 [](const Profile& p) { return !p.ssid.empty() && !p.trusted.empty(); });
+    NetworkView view;
+    view.nets = adapters(needNames ? AdapterQuery::PhysicalWithSsid : AdapterQuery::Physical);
+    std::sort(view.nets.begin(), view.nets.end(), [](const Adapter& a, const Adapter& b) { return a.id < b.id; });
+    for (const auto& net : view.nets) {
+        if (!net.ip.empty())
+            view.key += net.id + "|" + net.ip + "|" + net.ssid + "\n";
+    }
+    return view;
+}
+int switchCandidate(const Preferences& prefs, std::vector<Adapter> nets, bool lanFailed) {
+    int candidate = matchNetwork(prefs, nets);
+    if (candidate != prefs.active || !lanFailed)
+        return candidate;
+    const auto& f = prefs.profiles.at(prefs.active);
+    auto wired = std::find_if(nets.begin(), nets.end(), [&](const Adapter& net) {
+        return net.ethernet && (net.id == f.adapter || (f.adapter.empty() && f.network.starts_with(net.id + "|")));
+    });
+    if (wired == nets.end())
+        return candidate;
+    std::erase_if(nets, [](const Adapter& net) { return !net.wifi; });
+    return matchNetwork(prefs, nets);
+}
+} // namespace
+void Frame::save() {
+    if (demo || closing)
+        return;
+    if (draftDue != Clock::time_point{} && !stashLogin())
+        return;
+    try {
+        saveSettings(prefs, configPath());
+    } catch (...) {
+        record(3, T("Could not save settings", "Не удалось сохранить настройки"));
+    }
+}
+void Frame::cancelSession() {
+    usagePending = false;
+    selectedCarrier = 0;
+    if (session)
+        session->cancelled = true;
+    session.reset();
+}
+bool Frame::stashLogin() {
+    draftDue = {};
+    if (!dirty && pass->IsEmpty())
+        return true;
+    try {
+        profile().draft = {true, S(host->GetValue()), S(user->GetValue()), protect(S(pass->GetValue()))};
+        return true;
+    } catch (...) {
+        tell(T("Cannot protect the unfinished login. The form is still open.",
+               "Не удалось защитить введённый пароль. Данные остались в форме."));
+        return false;
+    }
+}
+void Frame::bindProfileFields() {
+    auto& p = profile();
+    dirty = false;
+    draftDue = {};
+    probeInfo.clear();
+    profiles->Clear();
+    for (auto& f : prefs.profiles)
+        profiles->Append(W(f.name));
+    profiles->SetSelection(prefs.active);
+    host->ChangeValue(W(p.server));
+    user->ChangeValue(W(p.username));
+    pass->ChangeValue("");
+    SendMessageW(HWND(pass->GetHandle()), EM_SETPASSWORDCHAR, 0x25cf, 0);
+    pass->SetHint(p.encrypted.empty() ? wxString() : T("Saved ••••••", "Сохранён ••••••"));
+    if (p.draft.active) {
+        const auto& draft = p.draft;
+        dirty = true;
+        host->ChangeValue(W(draft.server));
+        user->ChangeValue(W(draft.username));
+        if (draft.server != p.server || draft.username != p.username)
+            pass->SetHint("");
+        try {
+            pass->ChangeValue(W(unprotect(draft.protectedPassword)));
+        } catch (...) {
+            pass->SetHint("");
+            tell(T("Enter password again", "Введите пароль заново"));
+        }
+    }
+    remember->SetValue(p.remember);
+
+    for (auto w : {host, user, pass})
+        w->Enable();
+}
+void Frame::loadProfile(bool manual) {
+    checkingProfile = -1;
+    startupCheck = false;
+    manualProfile = manual;
+    if (manual && !demo && prefs.autoProfile && prefs.profiles.size() >= 2)
+        networkKey = currentNetwork(prefs).key;
+    nextProfileProbe = {};
+    tick = {};
+    auto& p = profile();
+    // Subscribe to manual disconnect notifications before the first signal loss.
+    if (!demo && p.keepWifi)
+        (void)wifiPaused(p.adapter, p.ssid);
+    cancelSession();
+    state = {};
+    ip.clear();
+    remote.clear();
+    updated.clear();
+    secret.clear();
+    nextSecret.clear();
+    requestLogin = false;
+    sampleCarrier = 0;
+    bindProfileFields();
+    if (dirty || p.trusted.empty() || p.loggedOut || p.encrypted.empty() || !p.automation.autoLogin) {
+        prefs.compact = false;
+        book->ChangeSelection(3);
+    } else
+        book->ChangeSelection(0);
+    if (demo && !p.username.empty())
+        simulate(Action::Login, {}, true);
+    renderLists();
+    refreshView();
+    position();
+    save();
+}
+void Frame::testServer(bool login) {
+    if (!ready())
+        return;
+    auto server = S(host->GetValue().Trim().Trim(false)), name = S(user->GetValue().Trim().Trim(false));
+    auto& p = profile();
+    if (!login) {
+        if (server.empty())
+            return;
+        if (demo) {
+            probeInfo = T("Demo server available", "Демо-сервер доступен");
+            refreshView();
+            return;
+        }
+        pending = Action::Probe;
+        requestLogin = false;
+        probeInfo = T("Checking server…", "Проверка сервера…");
+        job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru] {
+            Result out;
+            auto probe = probeServer(server, adapter, lang);
+            out.snap = std::move(probe.result);
+            out.ip = probe.local;
+            out.remote = probe.remote;
+            return out;
+        });
+        refreshView();
+        return;
+    }
+    bool different = p.server != server || p.username != name;
+    secret = S(pass->GetValue());
+    if (!different && secret.empty() && !demo) {
+        try {
+            secret = unprotect(p.encrypted);
+        } catch (...) {
+            tell(T("Enter password again", "Введите пароль заново"));
+            return;
+        }
+    }
+    if (server.empty() || ((name.empty() || secret.empty()) && !demo)) {
+        secret.clear();
+        tell(T("Enter server, login and password", "Укажите сервер, логин и пароль"));
+        return;
+    }
+    if (different && !p.encrypted.empty() &&
+        !ask(T("Replace the saved account and remove its password?",
+               "Заменить сохранённый аккаунт и удалить его пароль?"))) {
+        secret.clear();
+        return;
+    }
+    if (!ready()) {
+        secret.clear();
+        return;
+    }
+    if (!stashLogin()) {
+        secret.clear();
+        return;
+    }
+    if (different) {
+        p.encrypted.clear();
+        p.trusted.clear();
+        p.network.clear();
+        pass->SetHint("");
+    }
+    checkingProfile = -1;
+    startupCheck = false;
+    p.server = server;
+    p.username = name;
+    // A failed or cancelled server check leaves the typed password in the form.
+    dirty = !demo && p.draft.active;
+    if (!demo)
+        p.loggedOut = true;
+    requestLogin = true;
+    probeInfo.clear();
+    cancelSession();
+    state = {};
+    renderLists();
+    save();
+    run(Action::Probe);
+}
+bool Frame::dispatchUsage() {
+    if (!usagePending || busy() || !state.authenticated || !IsEnabled() || prefs.compact ||
+        book->GetSelection() != 2 || startupCheck)
+        return false;
+    run(Action::Usage);
+    return true;
+}
+void Frame::run(Action a, Device target, bool stop) {
+    if ((a == Action::Tick ? busy() : !ready()))
+        return;
+    if (a == Action::Usage)
+        usagePending = false;
+    auto& f = profile();
+    if (demo) {
+        simulate(a, target, stop);
+        return;
+    }
+    if (!session)
+        session = std::make_shared<Session>(f);
+    Request r;
+    r.action = a;
+    r.requirePasswordCheck = a == Action::Login;
+    r.russian = ru;
+    r.options = Options{f.automation, f.flags, f.remember};
+    if (dirty || f.draft.active)
+        r.options.autoLogin = false;
+    r.username = f.username;
+    r.trustedShip = f.trusted;
+    r.paused = f.paused;
+    r.loggedOut = f.loggedOut;
+    r.deviceId = target.id;
+    r.deviceIp = target.ip;
+    r.disconnectOnLogout = stop;
+    if (a == Action::Disconnect || a == Action::Renew) {
+        if (!own() || !state.connected || !state.sessionId)
+            return;
+        r.deviceId = target.id ? target.id : state.sessionId;
+    }
+    if (a == Action::Login || a == Action::ChangePassword) {
+        r.password = secret;
+        r.newPassword = nextSecret;
+    }
+    if (a == Action::Logout || a == Action::Disconnect || (a == Action::DisconnectDevice && target.ip == ip)) {
+        f.paused = true;
+        if (a == Action::Logout)
+            f.loggedOut = true;
+        save();
+    }
+    pending = a;
+    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r)]() mutable {
+        Result out;
+        out.source = ctx;
+        auto& http = ctx->http;
+        if (ctx->cancelled)
+            return out;
+        if (ctx->wake.exchange(false))
+            ctx->core.refreshSoon();
+        out.snap.paused = f.paused;
+        out.snap.loggedOut = f.loggedOut;
+        if (f.keepWifi && resumeConnectedWifi(f.adapter, f.ssid, ctx->cancelled))
+            ctx->wifiRetry = {};
+        if (!http.prepare()) {
+            ctx->core.networkLost();
+            if (!ctx->cancelled && f.keepWifi && r.action == Action::Tick && !f.adapter.empty() &&
+                !f.ssid.empty() && Clock::now() >= ctx->wifiRetry && !wifiPaused(f.adapter, f.ssid)) {
+                ctx->wifiRetry = Clock::now() + 30s;
+                reconnectWifi(f.adapter, f.ssid, ctx->cancelled);
+            }
+            out.snap.error = true;
+            out.snap.message = networkMessage(http.error(), r.russian);
+            return out;
+        }
+        out.ip = r.localIp = http.localIp();
+        out.remote = http.serverIp();
+        out.network = http.networkId();
+        if (r.action != Action::Probe && f.network != out.network) {
+            http.clearCookies();
+            ctx->core.networkLost();
+            out.snap.error = true;
+            out.snap.message = r.russian ? "Другая сеть. Войдите вручную" : "Network changed. Sign in manually";
+            return out;
+        }
+        if (!http.identified())
+            r.options.autoLogin = false;
+        auto transport = [&](auto& method, auto& path, auto& body) {
+            if (ctx->cancelled || ctx->wake)
+                return Response{};
+            return http.request(method, path, body);
+        };
+        if (r.action != Action::Probe && r.action != Action::Logout && r.action != Action::Login &&
+            r.action != Action::ChangePassword && r.options.autoLogin && r.options.remember &&
+            !f.encrypted.empty()) {
+            try {
+                r.password = unprotect(f.encrypted);
+            } catch (...) {
+                r.options.autoLogin = false;
+            }
+        }
+        out.snap = ctx->core.run(r, transport);
+        if (r.action == Action::Logout || !out.snap.trusted || out.snap.passwordChanged)
+            http.clearCookies();
+        if (!out.snap.reachable)
+            out.reason = networkMessage(http.error(), r.russian);
+        return out;
+    });
+    if (a != Action::Tick)
+        refreshView();
+}
+void Frame::apply(Result result) {
+    if (closing)
+        return;
+    auto& p = profile();
+    auto& s = result.snap;
+    auto a = pending;
+    if (a == Action::Probe && !result.source) {
+        probeInfo =
+            s.error ? W(s.message)
+                    : W(s.message) + "   " + value(s.vessel) + "   " + W(result.ip) + W(" → ") + W(result.remote);
+        record(s.error ? 3 : 1, W(s.message));
+        refreshView();
+        return;
+    }
+    if (result.source != session || !session || session->cancelled || logoutIntent) {
+        refreshView();
+        return;
+    }
+    if (a == Action::Logout) {
+        cancelSession();
+        state = {};
+        state.loggedOut = state.paused = true;
+        state.message = s.error ? S(T("Signed out locally. Server did not confirm logout.",
+                                      "Локальный выход выполнен. Сервер не подтвердил выход."))
+                                : s.message;
+        record(s.error ? 2 : 1, W(state.message));
+        renderLists();
+        refreshView();
+        return;
+    }
+    if (session->wake) {
+        if (a == Action::Login || a == Action::ChangePassword || a == Action::Probe) {
+            secret.clear();
+            nextSecret.clear();
+            requestLogin = false;
+        }
+        refreshView();
+        return;
+    }
+    ip = result.ip;
+    remote = result.remote;
+    if (!s.changed) {
+        state = std::move(s);
+        refreshView();
+        return;
+    }
+    if (s.reachable)
+        updated = now();
+    if (a == Action::Probe) {
+        bool login = requestLogin;
+        requestLogin = false;
+        if (!s.error && !s.shipKey.empty() && login) {
+            if (p.trusted != s.shipKey || p.network != result.network) {
+                auto msg = W(p.server) + "   " + W(remote) + "\n" + W(s.shipKey) + "\n\n";
+                if (!W(p.server).Lower().StartsWith("https://"))
+                    msg += T("HTTP sends credentials without encryption. Use only a trusted network.\n",
+                             "HTTP передаёт пароль без шифрования. Используйте только доверенную сеть.\n");
+                if (!ask(msg + T("Trust this server and sign in?", "Доверять этому серверу и войти?"))) {
+                    secret.clear();
+                    cancelSession();
+                    refreshView();
+                    return;
+                }
+                p.trusted = s.shipKey;
+                p.network = result.network;
+                save();
+            }
+            run(Action::Login);
+            return;
+        }
+        secret.clear();
+    }
+    if (a == Action::Login || a == Action::ChangePassword) {
+        if ((a == Action::Login && s.authenticated) || s.passwordChanged) {
+            p.draft = {};
+            draftDue = {};
+            dirty = false;
+            pass->ChangeValue("");
+            p.encrypted.clear();
+            if (p.remember)
+                try {
+                    p.encrypted = protect(s.passwordChanged ? nextSecret : secret);
+                } catch (...) {
+                    record(3, T("Password was not saved", "Пароль не сохранён"));
+                }
+            pass->SetHint(p.encrypted.empty() ? wxString() : T("Saved ••••••", "Сохранён ••••••"));
+            if (s.authenticated && book->GetSelection() != 2)
+                book->ChangeSelection(0);
+        }
+        secret.clear();
+        nextSecret.clear();
+        save();
+    }
+    if (a == Action::Login && !s.authenticated)
+        s.loggedOut = true;
+    if ((s.paused != p.paused || s.loggedOut != p.loggedOut) && a != Action::Probe) {
+        if (a != Action::Tick)
+            p.paused = s.paused;
+        p.loggedOut = s.loggedOut;
+        save();
+    }
+    auto& old = state;
+    if (s.connected && s.ownerKnown && (!old.connected || !old.ownerKnown))
+        notify(old.sessionId ? 2 : 0, T("Connected", "Подключено"));
+    if (old.connected && old.ownerKnown && (!s.connected || !s.ownerKnown))
+        notify(1, T("Connection lost", "Связь потеряна"));
+    if (!s.lastRenew.empty() && s.lastRenew != old.lastRenew)
+        notify(3, T("Session renewed", "Сессия продлена"));
+    if (s.error && s.message != old.message &&
+        (a == Action::Renew || s.message.find("Renew") != std::string::npos ||
+         s.message.find("родлен") != std::string::npos))
+        notify(4, W(s.message));
+    if (s.quotaKnown && s.volumeEnabled && s.limit - s.used <= p.warning && !s.quotaBlocked &&
+        (!old.quotaKnown || old.limit - old.used > p.warning))
+        notify(5, T("Low free quota", "Осталось мало трафика"));
+    if (s.quotaBlocked && !old.quotaBlocked)
+        notify(6, T("Quota limit reached", "Достигнут лимит квоты"));
+    if (!s.quotaBlocked && s.quotaKnown && old.quotaBlocked)
+        notify(7, T("Quota available", "Квота доступна"));
+    if (s.loginFailed && !old.loginFailed)
+        notify(8, W(s.message));
+    if (!s.message.empty() && (a != Action::Tick || s.message != old.message))
+        record(s.error ? 3 : 0, W(s.message));
+    if (!result.reason.empty() && s.message != old.message)
+        record(2, W(result.reason));
+    state = std::move(s);
+    renderLists();
+    refreshView();
+    if (a == Action::Wallet && state.authenticated) {
+        auto text = T("Balance  ", "Баланс  ") +
+                    (state.balance >= 0 ? wxString::Format("%.2f ", state.balance) : W("— ")) + W(state.currency) +
+                    "\n\n";
+        for (auto& t : state.transactions)
+            text += W(t.date) + "   " + W(t.type) + wxString::Format("   %.2f\n", t.amount);
+        if (state.transactions.empty())
+            text += state.error ? W(state.message) : T("No transactions", "Операций нет");
+        auto dialog = new wxDialog(this, wxID_ANY, T("My wallet", "Кошелёк"), wxDefaultPosition,
+                                   FromDIP(wxSize(460, 370)), wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+        auto z = new wxBoxSizer(wxVERTICAL);
+        dialog->SetSizer(z);
+        z->Add(new wxTextCtrl(dialog, wxID_ANY, text, wxDefaultPosition, wxDefaultSize,
+                              wxTE_READONLY | wxTE_MULTILINE),
+               1, wxEXPAND | wxALL, 10);
+        z->Add(dialog->CreateButtonSizer(wxOK), 0, wxALL | wxALIGN_RIGHT, 8);
+        const bool previousModal = modal;
+        modal = false;
+        dialog->ShowModal();
+        dialog->Destroy();
+        modal = previousModal;
+    }
+    if (state.changeRequired && a == Action::Login)
+        password();
+}
+void Frame::scanNetwork(bool initial) {
+    scan = Clock::now() + 5s;
+    if (demo || dirty || busy() || !prefs.autoProfile || prefs.profiles.size() < 2)
+        return;
+    auto view = currentNetwork(prefs);
+    if (initial || networkKey != view.key) {
+        checkingProfile = -1;
+        manualProfile = false;
+        nextProfileProbe = {};
+        networkKey = std::move(view.key);
+    }
+    if (manualProfile || profileCheck.valid() || Clock::now() < nextProfileProbe ||
+        (!initial && profile().trusted.empty()))
+        return;
+    int candidate = switchCandidate(prefs, std::move(view.nets), !initial && session && !state.reachable);
+    if (candidate < 0 || candidate == prefs.active)
+        return;
+    const auto& f = prefs.profiles[candidate];
+    checkingProfile = candidate;
+    startupCheck = initial;
+    nextProfileProbe = Clock::now() + 30s;
+    // A separate, anonymous client validates both the route and installation.
+    // No credentials, cookies or mutations cross profiles.
+    profileCheck = std::async(std::launch::async, [candidate, server = f.server, adapter = f.adapter,
+                                                   ssid = f.ssid, network = f.network, ship = f.trusted] {
+        try {
+            Client http(server, adapter, ssid);
+            if (!http.prepare() || !http.identified() || http.networkId() != network)
+                return -1;
+            Request probe;
+            probe.action = Action::Probe;
+            auto verified = Core().run(probe, [&](auto& method, auto& path, auto& body) {
+                if (method != "GET" || path != "/api/v1/Ship" || !body.empty())
+                    return Response{};
+                return http.request(method, path);
+            });
+            return verified.reachable && !verified.error && verified.shipKey == ship ? candidate : -1;
+        } catch (...) {
+            return -1;
+        }
+    });
+}
+void Frame::finishProfileCheck() {
+    if (!profileCheck.valid() || profileCheck.wait_for(0s) != std::future_status::ready || busy() || !IsEnabled())
+        return;
+    const int index = profileCheck.get();
+    startupCheck = false;
+    const int expected = checkingProfile;
+    checkingProfile = -1;
+    if (index < 0 || index != expected || index == prefs.active || size_t(index) >= prefs.profiles.size() ||
+        dirty || manualProfile || !prefs.autoProfile)
+        return;
+    auto view = currentNetwork(prefs);
+    if (view.key != networkKey ||
+        switchCandidate(prefs, std::move(view.nets), session && !state.reachable) != index) {
+        scan = nextProfileProbe = {};
+        return;
+    }
+    prefs.active = index;
+    loadProfile(false);
+    record(0, T("Switched network profile", "Выбран профиль по подключённой сети"));
+}
+void Frame::poll() {
+    if (modal || closing)
+        return;
+    struct Guard {
+        bool& flag;
+        ~Guard() { flag = false; }
+    } guard{modal};
+    modal = true;
+    try {
+        if (draftDue != Clock::time_point{} && Clock::now() >= draftDue)
+            save();
+        if (job.valid() && job.wait_for(0s) == std::future_status::ready) {
+            auto result = job.get();
+            tick = Clock::now() + (result.ip.empty() ? 5s : 1s);
+            apply(std::move(result));
+        }
+        dispatchLogout();
+        modal = false;
+        updatePoll();
+        modal = true;
+        if (demo || busy() || closing)
+            return;
+        auto t = Clock::now();
+        if (refreshPending) {
+            refreshPending = false;
+            if (session)
+                session->core.refreshSoon();
+            tick = {};
+        }
+        if (t >= scan && IsEnabled())
+            scanNetwork(false);
+        finishProfileCheck();
+        if (startupCheck || dispatchUsage())
+            return;
+        auto& p = profile();
+        if (t >= tick && (!dirty || session) && !p.trusted.empty() && !p.loggedOut &&
+            ((p.automation.autoLogin && !p.encrypted.empty()) || state.authenticated || p.keepWifi || session)) {
+            tick = t + 1s;
+            if (session && !session->wake && !session->core.due() && !ip.empty()) {
+                state = session->core.countdown();
+                refreshView();
+            } else
+                run(Action::Tick);
+        }
+        if (!checking.valid() && !downloading.valid() && !offerOpen && prefs.frequency && state.connected &&
+            own() && !state.quotaBlocked && state.quotaKnown && t >= retryCheck &&
+            std::time(nullptr) - prefs.checked >= 86400LL * prefs.frequency)
+            updates(false);
+    } catch (...) {
+        secret.clear();
+        nextSecret.clear();
+        record(3, T("Operation failed", "Сбой операции"));
+        tick = Clock::now() + 15s;
+        refreshView();
+    }
+}
+} // namespace quota

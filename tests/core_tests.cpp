@@ -1,0 +1,480 @@
+#include "core.h"
+#include <nlohmann/json.hpp>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace quota;
+using Json = nlohmann::json;
+#define CHECK(x)                                                                                                  \
+    do {                                                                                                          \
+        if (!(x))                                                                                                 \
+            throw std::runtime_error("check failed at line " + std::to_string(__LINE__) + ": " #x);               \
+    } while (false)
+
+struct Fixture {
+    Id now = 100, current = 310001;
+    Core core{[this] { return now; }};
+    Request req;
+    Id session = 90000000001234;
+    int seconds = 3550, stopReason = 4, maxDevices = 2;
+    std::string started = "2026-12-22T02:59:10Z", ended = "2026-12-22T03:01:00Z";
+    std::string periodStart = "2026-12-22T00:00:00Z", serverNow = "2026-12-22T03:00:00Z",
+                periodEnd = "2026-12-23T00:00:00Z";
+    double mb = 15.5;
+    bool auth = true, online = true, foreign = false, missing = false, switchId = false;
+    bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
+    int shipRequests = 0;
+    bool wrongPost = false, emptyProviders = false;
+    Response daily{200, R"({"carrierUsage":{"310001":[{"date":"2026-12-21T00:00:00Z","megabyteUsage":2.5}]}})"};
+    Response signIn{200, "true"}, connect{200, "true"}, passwordChange{200, "true"};
+    std::vector<std::string> posts;
+    std::string unexpected;
+    Fixture() {
+        req.localIp = "192.0.2.57";
+        req.username = "test@example.invalid";
+        req.password = "test";
+        req.trustedShip = run(Action::Probe).shipKey;
+        CHECK(!req.trustedShip.empty());
+    }
+    Snapshot run(Action action) {
+        req.action = action;
+        auto s = core.run(req, [&](const auto& m, const auto& p, const auto& b) { return serve(m, p, b); });
+        CHECK(unexpected.empty() && !wrongPost);
+        req.paused = s.paused;
+        req.loggedOut = s.loggedOut;
+        return s;
+    }
+    Response serve(const std::string& verb, const std::string& url, const std::string& body) {
+        if (!url.starts_with("/api/v1/"))
+            unexpected = url;
+        auto path = url.substr(8);
+        auto ok = [](Json data) { return Response{200, data.dump()}; };
+        if (verb == "POST") {
+            posts.push_back(path);
+            if (path == "Authentication/Login") {
+                auth = signIn.status == 200;
+                return signIn;
+            }
+            if (path == "Authentication/Logout") {
+                auth = false;
+                return ok(true);
+            }
+            if (path == "Password/Change")
+                return passwordChange;
+            if (path == "Internet/Login") {
+                wrongPost = body != R"({"ipAddress":""})";
+                online = connect.status == 200;
+                return connect;
+            }
+            if (path == "Internet/Login/Renew") {
+                wrongPost = body != R"({"ipAddress":"192.0.2.57"})";
+                return ok(true);
+            }
+            if (path == "Internet/Login/Logout?ipAddress=" + req.localIp) {
+                online = false;
+                return ok(true);
+            }
+        }
+        if (path == "Ship") {
+            ++shipRequests;
+            if (unavailable)
+                return {0, ""};
+            return ok({{"name", "Test"}, {"id", 1}, {"serial", "fake"}, {"version", "5.06.004"}});
+        }
+        if (path == "Authentication/IsLoggedIn")
+            return ok(auth);
+        if (path == "Account/AccountInfo")
+            return ok({{"email", "Test@example.invalid"}, {"webmailAccess", {{"access", true}}}});
+        Json device = {{"id", session},        {"ipAddress", req.localIp},
+                       {"status", 0},          {"remainingTimeSec", seconds},
+                       {"logonTime", started}, {"logoutTime", nullptr}};
+        if (path == "Internet/Login/IsLoggedIn")
+            return online && !foreign ? ok(session) : ok(false);
+        if (path == "Internet/Login/IsSomeoneLoggedIn") {
+            if (!online)
+                return ok(false);
+            if (missing)
+                return ok(Json::object());
+            return ok({{"loginInfo", device},
+                       {"userInfo", {{"email", foreign ? "other@example.invalid" : req.username}}}});
+        }
+        if (path == "Internet/Login/Active")
+            return ok(online && !foreign ? Json::array({device}) : Json::array());
+        if (path == "Internet/Login/" + std::to_string(session)) {
+            device["status"] = stopReason;
+            device["logoutTime"] = ended;
+            device["remainingTimeSec"] = nullptr;
+            return ok(device);
+        }
+        Json carrier = {{"id", current}, {"description", "Starlink"}};
+        if (path == "Carrier/CurrentCarrier")
+            return ok(carrier);
+        if (path == "Carrier/CurrentCarrierId") {
+            if (foreignAfterQuota)
+                foreign = online = true;
+            return ok(current + int(switchId));
+        }
+        if (path == "Carrier/Available")
+            return ok(emptyProviders ? Json::array() : Json::array({carrier}));
+        if (path == "Internet/Quota/Overview")
+            return ok({{"mbQuotaEnabled", true},
+                       {"timeQuotaEnabled", false},
+                       {"quotaCurrency", "USD"},
+                       {"maxNumberOfDevices", limitUnknown ? Json(nullptr) : Json(maxDevices)}});
+        if (path == "Internet/Quota/Carrier?carrierId=" + std::to_string(current))
+            return ok({{"carrierId", current},
+                       {"freeQuota", 1536},
+                       {"periodName", "Day"},
+                       {"periodDetails",
+                        {{"periodStart", periodStart}, {"currentTime", serverNow}, {"periodEnd", periodEnd}}}});
+        if (path == "Internet/Traffic/Me/Quota?methodId=" + std::to_string(current))
+            return ok({{"carrierId", current}, {"freeQuotaUsed", mb}, {"userBalance", 0}});
+        if (path == "Internet/Traffic/Me/DailyUsage")
+            return daily;
+        if (path.starts_with("Internet/Quota/Transactions?fromDate=") && walletDenied)
+            return {403, ""};
+        if (path.starts_with("Internet/Quota/Transactions?fromDate="))
+            return {200, R"([{"timestamp":"2026-12-20","type":"Purchase","topUpValue":4}])"};
+        unexpected = verb + " " + url;
+        return {404, ""};
+    }
+};
+void testOwnership() {
+    Fixture f;
+    f.req.trustedShip = "other";
+    CHECK(!f.run(Action::Login).trusted && f.posts.empty());
+    f.req.trustedShip = f.run(Action::Probe).shipKey;
+    CHECK(f.run(Action::Login).authenticated);
+    f.foreign = true;
+    f.mb = 1536;
+    for (auto a : {Action::Connect, Action::Renew, Action::Disconnect, Action::Tick, Action::Usage}) {
+        auto s = f.run(a);
+        CHECK(s.foreign && !s.connected && f.posts.empty());
+    }
+    f.foreign = false;
+    f.missing = true;
+    CHECK(!f.run(Action::Connect).ownerKnown && f.posts.empty());
+    f.missing = false;
+    f.req.deviceIp = f.req.localIp;
+    f.req.deviceId = f.session - 1;
+    CHECK(f.run(Action::DisconnectDevice).error && f.posts.empty());
+}
+void testSession() {
+    auto history = [](Response response, DailyStatus expected, size_t rows = 0) {
+        Fixture account;
+        account.daily = response;
+        auto usage = account.run(Action::Usage);
+        CHECK(usage.authenticated && usage.ownerKnown && usage.quotaKnown && usage.carriers.size() == 1);
+        const auto& carrier = usage.carriers.front();
+        CHECK(carrier.days.size() == rows && carrier.dailyStatus == expected &&
+              carrier.dailyHttp == response.status && carrier.used == account.mb);
+    };
+    history({200, R"({"carrierUsage":{"310001":[]}})"}, DailyStatus::Empty);
+    history({200, R"({"carrierUsage":{"999":[]}})"}, DailyStatus::Missing);
+    history({204, ""}, DailyStatus::Missing);
+    history({403, ""}, DailyStatus::Unavailable);
+    history({0, ""}, DailyStatus::Unavailable);
+    history({200, "bad json"}, DailyStatus::Invalid);
+    history({200, R"({"carrierUsage":{"310001":[{"date":"2026-02-31","megabyteUsage":2}]}})"},
+            DailyStatus::Invalid);
+    Fixture empty;
+    empty.emptyProviders = true;
+    auto noProviders = empty.run(Action::Usage);
+    CHECK(noProviders.usageLoaded && noProviders.carriers.empty());
+    history({200, R"({"carrierUsage":{"310001":[null,{"date":"2026-12-01","megabyteUsage":0}]}})"},
+            DailyStatus::Partial, 1);
+    Fixture f;
+    auto s = f.run(Action::Usage);
+    CHECK(s.connected && s.sessionId == f.session && s.devices.size() == 1);
+    CHECK(s.webmail && s.quotaKnown && s.limit == 1536 && s.used == 15.5 && s.maxDevices == 2);
+    CHECK(s.resetSeconds == 75600 && s.nextRenew == 3250 && s.provider == "Starlink");
+    CHECK(s.carriers.size() == 1 && s.carriers[0].days.size() == 1 && s.carriers[0].days[0].mb == 2.5);
+    CHECK(f.run(Action::Wallet).transactions.at(0).amount == 4);
+    f.now += 3250;
+    f.seconds = 300;
+    CHECK(f.run(Action::Tick).lastRenew.empty());
+    CHECK(f.posts.size() == 1 && f.posts.front() == "Internet/Login/Renew");
+    f.now += 5;
+    f.seconds -= 5;
+    CHECK(f.run(Action::Tick).lastRenew.empty() && f.posts.size() == 1);
+    f.now += 5;
+    f.seconds = 3595;
+    CHECK(!f.run(Action::Tick).lastRenew.empty() && f.posts.size() == 1);
+    CHECK(f.run(Action::Disconnect).paused && !f.online);
+    f.req.options.autoConnect = true;
+    f.now += 60;
+    CHECK(!f.run(Action::Tick).connected && f.posts.size() == 2);
+    CHECK(f.run(Action::Connect).connected && f.posts.size() == 3);
+    f.req.disconnectOnLogout = false;
+    CHECK(f.run(Action::Logout).loggedOut && f.online && !f.auth && f.posts.size() == 4);
+}
+void testQuota() {
+    Fixture f;
+    f.req.options.reserveMB = 10;
+    f.mb = 1525.99;
+    CHECK(!f.run(Action::Tick).quotaBlocked && f.posts.empty());
+    f.now += 5;
+    f.mb = 1526;
+    CHECK(f.run(Action::Tick).quotaBlocked && !f.online && f.posts.size() == 1);
+    CHECK(f.run(Action::Renew).quotaBlocked && f.posts.size() == 1);
+    f.mb = 0;
+    f.now += 30;
+    CHECK(f.run(Action::Tick).quotaBlocked && !f.online && f.posts.size() == 1);
+    f.periodStart = f.periodEnd;
+    f.periodEnd = "2026-12-24T00:00:00Z";
+    f.now += 90;
+    CHECK(f.run(Action::Tick).quotaBlocked && f.posts.size() == 1); // Server still in the old day.
+    f.serverNow = "2026-12-23T00:00:01Z";
+    ++f.current;
+    f.now += 90;
+    CHECK(!f.run(Action::Tick).connected && f.posts.size() == 1); // Different channel.
+    --f.current;
+    f.now += 90;
+    f.mb = 1536;
+    CHECK(f.run(Action::Tick).quotaBlocked && f.posts.size() == 1);
+    f.mb = 0;
+    f.now += 90;
+    CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
+    f.current++;
+    f.mb = 1536;
+    f.now += 90;
+    CHECK(!f.run(Action::Tick).quotaKnown && f.posts.size() == 2);
+    Fixture switched;
+    switched.switchId = true;
+    switched.mb = 1536;
+    CHECK(!switched.run(Action::Tick).quotaKnown && switched.posts.empty());
+}
+void testExpectedSession() {
+    for (auto action : {Action::Disconnect, Action::Renew, Action::Logout}) {
+        for (bool absent : {false, true}) {
+            Fixture f;
+            f.req.deviceId = f.run(Action::Refresh).sessionId;
+            ++f.session;
+            f.online = !absent;
+            CHECK(f.run(action).error && f.posts.empty());
+        }
+    }
+    Fixture f;
+    f.req.deviceId = f.session;
+    CHECK(!f.run(Action::Renew).error && f.posts.size() == 1);
+    CHECK(!f.run(Action::Logout).error && !f.online && !f.auth && f.posts.size() == 3);
+}
+void testLoginGuards() {
+    for (int reason : {4, 5}) {
+        Fixture pending;
+        pending.req.options.afterServer = true;
+        CHECK(pending.run(Action::Refresh).connected);
+        pending.core.networkLost();
+        pending.online = false;
+        pending.stopReason = reason;
+        pending.limitUnknown = true;
+        CHECK(!pending.run(Action::Tick).connected && pending.posts.empty());
+        pending.limitUnknown = false;
+        pending.req.options.autoReconnect = reason != 5;
+        pending.req.options.afterServer = reason != 4;
+        pending.now += 90;
+        CHECK(!pending.run(Action::Tick).connected && pending.posts.empty());
+    }
+    Fixture existing;
+    existing.req.requirePasswordCheck = true;
+    auto blocked = existing.run(Action::Login);
+    CHECK(blocked.loggedOut && !blocked.authenticated && existing.posts.empty());
+    existing.auth = false;
+    CHECK(existing.run(Action::Login).authenticated && existing.posts.size() == 1);
+    Fixture f;
+    f.online = f.auth = false;
+    f.req.options.autoConnect = true;
+    f.signIn = {200, R"({"success":false})"};
+    CHECK(f.run(Action::Tick).loginFailed && f.posts.size() == 1);
+    // A stale GUI request and an existing cookie cannot clear the rejection.
+    f.req.loggedOut = false;
+    f.now += 90;
+    CHECK(f.run(Action::Tick).loggedOut && f.posts.size() == 1);
+    f.req.loggedOut = false;
+    CHECK(f.run(Action::Refresh).loggedOut && f.posts.size() == 1);
+    CHECK(f.run(Action::Login).authenticated);
+    f.now += 90;
+    CHECK(!f.run(Action::Tick).connected && f.posts.size() == 1);
+    Fixture noRemember;
+    noRemember.auth = false;
+    noRemember.req.options.remember = false;
+    CHECK(noRemember.run(Action::Login).authenticated);
+    noRemember.auth = false;
+    noRemember.now += 90;
+    CHECK(!noRemember.run(Action::Tick).authenticated && noRemember.posts.size() == 1);
+    Fixture change;
+    change.req.newPassword = "test2";
+    for (auto body : {"", "null", "false", "1", "{}", R"({"ok":true})", R"({"success":false})",
+                      R"({"success":true,"error":"failed"})", R"({"errors":{"password":"invalid"}})"}) {
+        change.passwordChange = {200, body};
+        auto s = change.run(Action::ChangePassword);
+        CHECK(s.error && !s.passwordChanged);
+    }
+    change.passwordChange = {200, R"({"success":true})"};
+    CHECK(change.run(Action::ChangePassword).passwordChanged);
+    change.passwordChange = {204, ""};
+    CHECK(change.run(Action::ChangePassword).passwordChanged);
+}
+void testExpiryAndCountdown() {
+    // CS 5.06.004 returned OtherReason two seconds after the scheduled end.
+    for (bool keepAlive : {false, true}) {
+        Fixture expiry;
+        expiry.started = "2026-12-22T03:09:33Z";
+        expiry.ended = "2026-12-22T04:09:35Z";
+        expiry.seconds = 3600;
+        expiry.req.options.keepAlive = keepAlive;
+        expiry.req.options.autoConnect = true;
+        CHECK(expiry.run(Action::Refresh).connected);
+        expiry.now += 3602;
+        expiry.online = false;
+        expiry.stopReason = 5;
+        CHECK(!expiry.run(Action::Tick).connected && expiry.posts.empty());
+        expiry.now += 60;
+        CHECK(!expiry.run(Action::Tick).connected && expiry.posts.empty());
+    }
+    Fixture f;
+    CHECK(Core{}.due());
+    const auto s = f.run(Action::Refresh);
+    f.now += 7;
+    auto display = f.core.countdown();
+    CHECK(!f.core.due() && !display.changed && display.remaining == s.remaining - 7);
+    CHECK(display.nextRenew == s.nextRenew - 7 && display.resetSeconds == s.resetSeconds - 7);
+    f.now += 8;
+    CHECK(f.core.due() && f.core.countdown().remaining == s.remaining - 15);
+    for (int lifetime : {-1, 30, 31}) {
+        Fixture lost;
+        lost.req.options.keepAlive = false;
+        lost.seconds = lifetime;
+        CHECK(lost.run(Action::Refresh).connected);
+        lost.core.networkLost();
+        lost.now += 30;
+        lost.online = false;
+        lost.stopReason = 5;
+        CHECK(lost.core.due());
+        CHECK(lost.run(Action::Tick).connected == (lifetime > 30));
+        CHECK(lost.posts.size() == (lifetime > 30 ? 1u : 0u));
+    }
+}
+void testAuth() {
+    Fixture f;
+    f.auth = false;
+    f.signIn = {400, "Bad login"};
+    CHECK(f.run(Action::Tick).loginFailed);
+    f.now += 500;
+    CHECK(f.run(Action::Tick).loggedOut && f.posts.size() == 1);
+    f.signIn = {401, "UserMustChangePassword"};
+    CHECK(f.run(Action::Login).changeRequired && f.posts.size() == 2);
+    f.req.newPassword = "changed";
+    CHECK(f.run(Action::ChangePassword).passwordChanged);
+    f.signIn = {200, "true"};
+    CHECK(f.run(Action::Login).authenticated);
+    f.online = false;
+    f.now += 30;
+    CHECK(!f.run(Action::Tick).connected && f.posts.size() == 4);
+    f.connect = {400, R"({"detail":"User must have a hire"})"};
+    CHECK(f.run(Action::Connect).hireRequired && f.posts.size() == 5);
+}
+void testHire() {
+    CHECK(readHire({401, ""}) == HireState::Login);
+    CHECK(readHire({204, ""}) == HireState::Form);
+    CHECK(readHire({204, ""}, true) == HireState::Rejected);
+    CHECK(readHire({200, R"({"status":0})"}) == HireState::Pending);
+    CHECK(readHire({200, R"({"status":1})"}) == HireState::Accepted);
+    CHECK(readHire({400, R"({"detail":"User must have a hire"})"}) == HireState::Expired);
+    CHECK(readHire({200, "<html>"}) == HireState::Unknown);
+    CHECK(hireRequest("2026-02-29T00:00:00Z", "2026-03-01T00:00:00Z").empty());
+    CHECK(hireRequest("2026-03-01T00:00:00Z", "2026-02-01T00:00:00Z").empty());
+    CHECK(hireRequest("2026-03-01T00:00:+1Z", "2026-04-01T00:00:00Z").empty());
+    CHECK(!hireRequest("2028-02-29T00:00:00Z", "2028-03-01T00:00:00Z").empty());
+}
+void testProtection() {
+    Fixture f;
+    f.foreignAfterQuota = true;
+    f.mb = 1536;
+    CHECK(f.run(Action::Tick).error && f.posts.empty());
+    Fixture g;
+    g.online = false;
+    g.foreignAfterQuota = true;
+    CHECK(g.run(Action::Connect).error && g.posts.empty());
+    Fixture h;
+    h.online = false;
+    h.limitUnknown = true;
+    CHECK(h.run(Action::Connect).error && h.posts.empty());
+    h.limitUnknown = false;
+    h.maxDevices = -1;
+    CHECK(h.run(Action::Connect).connected && h.posts.size() == 1);
+    h.walletDenied = true;
+    auto result = h.run(Action::Wallet);
+    CHECK(result.error && result.connected && result.ownerKnown && result.quotaKnown);
+}
+void testRecovery() {
+    Fixture settings;
+    CHECK(settings.run(Action::Tick).connected);
+    settings.online = false;
+    settings.stopReason = 5;
+    settings.core.refreshSoon();
+    CHECK(!settings.run(Action::Tick).connected && settings.posts.empty());
+    Fixture f;
+    f.unavailable = true;
+    for (int delay : {5, 15, 30, 60, 120, 300, 300}) {
+        const int before = f.shipRequests;
+        CHECK(!f.run(Action::Tick).reachable && f.shipRequests == before + 1);
+        f.now += delay - 1;
+        CHECK(!f.run(Action::Tick).changed && f.shipRequests == before + 1);
+        ++f.now;
+    }
+    f.unavailable = false;
+    CHECK(f.run(Action::Tick).connected);
+    f.core.networkLost();
+    f.online = false;
+    f.stopReason = 5;
+    CHECK(f.run(Action::Tick).connected && f.posts.size() == 1);
+    f.online = false;
+    f.stopReason = 4;
+    f.now += 90;
+    CHECK(!f.run(Action::Tick).connected && f.posts.size() == 1);
+    f.req.options.afterServer = true;
+    CHECK(f.run(Action::Connect).connected);
+    f.online = false;
+    f.now += 90;
+    CHECK(f.run(Action::Tick).connected && f.posts.size() == 3);
+}
+void testRenewRetryLimit() {
+    Fixture f;
+    f.run(Action::Refresh);
+    f.seconds = 250;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        f.now += 15;
+        f.seconds -= 15;
+        f.run(Action::Tick);
+    }
+    CHECK(f.posts.size() == 4);
+    Fixture manual;
+    manual.req.options.keepAlive = false;
+    manual.seconds = 0;
+    CHECK(manual.run(Action::Renew).error && manual.posts.empty());
+}
+} // namespace
+int main() {
+    try {
+        testOwnership();
+        testSession();
+        testQuota();
+        testAuth();
+        testHire();
+        testProtection();
+        testRecovery();
+        testRenewRetryLimit();
+        testExpectedSession();
+        testLoginGuards();
+        testExpiryAndCountdown();
+        std::cout << "Offline core tests passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

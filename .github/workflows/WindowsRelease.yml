@@ -1,0 +1,98 @@
+name: Build Quota Desktop for Windows
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release for this exact commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quota-desktop-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    outputs:
+      version: ${{ steps.build.outputs.version }}
+      sha256: ${{ steps.build.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - name: Cache pinned dependency archives
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deps/nlohmann/json.hpp
+            .deps/wx.7z
+          key: windows-dependencies-${{ hashFiles('scripts/build.ps1') }}
+      - id: build
+        name: Build and test Windows x64
+        shell: pwsh
+        env:
+          QUOTA_BUILD_REVISION: ${{ github.run_number }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./scripts/build.ps1 -Revision ([int]$env:QUOTA_BUILD_REVISION) -Test -Package
+          $version = (Get-Item -LiteralPath 'dist/Quota Desktop.exe').VersionInfo.FileVersion
+          if ($version -notmatch "^\d+\.\d+\.\d+\.$($env:QUOTA_BUILD_REVISION)$") { throw "Unexpected EXE version: $version" }
+          if ((Get-Item -LiteralPath 'dist/QuotaDesktop-Windows-x64.zip').Length -le 0) { throw 'Empty release ZIP' }
+          $sha256 = (Get-FileHash -LiteralPath 'dist/QuotaDesktop-Windows-x64.zip' -Algorithm SHA256).Hash.ToLowerInvariant()
+          "version=$version" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding UTF8
+          "sha256=$sha256" | Add-Content -LiteralPath $env:GITHUB_OUTPUT -Encoding UTF8
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuotaDesktop-Windows-x64
+          path: dist/QuotaDesktop-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.publish)
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: QuotaDesktop-Windows-x64
+          path: dist
+      - name: Publish verified portable ZIP
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUOTA_VERSION: ${{ needs.build.outputs.version }}
+          QUOTA_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = 'dist/QuotaDesktop-Windows-x64.zip'
+          if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $env:QUOTA_SHA256) {
+              throw 'The release ZIP differs from the tested build'
+          }
+          $base = $env:QUOTA_VERSION -replace '\.\d+$', ''
+          $heading = [regex]::Escape("## v$base")
+          $log = Get-Content -LiteralPath 'CHANGELOG.md' -Raw -Encoding UTF8
+          $notes = [regex]::Match($log, "(?ms)^$heading[ \t]*\r?\n(?<body>.*?)(?=^## |\z)")
+          if (!$notes.Success -or !$notes.Groups['body'].Value.Trim()) { throw "Missing release notes for v$base" }
+          $notesFile = Join-Path $env:RUNNER_TEMP 'quota-release-notes.md'
+          Set-Content -LiteralPath $notesFile -Value $notes.Groups['body'].Value.Trim() -Encoding UTF8
+          & gh release create "v$env:QUOTA_VERSION" $zip --repo $env:GITHUB_REPOSITORY --target $env:GITHUB_SHA --title "Quota Desktop $env:QUOTA_VERSION" --notes-file $notesFile
+          if ($LASTEXITCODE) { throw 'GitHub Release publication failed' }

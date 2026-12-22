@@ -1,0 +1,48 @@
+#pragma once
+#include "core.h"
+#include <array>
+#include <filesystem>
+#include <string>
+#include <vector>
+
+namespace quota {
+struct LoginDraft {
+    bool active = false;
+    std::string server, username, protectedPassword;
+};
+struct Profile {
+    LoginDraft draft;
+    Automation automation;
+    SessionSettings flags;
+    int warning = 100;
+    std::string name = "Default", server = "dualog.pc", username, encrypted, trusted, network, adapter, ssid;
+    bool remember = true, keepWifi = false, paused = false, loggedOut = false;
+};
+struct WindowCenter {
+    int x = 0, y = 0;
+    bool valid = false;
+};
+struct Preferences {
+    std::vector<Profile> profiles{Profile{}};
+    int active = 0, language = 0, unit = 0, tray = 0, frequency = 1;
+    bool autoProfile = true;
+    bool compact = false, pin = false, startup = false, startHidden = false, minimizeToTray = true,
+         closeToTray = false, logFile = false, notify = true;
+    int notifications = 0x3f7;
+    std::int64_t checked = 0;
+    WindowCenter center;
+    std::array<int, 3> thresholds{25, 50, 75};
+    std::array<std::string, 4> colors{"#DB4545", "#DB8311", "#2982CE", "#008866"};
+    Profile& current() { return profiles.at(active); }
+};
+std::filesystem::path configPath();
+std::filesystem::path logPath();
+Preferences loadSettings(const std::filesystem::path& path);
+void saveSettings(const Preferences& prefs, const std::filesystem::path& path);
+void appendLog(const std::filesystem::path& path, const std::string& line);
+void clearLogs(const std::filesystem::path& path);
+struct Adapter;
+Profile copyProfile(const Profile& source, std::string name);
+int matchNetwork(const Preferences&, const std::vector<Adapter>&);
+void settingsTests();
+} // namespace quota

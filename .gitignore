@@ -1,17 +1,35 @@
-.deps/
-build/
-dist/
-.vs/
-*.user
-*.log
-*.local
-*.dmp
+# Only source code and the files required to build, test and release it.
+# Captures, local research, settings, dependency caches and build output stay local.
+/*
+!/.gitignore
+!/.clang-format
+!/CMakeLists.txt
+!/CHANGELOG.md
+!/LICENSE
+!/notices.txt
+!/README.md
 
+!/.github/
+/.github/*
+!/.github/workflows/
+/.github/workflows/*
+!/.github/workflows/WindowsRelease.yml
 
-# Local research and account-specific captures
-/research.md
-*.har
-*.apk
-settings.json
-*.pfx
-.env
+!/src/
+/src/*
+!/src/*.cpp
+!/src/*.h
+!/src/app.manifest
+!/src/app.rc
+!/src/version.rc.in
+!/src/quota.ico
+
+!/scripts/
+/scripts/*
+!/scripts/build.ps1
+!/scripts/icon.ps1
+
+!/tests/
+/tests/*
+!/tests/*.cpp
+!/tests/update_test.ps1

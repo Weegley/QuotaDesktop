@@ -1,0 +1,877 @@
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <iphlpapi.h>
+#include <setupapi.h>
+#include <devguid.h>
+#include <netcfgx.h>
+#include <objbase.h>
+#include <wincrypt.h>
+#include <winhttp.h>
+#include <windns.h>
+#include <wlanapi.h>
+#include <roapi.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Networking.Connectivity.h>
+
+#include "platform.h"
+#include <algorithm>
+#include <charconv>
+#include <map>
+#include <mutex>
+#include <set>
+#include <stdexcept>
+#include <utility>
+
+namespace quota {
+#ifdef QUOTA_TEST_NO_WLAN
+extern std::vector<std::wstring> (*testSsids)(const std::string&);
+#endif
+namespace {
+
+std::string utf8(const wchar_t* value) {
+    if (!value || !*value)
+        return {};
+    int len = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, nullptr, 0, nullptr, nullptr);
+    if (len < 2)
+        return {};
+    std::string result(len, '\0');
+    if (!WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, value, -1, result.data(), len, nullptr, nullptr))
+        return {};
+    result.pop_back();
+    return result;
+}
+
+std::string guidText(const GUID& guid) {
+    wchar_t text[40]{};
+    return StringFromGUID2(guid, text, 40) ? utf8(text) : std::string{};
+}
+
+bool adapterGuid(const std::string& id, GUID& guid) {
+    return id.size() == 38 && id.front() == '{' && id.back() == '}' &&
+           SUCCEEDED(CLSIDFromString(std::wstring(id.begin(), id.end()).c_str(), &guid)) && guidText(guid) == id;
+}
+
+std::string addressText(const SOCKADDR* address) {
+    if (!address)
+        return {};
+    const void* ip = nullptr;
+    if (address->sa_family == AF_INET) {
+        ip = &reinterpret_cast<const SOCKADDR_IN*>(address)->sin_addr;
+    } else if (address->sa_family == AF_INET6) {
+        const auto& v6 = reinterpret_cast<const SOCKADDR_IN6*>(address)->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(&v6))
+            ip = &v6.u.Byte[12];
+    }
+    char text[INET_ADDRSTRLEN]{};
+    return ip && InetNtopA(AF_INET, const_cast<void*>(ip), text, sizeof(text)) ? text : "";
+}
+
+struct Winsock {
+    WSADATA data{};
+    bool ready = WSAStartup(MAKEWORD(2, 2), &data) == 0;
+    ~Winsock() {
+        if (ready)
+            WSACleanup();
+    }
+};
+
+bool socketSupport() {
+    static Winsock winsock;
+    return winsock.ready;
+}
+
+struct Wireless {
+    HANDLE handle = nullptr;
+    bool watching = false;
+    std::mutex lock;
+    struct Pause {
+        unsigned long long generation = 0;
+        std::set<std::string> resumed;
+    };
+    std::map<std::string, Pause> pauses;
+
+    static void WINAPI notification(PWLAN_NOTIFICATION_DATA event, PVOID context) noexcept {
+        if (!event || !event->pData || event->NotificationSource != WLAN_NOTIFICATION_SOURCE_ACM ||
+            event->dwDataSize < sizeof(WLAN_CONNECTION_NOTIFICATION_DATA) ||
+            (event->NotificationCode != wlan_notification_acm_disconnected &&
+             event->NotificationCode != wlan_notification_acm_connection_complete))
+            return;
+        const auto& data = *static_cast<PWLAN_CONNECTION_NOTIFICATION_DATA>(event->pData);
+        try {
+            auto& self = *static_cast<Wireless*>(context);
+            const auto id = guidText(event->InterfaceGuid);
+            std::lock_guard guard(self.lock);
+            if (event->NotificationCode == wlan_notification_acm_disconnected) {
+                if (data.wlanReasonCode == WLAN_REASON_CODE_USER_CANCELLED) {
+                    auto& pause = self.pauses[id];
+                    ++pause.generation;
+                    pause.resumed.clear();
+                }
+                return;
+            }
+            // A successful ACM event can arrive while the profile is inactive.
+            // Never infer an SSID from a Windows profile name or a failed join.
+            auto it = self.pauses.find(id);
+            const auto& name = data.dot11Ssid;
+            if (it != self.pauses.end() && data.wlanReasonCode == WLAN_REASON_CODE_SUCCESS && name.uSSIDLength &&
+                name.uSSIDLength <= DOT11_SSID_MAX_LENGTH) {
+                std::string ssid(reinterpret_cast<const char*>(name.ucSSID), name.uSSIDLength);
+                if (ssid.find('\0') == std::string::npos &&
+                    MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, ssid.data(), int(ssid.size()), nullptr, 0))
+                    it->second.resumed.insert(std::move(ssid));
+            }
+        } catch (...) { /* No exceptions may escape into wlanapi. */
+        }
+    }
+
+    Wireless() {
+#ifndef QUOTA_TEST_NO_WLAN
+        DWORD version = 0;
+        if (WlanOpenHandle(2, nullptr, &version, &handle) != ERROR_SUCCESS) {
+            handle = nullptr;
+            return;
+        }
+        // ACM reports user disconnects without requesting location-sensitive MSM notifications.
+        DWORD sources = WLAN_NOTIFICATION_SOURCE_ACM;
+        watching =
+            WlanRegisterNotification(handle, sources, TRUE, notification, this, nullptr, nullptr) == ERROR_SUCCESS;
+#endif
+    }
+    ~Wireless() {
+        if (handle)
+            WlanCloseHandle(handle, nullptr);
+    }
+};
+
+Wireless& wireless() {
+    static Wireless state;
+    return state;
+}
+
+struct FreeWireless {
+    void operator()(void* p) const { WlanFreeMemory(p); }
+};
+template <class T> using WlanPtr = std::unique_ptr<T, FreeWireless>;
+
+template <class T> WlanPtr<T> queryWifi(const GUID& id, WLAN_INTF_OPCODE code) {
+    DWORD size = 0;
+    void* data = nullptr;
+    auto client = wireless().handle;
+    if (!client || WlanQueryInterface(client, &id, code, nullptr, &size, &data, nullptr) != ERROR_SUCCESS)
+        return {};
+    WlanPtr<T> result(static_cast<T*>(data));
+    if (size < sizeof(T))
+        return {};
+    return result;
+}
+
+// Query the WLAN details of this adapter, including local-only networks.
+// ProfileName and NLM display names may be aliases, and the Internet profile
+// can belong to a completely different interface.
+std::vector<std::wstring> currentSsids(const GUID& id) {
+#ifdef QUOTA_TEST_NO_WLAN
+    if (testSsids)
+        return testSsids(guidText(id));
+#endif
+    using namespace winrt::Windows::Networking::Connectivity;
+    HRESULT hr = RoInitialize(RO_INIT_MULTITHREADED);
+    if (hr == RPC_E_CHANGED_MODE)
+        hr = RoInitialize(RO_INIT_SINGLETHREADED); // wx GUI thread
+    if (FAILED(hr))
+        return {};
+    struct Apartment {
+        ~Apartment() { RoUninitialize(); }
+    } apartment;
+    std::vector<std::wstring> names;
+    try {
+        for (const auto& profile : NetworkInformation::GetConnectionProfiles()) {
+            if (!profile.IsWlanConnectionProfile())
+                continue;
+            const auto adapter = profile.NetworkAdapter();
+            if (!adapter || adapter.NetworkAdapterId() != winrt::guid{id} ||
+                profile.GetNetworkConnectivityLevel() == NetworkConnectivityLevel::None)
+                continue;
+            const auto details = profile.WlanConnectionProfileDetails();
+            if (!details)
+                return {};
+            const auto ssid = details.GetConnectedSsid();
+            names.emplace_back(ssid.c_str(), ssid.size());
+        }
+    } catch (const winrt::hresult_error&) {
+        return {};
+    }
+    return names;
+}
+
+std::string connectedSsid(const GUID& id) {
+    const auto names = currentSsids(id);
+    if (names.size() != 1 || names.front().empty() || names.front().size() > DOT11_SSID_MAX_LENGTH ||
+        names.front().find(L'\0') != std::wstring::npos)
+        return {};
+    // Compare UTF-8 bytes exactly as in saved profiles. Reject invalid UTF-16,
+    // embedded NULs and names that cannot be represented by a 32-byte SSID.
+    const auto& name = names.front();
+    char bytes[DOT11_SSID_MAX_LENGTH];
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), int(name.size()), bytes,
+                                   sizeof(bytes), nullptr, nullptr);
+    return std::string(bytes, size);
+}
+
+// A Wi-Fi miniport may expose several logical interfaces, even with the
+// HardwareInterface bit set. Use the primary instance ID of each present NIC.
+std::set<std::string> physicalAdapterIds() {
+    std::set<std::string> ids;
+    auto devices = SetupDiGetClassDevsW(&GUID_DEVCLASS_NET, nullptr, nullptr, DIGCF_PRESENT);
+    if (devices == INVALID_HANDLE_VALUE)
+        return ids;
+    struct ListGuard {
+        HDEVINFO list;
+        ~ListGuard() { SetupDiDestroyDeviceInfoList(list); }
+    } guard{devices};
+
+    SP_DEVINFO_DATA device{};
+    device.cbSize = sizeof(device);
+    for (DWORD i = 0; SetupDiEnumDeviceInfo(devices, i, &device); ++i) {
+        HKEY key = SetupDiOpenDevRegKey(devices, &device, DICS_FLAG_GLOBAL, 0, DIREG_DRV, KEY_QUERY_VALUE);
+        if (key == INVALID_HANDLE_VALUE)
+            continue;
+        DWORD flags = 0, bytes = sizeof(flags);
+        wchar_t instance[40]{};
+        bool physical = RegGetValueW(key, nullptr, L"Characteristics", RRF_RT_REG_DWORD, nullptr, &flags,
+                                     &bytes) == ERROR_SUCCESS &&
+                        physicalDriver(flags);
+        bytes = sizeof(instance);
+        bool hasId = physical && RegGetValueW(key, nullptr, L"NetCfgInstanceId", RRF_RT_REG_SZ, nullptr, instance,
+                                              &bytes) == ERROR_SUCCESS;
+        RegCloseKey(key);
+        GUID guid{};
+        if (hasId && SUCCEEDED(CLSIDFromString(instance, &guid)))
+            ids.insert(guidText(guid));
+    }
+    return ids;
+}
+
+} // namespace
+
+bool physicalDriver(unsigned flags) {
+    return (flags & NCF_PHYSICAL) && !(flags & (NCF_VIRTUAL | NCF_SOFTWARE_ENUMERATED | NCF_HIDDEN));
+}
+
+// Only filter the chooser. Do not change Windows routes or override a saved binding.
+bool hiddenAdapter(unsigned type, const std::string& name, const std::string& description) {
+    if (type == IF_TYPE_SOFTWARE_LOOPBACK || type == IF_TYPE_TUNNEL || type == IF_TYPE_PPP)
+        return true;
+    auto text = name + " " + description;
+    for (char& c : text)
+        if (c >= 'A' && c <= 'Z')
+            c = char(c - 'A' + 'a');
+    for (const auto marker :
+         {"vmware", "vmnet", "vpn", "wiresock", "wireguard", "wintun", "tap-windows", "tap-win32", "tailscale",
+          "zerotier", "anyconnect", "globalprotect", "forticlient", "cisco secure client", "cloudflare warp"})
+        if (text.find(marker) != std::string::npos)
+            return true;
+    return false;
+}
+
+std::vector<Adapter> adapters(AdapterQuery query) {
+    if (!socketSupport())
+        return {};
+    ULONG size = 16384;
+    std::vector<BYTE> buffer;
+    PIP_ADAPTER_ADDRESSES first = nullptr;
+    ULONG status = ERROR_BUFFER_OVERFLOW;
+    for (int i = 0; i < 3 && status == ERROR_BUFFER_OVERFLOW; ++i) {
+        buffer.resize(size);
+        first = reinterpret_cast<PIP_ADAPTER_ADDRESSES>(buffer.data());
+        status = GetAdaptersAddresses(AF_INET,
+                                      GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+                                      nullptr, first, &size);
+    }
+    if (status != NO_ERROR)
+        return {};
+    const auto physical = physicalAdapterIds();
+    std::vector<Adapter> items;
+    for (auto* addr = first; addr; addr = addr->Next) {
+        if (!addr->IfIndex || hiddenAdapter(addr->IfType, utf8(addr->FriendlyName), utf8(addr->Description)))
+            continue;
+        GUID guid{};
+        if (ConvertInterfaceLuidToGuid(&addr->Luid, &guid) != NO_ERROR)
+            continue;
+        Adapter item;
+        item.id = guidText(guid);
+        if (!physical.contains(item.id))
+            continue;
+        item.name = utf8(addr->FriendlyName);
+        item.wifi = addr->IfType == IF_TYPE_IEEE80211;
+        item.ethernet = addr->IfType == IF_TYPE_ETHERNET_CSMACD;
+        if (query == AdapterQuery::PhysicalWithSsid && item.wifi && addr->OperStatus == IfOperStatusUp)
+            item.ssid = connectedSsid(guid);
+        if (addr->OperStatus == IfOperStatusUp) {
+            for (auto* u = addr->FirstUnicastAddress; u; u = u->Next) {
+                if (u->DadState != IpDadStatePreferred)
+                    continue;
+                item.ip = addressText(u->Address.lpSockaddr);
+                if (!item.ip.empty())
+                    break;
+            }
+        }
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+#ifdef QUOTA_TEST_NO_WLAN
+void testWifiEvent(WLAN_NOTIFICATION_DATA& event) {
+    Wireless::notification(&event, &wireless());
+}
+#endif
+
+void resumeWifi(const std::string& adapterId, const std::string& ssid) {
+    auto& state = wireless();
+    std::lock_guard guard(state.lock);
+    if (auto it = state.pauses.find(adapterId); it != state.pauses.end() && !ssid.empty())
+        it->second.resumed.insert(ssid);
+}
+
+bool wifiPaused(const std::string& adapterId, const std::string& ssid) {
+    auto& state = wireless();
+    std::lock_guard guard(state.lock);
+    auto it = state.pauses.find(adapterId);
+    return it != state.pauses.end() && !it->second.resumed.contains(ssid);
+}
+
+bool resumeConnectedWifi(const std::string& adapterId, const std::string& ssid,
+                         const std::atomic_bool& cancelled) {
+    if (cancelled || ssid.empty() || adapterId.empty())
+        return false;
+    auto& state = wireless();
+    unsigned long long generation;
+    {
+        std::lock_guard guard(state.lock);
+        auto it = state.pauses.find(adapterId);
+        if (it == state.pauses.end() || it->second.resumed.contains(ssid))
+            return false;
+        generation = it->second.generation;
+    }
+
+    // ACM can omit SSID data. Verify the current connection without a scan,
+    // and never clear a newer manual disconnect that arrived during the read.
+    GUID id{};
+    if (!adapterGuid(adapterId, id) || connectedSsid(id) != ssid)
+        return false;
+#ifndef QUOTA_TEST_NO_WLAN
+    // The connectivity profile may lag behind a just-received disconnect.
+    auto link = queryWifi<WLAN_INTERFACE_STATE>(id, wlan_intf_opcode_interface_state);
+    if (!link || *link != wlan_interface_state_connected)
+        return false;
+#endif
+    std::lock_guard guard(state.lock);
+    auto it = state.pauses.find(adapterId);
+    return !cancelled && it != state.pauses.end() && it->second.generation == generation &&
+           it->second.resumed.insert(ssid).second;
+}
+
+bool reconnectWifi(const std::string& adapterId, const std::string& ssid, const std::atomic_bool& cancelled) {
+    GUID id{};
+    if (ssid.empty() || !adapterGuid(adapterId, id) || !wireless().watching)
+        return false;
+    auto disconnected = [&] {
+        auto state = queryWifi<WLAN_INTERFACE_STATE>(id, wlan_intf_opcode_interface_state);
+        return state && *state == wlan_interface_state_disconnected && !wifiPaused(adapterId, ssid);
+    };
+    if (!disconnected())
+        return false;
+
+    // Ask Windows to use one unambiguous saved profile. Looking for nearby
+    // networks requires location access and doesn't guarantee availability.
+    const auto profile = wifiReconnectProfile(adapterId, ssid);
+    if (profile.empty())
+        return false;
+    auto autoconfig = queryWifi<BOOL>(id, wlan_intf_opcode_autoconf_enabled);
+    auto radio = queryWifi<WLAN_RADIO_STATE>(id, wlan_intf_opcode_radio_state);
+    if (!autoconfig || !*autoconfig || !radio || radio->dwNumberOfPhys > WLAN_MAX_PHY_INDEX)
+        return false;
+    const auto* phys = radio->PhyRadioState;
+    if (std::none_of(phys, phys + radio->dwNumberOfPhys, [](const auto& phy) {
+            return phy.dot11SoftwareRadioState == dot11_radio_state_on &&
+                   phy.dot11HardwareRadioState == dot11_radio_state_on;
+        }))
+        return false;
+
+    WLAN_CONNECTION_PARAMETERS params{};
+    params.wlanConnectionMode = wlan_connection_mode_profile;
+    params.strProfile = profile.c_str();
+    params.dot11BssType = dot11_BSS_type_infrastructure;
+    // Profile reads can take time. Never replace an active or pending connection.
+    return disconnected() && !cancelled.load() &&
+           WlanConnect(wireless().handle, &id, &params, nullptr) == ERROR_SUCCESS;
+}
+
+namespace {
+
+struct DpapiOutput {
+    DATA_BLOB blob{};
+    ~DpapiOutput() {
+        if (blob.pbData) {
+            SecureZeroMemory(blob.pbData, blob.cbData);
+            LocalFree(blob.pbData);
+        }
+    }
+};
+
+} // namespace
+
+std::string protect(const std::string& plain) {
+    if (plain.empty())
+        return {};
+    if (plain.size() > 65536)
+        throw std::runtime_error("Password too long");
+    DATA_BLOB input{DWORD(plain.size()), reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+    DpapiOutput output;
+    if (!CryptProtectData(&input, L"Quota Desktop", nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN,
+                          &output.blob))
+        throw std::runtime_error("DPAPI encryption failed");
+    constexpr DWORD flags = CRYPT_STRING_BASE64 | CRYPT_STRING_NOCRLF;
+    DWORD length = 0;
+    if (!CryptBinaryToStringA(output.blob.pbData, output.blob.cbData, flags, nullptr, &length))
+        throw std::runtime_error("Password encoding failed");
+    std::string result(length, '\0');
+    if (!CryptBinaryToStringA(output.blob.pbData, output.blob.cbData, flags, result.data(), &length))
+        throw std::runtime_error("Password encoding failed");
+    result.resize(length);
+    return result;
+}
+
+std::string unprotect(const std::string& encoded) {
+    if (encoded.empty())
+        return {};
+    if (encoded.size() > 131072)
+        throw std::runtime_error("Invalid password data");
+    std::vector<BYTE> bytes(encoded.size());
+    DWORD count = DWORD(bytes.size());
+    if (!CryptStringToBinaryA(encoded.data(), DWORD(encoded.size()), CRYPT_STRING_BASE64, bytes.data(), &count,
+                              nullptr, nullptr))
+        throw std::runtime_error("Invalid password data");
+    DATA_BLOB input{count, bytes.data()};
+    DpapiOutput output;
+    if (!CryptUnprotectData(&input, nullptr, nullptr, nullptr, nullptr, CRYPTPROTECT_UI_FORBIDDEN, &output.blob))
+        throw std::runtime_error("DPAPI decryption failed");
+    return {reinterpret_cast<const char*>(output.blob.pbData), output.blob.cbData};
+}
+
+bool setStartup(bool enabled) {
+    constexpr wchar_t path[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    constexpr wchar_t name[] = L"QuotaDesktop";
+    if (!enabled) {
+        auto result = RegDeleteKeyValueW(HKEY_CURRENT_USER, path, name);
+        return result == ERROR_SUCCESS || result == ERROR_FILE_NOT_FOUND || result == ERROR_PATH_NOT_FOUND;
+    }
+    std::wstring file(32768, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, file.data(), DWORD(file.size()));
+    if (n == 0 || n >= file.size())
+        return false;
+    file.resize(n);
+    std::wstring command = L"\"" + file + L"\"";
+    if (command.size() > 260)
+        return false;
+    return RegSetKeyValueW(HKEY_CURRENT_USER, path, name, REG_SZ, command.c_str(),
+                           DWORD((command.size() + 1) * sizeof(wchar_t))) == ERROR_SUCCESS;
+}
+
+namespace {
+
+struct Origin {
+    std::wstring host;
+    INTERNET_PORT port = 80;
+    bool tls = false;
+
+    // Parse exactly a server origin. Never accept userinfo, paths, query strings
+    // or URL escapes in profile settings.
+    bool parse(std::string value) {
+        if (value.starts_with("https://")) {
+            tls = true;
+            port = 443;
+            value.erase(0, 8);
+        } else if (value.starts_with("http://"))
+            value.erase(0, 7);
+        if (value.ends_with('/'))
+            value.pop_back();
+        if (auto colon = value.find(':'); colon != std::string::npos) {
+            unsigned int number = 0;
+            auto* end = value.data() + value.size();
+            auto result = std::from_chars(value.data() + colon + 1, end, number);
+            if (result.ec != std::errc{} || result.ptr != end || !number || number > 65535)
+                return false;
+            port = INTERNET_PORT(number);
+            value.erase(colon);
+        }
+        if (value.empty() || value.size() > 253 || value.starts_with('.') || value.ends_with('.') ||
+            value.find("..") != std::string::npos ||
+            value.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
+                std::string::npos)
+            return false;
+        host.assign(value.begin(), value.end());
+        return true;
+    }
+};
+
+struct Interface {
+    NET_IFINDEX index = 0;
+    std::string adapter, ssid, network;
+    bool wifi = false;
+
+    bool identify(const NET_LUID& luid, const std::string& wantedAdapter, const std::string& wantedSsid) {
+        MIB_IF_ROW2 iface{};
+        iface.InterfaceLuid = luid;
+        if (GetIfEntry2(&iface) != NO_ERROR || !iface.InterfaceIndex || iface.OperStatus != IfOperStatusUp)
+            return false;
+        index = iface.InterfaceIndex;
+        adapter = guidText(iface.InterfaceGuid);
+        if (adapter.empty() || (!wantedAdapter.empty() && adapter != wantedAdapter))
+            return false;
+#ifdef QUOTA_TEST_NO_WLAN
+        // Exercise the wireless path using only the test server on 127.0.0.1.
+        wifi = true;
+#else
+        wifi = luid.Info.IfType == IF_TYPE_IEEE80211;
+#endif
+        if (wifi && !wantedSsid.empty())
+            ssid = connectedSsid(iface.InterfaceGuid);
+        // IP Helper provides a network identifier without a Wi-Fi scan.
+        // A missing identifier on unbound Wi-Fi forbids unattended login.
+        if (!IsEqualGUID(iface.NetworkGuid, GUID_NULL))
+            network = guidText(iface.NetworkGuid);
+        return ssid == wantedSsid;
+    }
+
+    bool select(const std::string& id, const std::string& wantedSsid) {
+        GUID guid{};
+        NET_LUID luid{};
+        return adapterGuid(id, guid) && ConvertInterfaceGuidToLuid(&guid, &luid) == NO_ERROR &&
+               identify(luid, id, wantedSsid);
+    }
+
+    bool operator==(const Interface&) const = default;
+};
+
+struct Route : Interface {
+    SOCKADDR_INET target{};
+    std::string local, remote;
+
+    bool lookup(const std::string& wantedAdapter, const std::string& wantedSsid, NET_IFINDEX selected) {
+        MIB_IPFORWARD_ROW2 row{};
+        SOCKADDR_INET source{};
+        // Only automatic mode asks Windows for its preferred interface.
+        if (wantedAdapter.empty() &&
+            GetBestInterfaceEx(reinterpret_cast<SOCKADDR*>(&target), &selected) != NO_ERROR)
+            return false;
+        if (!selected || GetBestRoute2(nullptr, selected, nullptr, &target, 0, &row, &source) != NO_ERROR ||
+            row.InterfaceIndex != selected || !identify(row.InterfaceLuid, wantedAdapter, wantedSsid) ||
+            index != selected)
+            return false;
+        local = addressText(reinterpret_cast<const SOCKADDR*>(&source));
+        remote = addressText(reinterpret_cast<const SOCKADDR*>(&target));
+        return !local.empty() && local != "0.0.0.0" && !remote.empty() && remote != "0.0.0.0";
+    }
+
+    bool matches(const Route& other) const {
+        return Interface::operator==(other) && local == other.local && remote == other.remote;
+    }
+};
+
+// A cancelled DNS request may still complete after the client is destroyed.
+// The completion callback owns a reference to all the data Windows may access.
+struct DnsLookup {
+    std::wstring host;
+    DNS_QUERY_REQUEST request{};
+    DNS_QUERY_RESULT result{};
+    DNS_QUERY_CANCEL cancel{};
+    HANDLE done = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+
+    ~DnsLookup() {
+        if (result.pQueryRecords)
+            DnsRecordListFree(result.pQueryRecords, DnsFreeRecordList);
+        if (done)
+            CloseHandle(done);
+    }
+
+    static void WINAPI complete(void* context, DNS_QUERY_RESULT*) noexcept {
+        std::unique_ptr<std::shared_ptr<DnsLookup>> owner(static_cast<std::shared_ptr<DnsLookup>*>(context));
+        SetEvent((*owner)->done);
+    }
+};
+
+std::vector<IN_ADDR> resolve(const std::wstring& host, NET_IFINDEX selected) {
+    std::vector<IN_ADDR> ips;
+    if (!selected) {
+        ADDRINFOW hints{};
+        hints.ai_family = AF_INET;
+        hints.ai_socktype = SOCK_STREAM;
+        hints.ai_protocol = IPPROTO_TCP;
+        PADDRINFOW raw = nullptr;
+        if (GetAddrInfoW(host.c_str(), nullptr, &hints, &raw) != 0)
+            return {};
+        std::unique_ptr<ADDRINFOW, decltype(&FreeAddrInfoW)> addresses(raw, &FreeAddrInfoW);
+        for (auto* addr = addresses.get(); addr; addr = addr->ai_next)
+            if (addr->ai_family == AF_INET && addr->ai_addrlen >= sizeof(SOCKADDR_IN))
+                ips.push_back(reinterpret_cast<const SOCKADDR_IN*>(addr->ai_addr)->sin_addr);
+        return ips;
+    }
+
+    IN_ADDR ip{};
+    if (InetPtonW(AF_INET, host.c_str(), &ip) == 1)
+        return {ip};
+    if (_wcsicmp(host.c_str(), L"localhost") == 0) {
+        ip.s_addr = htonl(INADDR_LOOPBACK);
+        return {ip};
+    }
+
+    auto lookup = std::make_shared<DnsLookup>();
+    if (!lookup->done)
+        return {};
+    lookup->host = host;
+    auto& query = lookup->request;
+    query.Version = DNS_QUERY_REQUEST_VERSION1;
+    query.QueryName = lookup->host.c_str();
+    query.QueryType = DNS_TYPE_A;
+    query.InterfaceIndex = selected;
+    // Avoid another network's cached answer, suffixes and NetBIOS/LLMNR fallback.
+    query.QueryOptions =
+        DNS_QUERY_BYPASS_CACHE | DNS_QUERY_TREAT_AS_FQDN | DNS_QUERY_NO_NETBT | DNS_QUERY_NO_MULTICAST;
+    query.pQueryCompletionCallback = DnsLookup::complete;
+    lookup->result.Version = DNS_QUERY_RESULTS_VERSION1;
+    auto* owner = new std::shared_ptr<DnsLookup>(lookup);
+    query.pQueryContext = owner;
+    auto status = DnsQueryEx(&query, &lookup->result, &lookup->cancel);
+    if (status == DNS_REQUEST_PENDING) {
+        if (WaitForSingleObject(lookup->done, 4000) != WAIT_OBJECT_0) {
+            DnsCancelQuery(&lookup->cancel);
+            return {};
+        }
+    } else {
+        delete owner; // Synchronous completion has no callback.
+        if (status != ERROR_SUCCESS)
+            return {};
+    }
+    if (lookup->result.QueryStatus != ERROR_SUCCESS)
+        return {};
+    for (auto* record = lookup->result.pQueryRecords; record; record = record->pNext) {
+        if (record->wType == DNS_TYPE_A && record->Flags.S.Section == DnsSectionAnswer) {
+            ip.s_addr = record->Data.A.IpAddress;
+            ips.push_back(ip);
+        }
+    }
+    return ips;
+}
+
+struct CloseHttp {
+    void operator()(HINTERNET h) const { WinHttpCloseHandle(h); }
+};
+using HttpHandle = std::unique_ptr<void, CloseHttp>;
+
+bool checkEndpoint(HINTERNET request, const Route& route) {
+    WINHTTP_CONNECTION_INFO info{};
+    DWORD size = sizeof(info);
+    info.cbSize = size;
+    return WinHttpQueryOption(request, WINHTTP_OPTION_CONNECTION_INFO, &info, &size) &&
+           route.local == addressText(reinterpret_cast<SOCKADDR*>(&info.LocalAddress)) &&
+           route.remote == addressText(reinterpret_cast<SOCKADDR*>(&info.RemoteAddress));
+}
+
+} // namespace
+
+struct Client::Impl {
+    Origin origin;
+    std::string adapter, ssid, lastError;
+    Route route;
+    HttpHandle session, connection;
+
+    bool fail(std::string error) {
+        lastError = std::move(error);
+        route = {};
+        connection.reset();
+        session.reset();
+        return false;
+    }
+
+    bool routeValid() const {
+        Route current;
+        current.target = route.target;
+        return !route.local.empty() && current.lookup(adapter, ssid, route.index) && current.matches(route);
+    }
+
+    bool open() {
+        if (connection)
+            return true;
+        session.reset(WinHttpOpen(L"Quota Desktop", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0));
+        DWORD attempts = 1;
+        if (!session || !WinHttpSetTimeouts(session.get(), 4000, 5000, 7000, 8000) ||
+            !WinHttpSetOption(session.get(), WINHTTP_OPTION_CONNECT_RETRIES, &attempts, sizeof(attempts)))
+            return fail("WinHTTP initialization failed");
+        // WinHTTP takes a host-order interface index on a fresh session. Set
+        // it before creating any connection, including for HTTPS and retries.
+        if (!adapter.empty() &&
+            (!route.index || !WinHttpSetOption(session.get(), WINHTTP_OPTION_NETWORK_INTERFACE_AFFINITY,
+                                               &route.index, sizeof(route.index))))
+            return fail("Cannot bind WinHTTP to selected adapter");
+        connection.reset(WinHttpConnect(session.get(), origin.host.c_str(), origin.port, 0));
+        return connection || fail("WinHTTP connection failed");
+    }
+};
+
+Client::Client(std::string server, std::string adapterId, std::string ssid) : impl(std::make_unique<Impl>()) {
+    impl->origin.parse(std::move(server));
+    impl->adapter = std::move(adapterId);
+    impl->ssid = std::move(ssid);
+}
+Client::~Client() = default;
+Client::Client(Client&&) noexcept = default;
+Client& Client::operator=(Client&&) noexcept = default;
+
+std::string Client::localIp() const {
+    return impl->route.local;
+}
+std::string Client::serverIp() const {
+    return impl->route.remote;
+}
+bool Client::identified() const {
+    return !impl->route.wifi || !impl->route.ssid.empty() || !impl->route.network.empty();
+}
+std::string Client::networkId() const {
+    auto& r = impl->route;
+    return r.adapter + "|" + r.remote + "|" + r.network + "|" + r.ssid;
+}
+std::string Client::error() const {
+    return impl->lastError;
+}
+void Client::clearCookies() {
+    impl->connection.reset();
+    impl->session.reset();
+}
+
+ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian) {
+    Client http(server, adapter);
+    ProbeResult out;
+    if (!http.prepare()) {
+        out.result.error = true;
+        out.result.message = http.error();
+        return out;
+    }
+    out.local = http.localIp();
+    out.remote = http.serverIp();
+    Request request;
+    request.action = Action::Probe;
+    request.russian = russian;
+    out.result = Core().run(request, [&](const auto& method, const auto& path, const auto& body) {
+        if (method != "GET" || path != "/api/v1/Ship" || !body.empty())
+            return Response{};
+        return http.request(method, path);
+    });
+    return out;
+}
+
+bool Client::prepare() {
+    auto& s = *impl;
+    if (s.origin.host.empty())
+        return s.fail("Invalid server address");
+    if (!socketSupport())
+        return s.fail("Windows network unavailable");
+    Interface selected;
+    if (!s.adapter.empty() && !selected.select(s.adapter, s.ssid)) {
+        if (!selected.wifi || s.ssid.empty())
+            return s.fail("Selected network adapter unavailable");
+        return s.fail(selected.ssid.empty() ? "Cannot verify the current Wi-Fi SSID"
+                                            : "Connected to a different Wi-Fi network");
+    }
+    auto addresses = resolve(s.origin.host, selected.index);
+    if (addresses.empty())
+        return s.fail("Cannot resolve server address");
+    for (const auto& address : addresses) {
+        Route fresh;
+        fresh.target.Ipv4.sin_family = AF_INET;
+        fresh.target.Ipv4.sin_addr = address;
+        if (!fresh.lookup(s.adapter, s.ssid, selected.index) || (selected.index && !(selected == fresh)))
+            continue;
+        if (!fresh.matches(s.route))
+            clearCookies();
+        s.route = std::move(fresh);
+        s.lastError.clear();
+        return true;
+    }
+    return s.fail("No matching route to server on selected network");
+}
+
+Response Client::request(const std::string& method, const std::string& path, const std::string& body) {
+    auto& s = *impl;
+    if (s.route.local.empty())
+        return {};
+    if ((method != "GET" && method != "POST") || !path.starts_with("/api/v1/") ||
+        path.find("..") != std::string::npos || path.find("//") != std::string::npos ||
+        path.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789./?=&_-") !=
+            std::string::npos ||
+        path.size() > 4096 || body.size() > 1024 * 1024) {
+        s.lastError = "Invalid API request";
+        return {};
+    }
+    if (!s.open())
+        return {};
+    const std::wstring resource(path.begin(), path.end());
+    HttpHandle request(WinHttpOpenRequest(s.connection.get(), method == "GET" ? L"GET" : L"POST", resource.c_str(),
+                                          nullptr, nullptr, nullptr, s.origin.tls ? WINHTTP_FLAG_SECURE : 0));
+    auto failed = [&](std::string error) {
+        request.reset();
+        s.fail(std::move(error));
+        return Response{};
+    };
+    auto httpError = [&]() {
+        DWORD error = GetLastError();
+        return failed("WinHTTP error " + std::to_string(error));
+    };
+    if (!request)
+        return httpError();
+    DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+    if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
+        return httpError();
+
+    // Pin DNS resolution without changing the Host header, TLS SNI or certificate
+    // checks. A fresh WinHTTP session also means a fresh, private cookie jar.
+    std::wstring ip(s.route.remote.begin(), s.route.remote.end());
+    if (ip != s.origin.host && !WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, ip.data(),
+                                                 DWORD(ip.size() * sizeof(wchar_t))))
+        return httpError();
+    if (!s.routeValid())
+        return failed("Network changed before request");
+    const wchar_t* headers = L"Accept: application/json\r\nContent-Type: application/json; charset=utf-8\r\n";
+    auto size = DWORD(body.size());
+    if (!WinHttpSendRequest(request.get(), headers, DWORD(-1), size ? const_cast<char*>(body.data()) : nullptr,
+                            size, size, 0) ||
+        !WinHttpReceiveResponse(request.get(), nullptr))
+        return httpError();
+    if (!checkEndpoint(request.get(), s.route) || !s.routeValid())
+        return failed("Connection does not match the selected network");
+    DWORD status = 0;
+    DWORD length = sizeof(status);
+    if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
+                             &status, &length, nullptr))
+        return httpError();
+    Response response{int(status), {}};
+    char buffer[8192];
+    for (;;) {
+        DWORD read = 0;
+        if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &read))
+            return httpError();
+        if (!read)
+            break;
+        if (response.body.size() + read > 2 * 1024 * 1024)
+            return failed("API response too large");
+        response.body.append(buffer, read);
+    }
+    s.lastError.clear();
+    return response;
+}
+
+} // namespace quota
