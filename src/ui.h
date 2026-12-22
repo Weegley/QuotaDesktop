@@ -109,6 +109,10 @@ class Frame : public wxFrame {
     wxRect placedRect;
     std::unique_ptr<Tray> tray;
     wxIcon icon;
+    HWND helpButton = nullptr;
+    bool helpOpen = false;
+    void positionHelp();
+    void helpMenu();
     wxString lastTip, updated, probeInfo;
     std::shared_ptr<Session> session;
     std::future<Result> job;

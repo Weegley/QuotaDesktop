@@ -1,4 +1,6 @@
 #include "ui.h"
+#include <dwmapi.h>
+#undef small // rpcndr.h defines this as a type alias.
 #include <wx/dcmemory.h>
 #include <wx/dcbuffer.h>
 namespace quota {
@@ -416,7 +418,64 @@ void Frame::restore() {
     Raise();
     SetForegroundWindow(HWND(GetHandle()));
 }
+void Frame::positionHelp() {
+    if (!helpButton || closing)
+        return;
+    const auto frame = HWND(GetHandle());
+    if (!::IsWindowVisible(frame) || ::IsIconic(frame) || !::IsWindowEnabled(frame)) {
+        ::ShowWindow(helpButton, SW_HIDE);
+        return;
+    }
+    RECT bounds{}, strip{};
+    ::GetWindowRect(frame, &bounds);
+    POINT client{};
+    ::ClientToScreen(frame, &client);
+    int right = client.x + GetClientSize().x - FromDIP(138);
+    if (SUCCEEDED(DwmGetWindowAttribute(frame, DWMWA_CAPTION_BUTTON_BOUNDS, &strip, sizeof(strip))) &&
+        strip.left > 0 && strip.right > strip.left)
+        right = bounds.left + strip.left;
+    const int side = FromDIP(18);
+    RECT current{};
+    ::GetWindowRect(helpButton, &current);
+    if (current.right - current.left != side) {
+        auto shape = CreateEllipticRgn(0, 0, side + 1, side + 1);
+        if (!::SetWindowRgn(helpButton, shape, FALSE))
+            DeleteObject(shape);
+    }
+    const int x = right - FromDIP(23) - side / 2;
+    const int y = client.y - FromDIP(15) - side / 2;
+    ::SetWindowPos(helpButton, nullptr, x, y, side, side, SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW);
+}
 WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
+    if (m == WM_DRAWITEM && helpButton && l) {
+        auto draw = reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        if (draw->hwndItem == helpButton) {
+            auto dc = draw->hDC;
+            auto rect = draw->rcItem;
+            const auto saved = SaveDC(dc);
+            SetDCBrushColor(dc, (draw->itemState & ODS_SELECTED) ? RGB(0, 97, 83) : RGB(18, 75, 99));
+            FillRect(dc, &rect, HBRUSH(GetStockObject(DC_BRUSH)));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, RGB(255, 255, 255));
+            auto font = GetFont().Bold();
+            SelectObject(dc, font.GetResourceHandle());
+            DrawTextW(dc, L"?", 1, &rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            RestoreDC(dc, saved);
+            return TRUE;
+        }
+    }
+    if (m == WM_COMMAND && helpButton && HWND(l) == helpButton && HIWORD(w) == BN_CLICKED) {
+        CallAfter([this] { helpMenu(); });
+        return 0;
+    }
+    if (m == WM_WINDOWPOSCHANGED || m == WM_DPICHANGED || m == WM_ENABLE || m == WM_SHOWWINDOW) {
+        const auto result = wxFrame::MSWWindowProc(m, w, l);
+        if (m == WM_SHOWWINDOW && !w && helpButton)
+            ::ShowWindow(helpButton, SW_HIDE);
+        else
+            positionHelp();
+        return result;
+    }
     if (m == WM_SYSCOMMAND && (w & 0xfff0) == SC_MINIMIZE && root && !closing) {
         capture();
         save();

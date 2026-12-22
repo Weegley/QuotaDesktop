@@ -81,6 +81,13 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     icon.CreateFromHICON(
         (WXHICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON, 32, 32, 0));
     SetIcon(icon);
+    // WS_EX_CONTEXTHELP would remove the native Minimize button. Keep the
+    // caption intact and own this non-activating tool window with the frame.
+    helpButton = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, L"BUTTON", L"?", WS_POPUP | BS_OWNERDRAW,
+                                 0, 0, 0, 0, HWND(GetHandle()), nullptr, GetModuleHandleW(nullptr), nullptr);
+    wxAcceleratorEntry helpKey(wxACCEL_NORMAL, WXK_F1, wxID_HELP);
+    SetAcceleratorTable(wxAcceleratorTable(1, &helpKey));
+    Bind(wxEVT_MENU, [this](wxCommandEvent&) { helpMenu(); }, wxID_HELP);
     if (prefs.pin)
         ToggleWindowStyle(wxSTAY_ON_TOP);
     if (!testing)
@@ -157,6 +164,8 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
+    if (helpButton)
+        ::ShowWindow(helpButton, SW_HIDE);
     cancelSession();
     capture();
     save();

@@ -1,3 +1,15 @@
+## v1.0.17
+
+### What's new
+
+- Open the ? menu in the title bar or press F1 for About, update checks, the project website, GitHub, documentation and release history.
+- About now shows the version, app description and author. Licenses open in a separate window.
+
+### Что нового
+
+- Нажмите «?» в заголовке или F1, чтобы открыть сведения о программе, проверить обновления, перейти на сайт, GitHub, к документации или истории выпусков.
+- В окне «О программе» теперь видны версия, краткое описание и автор. Лицензии открываются в отдельном окне.
+
 ## v1.0.16.7
 
 > [v1.0.16.7](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.16.7)

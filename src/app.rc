@@ -1,4 +1,3 @@
 101 ICON "quota.ico"
 1 24 "app.manifest"
 102 RCDATA "../notices.txt"
-103 RCDATA "../CHANGELOG.md"

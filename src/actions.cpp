@@ -1,5 +1,7 @@
 #include "ui.h"
 #include <wx/filedlg.h>
+#include <wx/hyperlink.h>
+#include <wx/statline.h>
 namespace quota {
 void Frame::signOut() {
     if (!ready() || !state.authenticated)
@@ -341,30 +343,106 @@ void Frame::writeFile(bool csv) {
     if (!out)
         tell(T("Save failed", "Ошибка сохранения"));
 }
+void Frame::helpMenu() {
+    if (closing || helpOpen || !IsEnabled() || !IsShown() || IsIconized())
+        return;
+    wxMenu menu;
+    menu.Append(wxID_ABOUT, T("About", "О программе"));
+    const auto update = menu.Append(wxID_ANY, T("Check for updates", "Проверить обновления"));
+    update->Enable(!demo && !downloading.valid() && !offerOpen);
+    menu.AppendSeparator();
+    const auto website = menu.Append(wxID_ANY, T("Project website", "Сайт программы"));
+    const auto github = menu.Append(wxID_ANY, "GitHub");
+    const auto readme = menu.Append(wxID_ANY, T("Documentation (README)", "Документация (README)"));
+    const auto releases = menu.Append(wxID_ANY, T("Release history", "История выпусков"));
+    const auto support = menu.Append(wxID_ANY, T("Dualog support", "Справка Dualog"));
+    RECT rect{};
+    wxPoint anchor(0, 0);
+    if (helpButton && ::GetWindowRect(helpButton, &rect))
+        anchor = ScreenToClient(wxPoint(rect.left, rect.bottom));
+    SetForegroundWindow(HWND(GetHandle()));
+    helpOpen = true;
+    const int choice = GetPopupMenuSelectionFromUser(menu, anchor);
+    helpOpen = false;
+    if (closing || choice == wxID_NONE)
+        return;
+    if (choice == wxID_ABOUT)
+        return showAbout();
+    if (choice == update->GetId())
+        return updates(true);
+    wxString url = "https://github.com/Weegley/QuotaDesktop";
+    if (choice == website->GetId())
+        url = T("https://weegley.github.io/QuotaDesktop/", "https://weegley.github.io/QuotaDesktop/ru/");
+    else if (choice == readme->GetId())
+        url += T("/blob/main/README.md", "/blob/main/README_RU.md");
+    else if (choice == releases->GetId())
+        url += "/releases";
+    else if (choice == support->GetId())
+        url = "https://support.dualog.com/";
+    else if (choice != github->GetId())
+        return;
+    if (!wxLaunchDefaultBrowser(url))
+        tell(T("Could not open the link", "Не удалось открыть ссылку"));
+}
 void Frame::showAbout() {
-    wxDialog d(this, wxID_ANY, T("About", "О программе"), wxDefaultPosition, FromDIP(wxSize(520, 410)),
-               wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
-    auto z = new wxBoxSizer(wxVERTICAL);
-    d.SetSizer(z);
-    label(&d, row(z), W("Quota Desktop   " QUOTA_VERSION "   /   Windows x64"), true, 1);
-    auto h = GetModuleHandleW(nullptr);
-    wxString text;
-    for (int id : {103, 102}) {
-        auto res = FindResourceW(h, MAKEINTRESOURCEW(id), RT_RCDATA);
-        if (res) {
-            std::string_view data(static_cast<char*>(LockResource(LoadResource(h, res))), SizeofResource(h, res));
-            text += (id == 103 ? W(LocalizedChangelog(data, ru)) : wxString::FromUTF8(data.data(), data.size())) +
-                    "\n\n";
+    wxDialog d(this, wxID_ANY, T("About", "О программе"));
+    auto body = new wxBoxSizer(wxVERTICAL);
+    auto heading = new wxBoxSizer(wxHORIZONTAL);
+    const int gap = d.FromDIP(12);
+    const int side = d.FromDIP(48);
+    wxIcon logo;
+    logo.CreateFromHICON((WXHICON)LoadImageW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                           side, side, 0));
+    heading->Add(new wxStaticBitmap(&d, wxID_ANY, logo), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+    auto title = new wxBoxSizer(wxVERTICAL);
+    auto name = new wxStaticText(&d, wxID_ANY, "Quota Desktop");
+    name->SetFont(d.GetFont().Larger().Larger().Bold());
+    title->Add(name, 0, wxBOTTOM, d.FromDIP(3));
+    title->Add(new wxStaticText(&d, wxID_ANY, T("Version ", "Версия ") + W(QUOTA_VERSION "  ·  Windows x64")));
+    heading->Add(title, 0, wxALIGN_CENTER_VERTICAL);
+    body->Add(heading, 0, wxBOTTOM, gap);
+    auto description = new wxStaticText(&d, wxID_ANY,
+        T("An independent Dualog client for ship crews. Track data usage, manage devices and automatically renew your internet session.",
+          "Неофициальный клиент Dualog для экипажа судна. Помогает следить за расходом трафика, управлять устройствами и автоматически продлевать интернет-сессию."));
+    description->Wrap(d.FromDIP(356));
+    body->Add(description, 0, wxBOTTOM, gap);
+    auto author = new wxBoxSizer(wxHORIZONTAL);
+    author->Add(new wxStaticText(&d, wxID_ANY, T("Author", "Автор")), 0, wxALIGN_CENTER_VERTICAL | wxRIGHT, gap);
+    author->Add(new wxHyperlinkCtrl(&d, wxID_ANY, "Weegley", "https://github.com/Weegley"), 0, wxALIGN_CENTER_VERTICAL);
+    body->Add(author, 0, wxBOTTOM, d.FromDIP(5));
+    body->Add(new wxStaticText(&d, wxID_ANY, W("© 2026 Quota Desktop contributors  ·  MIT")), 0, wxBOTTOM, gap);
+    body->Add(new wxStaticLine(&d), 0, wxEXPAND | wxBOTTOM, gap);
+    auto buttons = new wxBoxSizer(wxHORIZONTAL);
+    auto licenses = new wxButton(&d, wxID_ANY, T("Licenses", "Лицензии"));
+    licenses->Bind(wxEVT_BUTTON, [&](auto&) {
+        const auto module = GetModuleHandleW(nullptr);
+        const auto resource = FindResourceW(module, MAKEINTRESOURCEW(102), RT_RCDATA);
+        const auto size = resource ? SizeofResource(module, resource) : 0;
+        const auto data = size ? static_cast<const char*>(LockResource(LoadResource(module, resource))) : nullptr;
+        if (!data) {
+            wxMessageBox(T("Cannot load licenses", "Не удалось загрузить лицензии"), "Quota Desktop", wxOK, &d);
+            return;
         }
-    }
-    z->Add(new wxTextCtrl(&d, wxID_ANY, text, wxDefaultPosition, wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE), 1,
-           wxEXPAND | wxALL, 9);
-    auto r = row(z);
-    button(&d, r, T("Help", "Справка"), [&] {
-        if (!demo)
-            wxLaunchDefaultBrowser("https://support.dualog.com/");
+        wxDialog viewer(&d, wxID_ANY, T("Licenses", "Лицензии"), wxDefaultPosition, d.FromDIP(wxSize(520, 410)),
+                        wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+        auto layout = new wxBoxSizer(wxVERTICAL);
+        layout->Add(new wxTextCtrl(&viewer, wxID_ANY, wxString::FromUTF8(data, size), wxDefaultPosition,
+                                   wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE), 1, wxEXPAND | wxALL, gap);
+        layout->Add(viewer.CreateButtonSizer(wxOK), 0, wxALIGN_RIGHT | wxRIGHT | wxBOTTOM, gap);
+        viewer.SetSizer(layout);
+        viewer.CentreOnParent();
+        viewer.ShowModal();
     });
-    button(&d, r, "OK", [&] { d.EndModal(wxID_OK); });
+    buttons->Add(licenses);
+    buttons->AddStretchSpacer();
+    auto ok = new wxButton(&d, wxID_OK);
+    ok->SetDefault();
+    buttons->Add(ok);
+    body->Add(buttons, 0, wxEXPAND);
+    auto outer = new wxBoxSizer(wxVERTICAL);
+    outer->Add(body, 1, wxEXPAND | wxALL, d.FromDIP(18));
+    d.SetSizerAndFit(outer);
+    d.CentreOnParent();
     d.ShowModal();
 }
 void Frame::showUpdateStatus() {
@@ -411,7 +489,7 @@ bool Frame::postponeUpdate() const {
 }
 
 void Frame::updatePoll() {
-    if (offerOpen || ((settingsOpen || !IsEnabled()) && !discardUpdate) || busy())
+    if (helpOpen || offerOpen || ((settingsOpen || !IsEnabled()) && !discardUpdate) || busy())
         return;
     if (downloading.valid() && downloading.wait_for(0s) == std::future_status::ready) {
         if (discardUpdate) {

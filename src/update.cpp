@@ -867,27 +867,6 @@ bool IsNewerVersion(std::string_view candidate, std::string_view installed) {
     return a && b && *a > *b;
 }
 
-std::string LocalizedChangelog(std::string_view text, bool russian) {
-    std::string result;
-    while (text.starts_with("## v")) {
-        const auto end = text.find_first_of("\r\n");
-        if (end == text.npos)
-            break;
-        const auto next = text.find("\n## v", end);
-        std::set<std::string> seen;
-        auto body = FormatNotes(LocalizedNotes(text.substr(0, next), russian), seen);
-        if (!body.empty()) {
-            if (!result.empty())
-                result += "\n\n";
-            result += std::string(text.substr(3, end - 3)) + "\n" + body;
-        }
-        if (next == text.npos)
-            break;
-        text.remove_prefix(next + 1);
-    }
-    return result;
-}
-
 std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion, std::string_view repository,
                                          bool russian) {
     const auto installed = ParseVersion(currentVersion);
@@ -1076,9 +1055,6 @@ void RunUpdateSelfTests() {
             {{"tag_name", "bogus"}, {"body", "- Invalid"}},
         });
     };
-    require(LocalizedChangelog("## v1.2.3\r\n> [link]\r\n### What's new\n- News\n### Что нового\n- Текст\n"
-                               "## v1.2.2\n### What's new\n- Old\n### Что нового\n- Ранее", true) ==
-            "v1.2.3\n• Текст\n\nv1.2.2\n• Ранее");
     require(ReleaseNotes(latest, installed, published, false, history) ==
             "v1.2.2.10\n• Second with code\n\nv1.2.2.9\n• First");
     require(ReleaseNotes(latest, installed, published, true, history) ==
