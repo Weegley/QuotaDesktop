@@ -117,7 +117,10 @@ class Frame : public wxFrame {
     Snapshot state;
     Action pending = Action::Tick;
     std::optional<Device> logoutIntent;
-    wxPanel *root{}, *mini{};
+    wxPanel *root{}, *mini{}, *updatePanel{};
+    wxStaticText* updateLabel{};
+    wxButton *checkUpdates{}, *reviewUpdate{};
+    void showUpdateStatus();
     wxNotebook* book{};
     wxStaticText *headline{}, *detail{}, *footer{}, *address{}, *account{}, *conditions{}, *usage{}, *estimate{},
         *reset{}, *sessionTime{}, *renewTime{}, *last{}, *small{}, *smallTime{}, *deviceTitle{};

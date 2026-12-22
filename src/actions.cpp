@@ -317,17 +317,27 @@ void Frame::showAbout() {
     z->Add(new wxTextCtrl(&d, wxID_ANY, text, wxDefaultPosition, wxDefaultSize, wxTE_READONLY | wxTE_MULTILINE), 1,
            wxEXPAND | wxALL, 9);
     auto r = row(z);
-    button(&d, r, T("Check for updates", "Проверить обновления"), [&] { d.EndModal(wxID_YES); }, 1);
     button(&d, r, T("Help", "Справка"), [&] {
         if (!demo)
             wxLaunchDefaultBrowser("https://support.dualog.com/");
     });
     button(&d, r, "OK", [&] { d.EndModal(wxID_OK); });
-    if (d.ShowModal() == wxID_YES)
-        updates(true);
+    d.ShowModal();
+}
+void Frame::showUpdateStatus() {
+    bool available = IsNewerVersion(prefs.availableVersion, QUOTA_VERSION);
+    updatePanel->Show(available);
+    if (available)
+        updateLabel->SetLabelText(T("Update available  v", "Доступно обновление  v") + W(prefs.availableVersion));
+    checkUpdates->Enable(!demo && !downloading.valid());
+    reviewUpdate->Enable(!demo && !downloading.valid());
 }
 void Frame::updates(bool manual) {
-    if (demo || checking.valid() || downloading.valid() || offerOpen) {
+    if (checking.valid()) {
+        manualCheck |= manual;
+        return;
+    }
+    if (demo || downloading.valid() || offerOpen) {
         if (manual)
             tell(T("Unavailable in demo or busy", "Недоступно в демо или занято"));
         return;
@@ -337,6 +347,7 @@ void Frame::updates(bool manual) {
     checking = std::async(std::launch::async,
                           [lang = ru] { return CheckForUpdate(QUOTA_VERSION, updateRepository, lang); });
     record(0, T("Checking for updates", "Проверка обновлений"));
+    checkUpdates->SetLabel(T("Checking…", "Проверка…"));
 }
 void Frame::updatePoll() {
     if (offerOpen || !IsEnabled() || busy())
@@ -349,6 +360,7 @@ void Frame::updatePoll() {
         if (discardUpdate) {
             downloading = {};
             discardUpdate = false;
+            showUpdateStatus();
             record(0, T("Update cancelled", "Обновление отменено"));
             return;
         }
@@ -356,6 +368,7 @@ void Frame::updatePoll() {
             return;
         auto stage = T("Download and verification", "Загрузка и проверка");
         auto failed = [&](wxString detail) {
+            showUpdateStatus();
             refreshView();
             auto message = T("Update failed", "Не удалось обновить приложение") + "\n" + stage + "\n" + detail;
             record(3, message);
@@ -382,7 +395,15 @@ void Frame::updatePoll() {
         ~Release() { flag = false; }
     } release{offerOpen};
     try {
+        checkUpdates->SetLabel(prefs.compact ? T("Updates", "Обновления")
+                                             : T("Check for updates", "Проверить обновления"));
+        root->Layout();
         auto info = checking.get();
+        const bool hadPanel = updatePanel->IsShown();
+        prefs.availableVersion = info ? info->version : "";
+        showUpdateStatus();
+        if (hadPanel != updatePanel->IsShown())
+            position(true);
         prefs.checked = std::time(nullptr);
         save();
         if (!info) {
@@ -390,9 +411,13 @@ void Frame::updatePoll() {
                 tell(T("Up to date", "Установлена актуальная версия"));
             return;
         }
-        notify(9, T("Update available  ", "Доступно обновление  ") + W(info->version));
-        if (!manualCheck && (!IsShown() || !(prefs.notifications & (1 << 9)) || !prefs.notify))
-            return;
+        if (!manualCheck) {
+            if (prefs.hideUpdateDialog || !prefs.frequency)
+                return;
+            notify(9, T("Update available  ", "Доступно обновление  ") + W(info->version));
+            if (!IsShown() || IsIconized() || !(prefs.notifications & (1 << 9)) || !prefs.notify)
+                return;
+        }
         if (postpone()) {
             if (manualCheck)
                 tell(T("Download postponed due to quota or renewal",
@@ -409,6 +434,9 @@ void Frame::updatePoll() {
         z->Add(new wxTextCtrl(&d, wxID_ANY, W(info->notes), wxDefaultPosition, wxDefaultSize,
                               wxTE_MULTILINE | wxTE_READONLY),
                1, wxALL | wxEXPAND, 10);
+        auto suppress = check(&d, row(z), T("Don't show again", "Не показывать снова"), prefs.hideUpdateDialog);
+        suppress->SetToolTip(T("Keep scheduled checks and show updates only in the main window.",
+                               "Сохранить проверки по расписанию и показывать обновления только на главном окне."));
         auto r = row(z);
         auto received = std::make_shared<std::atomic_uint64_t>(0);
         auto cancelled = std::make_shared<std::atomic_bool>(false);
@@ -469,6 +497,11 @@ void Frame::updatePoll() {
         d.SetMinSize(d.FromDIP(wxSize(460, 250)));
         const int choice = d.ShowModal();
         progress.Stop();
+        if (prefs.hideUpdateDialog != suppress->GetValue()) {
+            prefs.hideUpdateDialog = suppress->GetValue();
+            save();
+        }
+        showUpdateStatus();
         if (choice == wxID_ABORT)
             tell(T("Cannot start download", "Не удалось начать загрузку"));
         if (downloading.valid() && choice != wxID_OK && choice != wxID_NO) {

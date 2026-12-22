@@ -21,7 +21,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
-                                                thresholds, colors)
+                                                thresholds, colors, hideUpdateDialog, availableVersion)
 
 fs::path configPath() {
     PWSTR dir = nullptr;
@@ -215,6 +215,9 @@ void settingsTests() {
           legacy.current().flags.renewBefore == 5 && legacy.current().flags.pollSeconds == 5 &&
           legacy.current().warning == 42 && legacy.current().remember && legacy.current().username == "saved" &&
           legacy.current().encrypted == "retain");
+    check(!legacy.hideUpdateDialog && legacy.availableVersion.empty());
+    legacy.hideUpdateDialog = true;
+    legacy.availableVersion = "1.2.3.4";
     legacy.active = 0;
     saveSettings(legacy, file);
     const auto stored = json::parse(std::ifstream(file));
@@ -223,6 +226,7 @@ void settingsTests() {
         check(profile.contains("warning") && profile.contains("flags") &&
               !profile.at("flags").contains("remember") && !profile.at("flags").contains("autoLogin"));
     auto separate = loadSettings(file);
+    check(separate.hideUpdateDialog && separate.availableVersion == "1.2.3.4");
     check(separate.current().warning == 0 && separate.current().flags.afterServer &&
           !separate.current().remember && separate.profiles[1].warning == 42 &&
           separate.profiles[1].flags.reserveMB == 77 && !separate.profiles[1].automation.autoLogin &&

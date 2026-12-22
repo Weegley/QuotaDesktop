@@ -257,10 +257,24 @@ void Frame::build() {
         1);
     button(p, r, T("Copy", "Копировать"), [this] { copy(logView->GetValue()); }, 1);
     button(p, r, T("Save to file", "Сохранить"), [this] { writeFile(false); }, 1);
+    updatePanel = new wxPanel(root);
+    updatePanel->SetBackgroundColour("#12344A");
+    auto banner = new wxBoxSizer(wxHORIZONTAL);
+    auto padding = new wxBoxSizer(wxVERTICAL);
+    padding->Add(banner, 0, wxEXPAND | wxTOP | wxBOTTOM, FromDIP(3));
+    updatePanel->SetSizer(padding);
+    banner->AddSpacer(FromDIP(8));
+    updateLabel = label(updatePanel, banner, " ", true, 1);
+    updateLabel->SetForegroundColour(*wxWHITE);
+    reviewUpdate = button(updatePanel, banner, T("Update", "Обновить"), [this] { updates(true); });
+    outer->Add(updatePanel, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, 8);
     r = row(outer);
     r->AddSpacer(8);
     footer = label(root, r, " ", false, 1);
+    checkUpdates = button(root, r, T("Check for updates", "Проверить обновления"), [this] { updates(true); });
+    checkUpdates->SetToolTip(T("Check for updates now", "Проверить обновления сейчас"));
     label(root, r, W("v" QUOTA_VERSION));
+    showUpdateStatus();
     book->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
         usagePending = e.GetSelection() == 2 && !(job.valid() && pending == Action::Usage);
         if (usagePending && !dispatchUsage())

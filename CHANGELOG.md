@@ -1,3 +1,17 @@
+## v1.0.14
+
+### What's new
+
+- Check for updates from the bottom of the main window in full or compact mode.
+- An available version stays visible with an Update button, even after restarting the app.
+- Choose “Don't show again” to keep scheduled checks without automatic pop-ups. Manual checks still open the offer.
+
+### Что нового
+
+- Проверить обновления можно внизу главного окна в полном и компактном режимах.
+- Если доступна новая версия, панель с её номером и кнопкой «Обновить» остаётся видимой и после перезапуска.
+- Флажок «Не показывать снова» оставляет проверки по расписанию без всплывающих окон. Ручная проверка по-прежнему открывает предложение обновиться.
+
 ## v1.0.13
 
 > [v1.0.13.3](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.13.3)

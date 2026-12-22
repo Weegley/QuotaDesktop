@@ -778,6 +778,11 @@ void ShowUpdateError(const std::exception& exception) noexcept {
 
 } // namespace
 
+bool IsNewerVersion(std::string_view candidate, std::string_view installed) {
+    auto a = ParseVersion(candidate), b = ParseVersion(installed);
+    return a && b && *a > *b;
+}
+
 std::string LocalizedChangelog(std::string_view text, bool russian) {
     std::string result;
     while (text.starts_with("## v")) {

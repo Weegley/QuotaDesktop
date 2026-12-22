@@ -52,7 +52,7 @@ Automatic renewal pauses if quota or session ownership is unknown or traffic is 
 
 ## Updates and builds
 
-Open **More → About** for release history, licenses and update checks. Downloading requires confirmation. The update window shows the percentage and transferred size. Close it during the download to cancel, or choose **Restart in background** to let the app finish and restart. For versions older than 1.0.12, replace the executable manually once because the file name changed. Exit from the tray before replacing it.
+Click **Check for updates** at the bottom of either window mode. If a newer version exists, **Update** opens the release notes. **Don't show again** keeps scheduled checks active and displays the version in the main window without a pop-up. Clear it during a manual check to restore pop-ups. **More → About** also includes release history and licenses. Downloading requires confirmation. The update window shows the percentage and transferred size. Close it during the download to cancel, or choose **Restart in background** to let the app finish and restart. For versions older than 1.0.12, replace the executable manually once because the file name changed. Exit from the tray before replacing it.
 
 Run `& ".\Quota Desktop.exe" --verify-update` to check a newer archive without installation or a Dualog connection. Exit codes are 0 for a verified download, 3 for no update and 1 for failure.
 

@@ -282,6 +282,9 @@ void Frame::position(bool keepLocation) {
     auto& center = prefs.center;
     mini->Show(prefs.compact);
     book->Show(!prefs.compact);
+    checkUpdates->SetLabel(checking.valid() ? T("Checking…", "Проверка…")
+                                           : prefs.compact ? T("Updates", "Обновления")
+                                                           : T("Check for updates", "Проверить обновления"));
     mode->SetLabel(prefs.compact ? T("Full", "Полный") : T("Compact", "Компактный"));
     int id = center.valid ? wxDisplay::GetFromPoint({center.x, center.y}) : wxNOT_FOUND;
     if (id == wxNOT_FOUND) {

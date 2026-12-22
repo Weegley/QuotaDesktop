@@ -26,6 +26,8 @@ struct Preferences {
     std::vector<Profile> profiles{Profile{}};
     int active = 0, language = 0, unit = 0, tray = 0, frequency = 1;
     bool autoProfile = true;
+    bool hideUpdateDialog = false;
+    std::string availableVersion;
     bool compact = false, pin = false, startup = false, startHidden = false, minimizeToTray = true,
          closeToTray = false, logFile = false, notify = true;
     int notifications = 0x3f7;

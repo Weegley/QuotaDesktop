@@ -399,10 +399,55 @@ void Frame::selfTest() {
             CentreOnScreen();
             ShowWithoutActivating();
             capturePage("compact");
+            prefs.availableVersion = "1.1.0.1";
+            showUpdateStatus();
+            position(true);
+            capturePage("update-panel");
+            prefs.availableVersion.clear();
+            showUpdateStatus();
             Hide();
             toggle();
         }
         layoutTests();
+        check(!updatePanel->IsShown() && !IsNewerVersion(QUOTA_VERSION, QUOTA_VERSION));
+        check(!IsNewerVersion("invalid", QUOTA_VERSION));
+        prefs.hideUpdateDialog = true;
+        auto finishCheck = [&](std::optional<UpdateInfo> info) {
+            std::promise<std::optional<UpdateInfo>> result;
+            checking = result.get_future();
+            result.set_value(std::move(info));
+            updatePoll();
+            check(!checking.valid());
+        };
+        UpdateInfo available;
+        available.version = "9.0.0.1";
+        finishCheck(available);
+        check(updatePanel->IsShown() && updateLabel->GetLabel().Contains("9.0.0.1"));
+        layoutTests();
+        {
+            struct OfferHook final : wxModalDialogHook {
+                bool seen = false;
+                int Enter(wxDialog* dialog) override {
+                    for (auto child : dialog->GetChildren())
+                        if (auto box = wxDynamicCast(child, wxCheckBox)) {
+                            seen = box->GetValue();
+                            box->SetValue(false);
+                        }
+                    return wxID_NO;
+                }
+            } offer;
+            offer.Register();
+            const auto frequency = prefs.frequency;
+            prefs.frequency = 0;
+            manualCheck = true;
+            finishCheck(available);
+            check(offer.seen && !prefs.hideUpdateDialog && updatePanel->IsShown());
+            manualCheck = false;
+            prefs.frequency = frequency;
+        }
+        finishCheck(std::nullopt);
+        check(!updatePanel->IsShown() && prefs.availableVersion.empty());
+        prefs.hideUpdateDialog = false;
         check(book->GetPageCount() == 5 && devices->GetItemCount() == 2 && days->GetItemCount() == 3);
         for (size_t i = 0; i < 5; i++) {
             book->ChangeSelection(i);
