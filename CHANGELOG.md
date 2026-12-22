@@ -1,3 +1,13 @@
+## v1.0.16
+
+### What's new
+
+- The profile and server channel now use the full header width. The On top checkbox and mode button sit higher on the right in both compact and full views.
+
+### Что нового
+
+- Строка профиля и канала сервера теперь занимает всю ширину шапки. В обоих режимах флажок «Поверх» и кнопка переключения вида остались справа и поднялись выше.
+
 ## v1.0.15.6
 
 > [v1.0.15.6](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.15.6)

@@ -503,6 +503,9 @@ void Frame::selfTest() {
                 }
                 check(shot.SaveFile(W(file) + (lang == 1 ? "-en.png" : "-ru.png"), wxBITMAP_TYPE_PNG));
             };
+            const auto originalName = profile().name;
+            profile().name = "Aurora Charter @Bridge";
+            refreshView();
             CentreOnScreen();
             ShowWithoutActivating();
             capturePage("internet");
@@ -517,6 +520,8 @@ void Frame::selfTest() {
             CentreOnScreen();
             ShowWithoutActivating();
             capturePage("compact");
+            profile().name = originalName;
+            refreshView();
             prefs.availableVersion = "1.1.0.1";
             showUpdateStatus();
             position(true);

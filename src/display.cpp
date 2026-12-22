@@ -344,6 +344,15 @@ void Frame::layoutTests() {
     for (bool compact : {false, true}) {
         if (compact != prefs.compact)
             toggle();
+        const auto details = detail->GetRect();
+        check(mode->GetRect().GetRight() + 10 == mode->GetParent()->GetClientSize().x - 1);
+        check(pin->GetRect().GetRight() < mode->GetRect().GetLeft());
+        check(headline->GetRect().GetRight() < pin->GetRect().GetLeft());
+        check(mode->GetRect().GetBottom() < details.GetTop() && pin->GetRect().GetBottom() < details.GetTop());
+        check(details.GetLeft() == headline->GetRect().GetLeft());
+        const auto sample = T("Aurora Charter @Bridge   ·   Server channel: Starlink",
+                              "Aurora Charter @Bridge   ·   Канал сервера: Starlink");
+        check(details.width >= detail->GetTextExtent(sample).x);
         wxSize pages(0, 0);
         for (size_t i = 0; i < book->GetPageCount(); ++i) {
             auto page = book->GetPage(i);
@@ -373,10 +382,13 @@ void Frame::layoutTests() {
             auto scale = [&](wxSize size) {
                 return wxSize(MulDiv(size.x, dpi, nativeDpi), MulDiv(size.y, dpi, nativeDpi));
             };
+            const auto sampleWidth = scale(detail->GetTextExtent(sample)).x;
+            const int sideSpace = scale(wxSize(frame.x + root->GetClientSize().x - details.width, 0)).x;
             auto required = scale(base) + scale(frame);
             for (auto area : {wxRect(0, 0, 1366, 728), wxRect(-1920, 0, 1920, 1040), wxRect(0, 0, 2560, 1400)}) {
                 auto size = fittedSize(compact, dpi, scale(base), scale(frame), area.GetSize());
                 check(size.x >= std::min(area.width, required.x) && size.y >= std::min(area.height, required.y));
+                check(size.x - sideSpace >= sampleWidth);
                 if (!compact)
                     check(size.y == std::min(area.height, required.y));
                 WindowCenter mid{area.x + area.width / 2, area.y + area.height / 2, true};
