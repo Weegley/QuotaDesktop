@@ -1,5 +1,7 @@
 ## v1.0.13
 
+> [v1.0.13.3](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.13.3)
+
 ### What's new
 
 - The update window shows download progress, transferred bytes and the verification stage.
