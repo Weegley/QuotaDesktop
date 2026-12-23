@@ -258,6 +258,16 @@ void Frame::selfTest() {
     };
     check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
     {
+        Session sleeping(profile());
+        check(!sleeping.consumeWake(100));
+        check(!sleeping.consumeWake(110));
+        check(sleeping.wakePending(3675110));
+        check(sleeping.wakePending(std::nullopt));
+        check(sleeping.consumeWake(3675110));
+        check(!sleeping.consumeWake(3675110));
+        sleeping.wake = true;
+        check(sleeping.consumeWake(std::nullopt) && !sleeping.wake);
+        check(!sleeping.consumeWake(std::nullopt));
         Client offline("127.0.0.1");
         debugLog->request(offline, "POST", "/api/v1/Internet/Login/987654?ipAddress=192.0.2.99", "private-body");
         flushDebug();

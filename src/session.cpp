@@ -1,6 +1,34 @@
 #include "ui.h"
 #include <cstdio>
 namespace quota {
+namespace {
+std::optional<ULONGLONG> sleepTimeMs() {
+    ULONGLONG awake = 0;
+    const auto uptime = GetTickCount64();
+    if (!QueryUnbiasedInterruptTime(&awake) || awake / 10000 > uptime || GetTickCount64() - uptime > 100)
+        return std::nullopt;
+    return uptime - awake / 10000;
+}
+} // namespace
+
+bool Session::wakePending(std::optional<ULONGLONG> current) {
+    // Clock bias covers a missed power notification. A slow request or a
+    // wall-clock adjustment alone must never authorize reconnecting.
+    if (current && sleepMs && *current > *sleepMs + 1000)
+        wake = true;
+    return wake.load();
+}
+
+bool Session::consumeWake(std::optional<ULONGLONG> current) {
+    wakePending(current);
+    if (current)
+        sleepMs = current;
+    if (!wake.exchange(false))
+        return false;
+    core.networkLost();
+    return true;
+}
+
 void DebugLog::add(std::string text) {
     SYSTEMTIME t{};
     GetLocalTime(&t);
@@ -315,6 +343,8 @@ void Frame::run(Action a, Device target, bool stop) {
     debugLog->add(std::string("action=") + actionName(a) + " start bound=" + std::to_string(!f.adapter.empty()) +
                   " keepAlive=" + std::to_string(r.options.keepAlive) +
                   " autoConnect=" + std::to_string(r.options.autoConnect) +
+                  " autoReconnect=" + std::to_string(r.options.autoReconnect) +
+                  " paused=" + std::to_string(r.paused) +
                   " reserveMB=" + std::to_string(r.options.reserveMB));
     job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog]() mutable {
         Result out;
@@ -322,8 +352,8 @@ void Frame::run(Action a, Device target, bool stop) {
         auto& http = ctx->http;
         if (ctx->cancelled)
             return out;
-        if (ctx->wake.exchange(false))
-            ctx->core.refreshSoon();
+        if (ctx->consumeWake(sleepTimeMs()))
+            log->add("resume=1 recheck=network_session_quota");
         out.snap.paused = f.paused;
         out.snap.loggedOut = f.loggedOut;
         if (f.keepWifi && resumeConnectedWifi(f.adapter, f.ssid, ctx->cancelled))
@@ -357,9 +387,14 @@ void Frame::run(Action a, Device target, bool stop) {
         if (!http.identified())
             r.options.autoLogin = false;
         auto transport = [&](auto& method, auto& path, auto& body) {
-            if (ctx->cancelled || ctx->wake)
+            if (ctx->cancelled || ctx->wakePending(sleepTimeMs()))
                 return Response{};
-            return log->request(http, method, path, body);
+            auto reply = log->request(http, method, path, body);
+            // A read started before sleep cannot establish ownership after wake.
+            // Keep POST results: the server may already have applied the action.
+            if (method == "GET" && (ctx->cancelled || ctx->wakePending(sleepTimeMs())))
+                return Response{};
+            return reply;
         };
         if (r.action != Action::Probe && r.action != Action::Logout && r.action != Action::Login &&
             r.action != Action::ChangePassword && r.options.autoLogin && r.options.remember &&

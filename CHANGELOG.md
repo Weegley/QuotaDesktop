@@ -1,3 +1,15 @@
+## v1.0.17
+
+### What's new
+
+- Fixed automatic reconnection when a session expires during sleep or Modern Standby, even if Wi-Fi is already back and the IP address is unchanged.
+- After wake, Quota Desktop checks the network, session and quota again. The DEBUG log now shows when the PC wakes and why the app reconnects.
+
+### Что нового
+
+- Исправлено автоматическое переподключение, если сессия истекла во время сна или в режиме Modern Standby. Оно теперь работает, даже если Wi-Fi уже восстановился и IP-адрес не изменился.
+- После пробуждения Quota Desktop заново проверяет сеть, сессию и квоту. В журнале DEBUG теперь видны момент пробуждения и причина переподключения.
+
 ## v1.0.17.10
 
 > [v1.0.17.10](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.10)

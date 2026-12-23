@@ -82,6 +82,10 @@ struct DebugLog {
 };
 struct Session {
     std::atomic_bool cancelled = false, wake = false;
+    // Only the worker updates the sleep counter and touches Core during a request.
+    std::optional<ULONGLONG> sleepMs;
+    bool wakePending(std::optional<ULONGLONG> current);
+    bool consumeWake(std::optional<ULONGLONG> current);
     Core core;
     Client http;
     Clock::time_point wifiRetry{};

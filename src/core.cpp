@@ -712,7 +712,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             if (field(old, "id") != seenSession || str(old, "ipAddress") != sessionIp)
                 throw Failure{-1};
             const auto reason = count(old, "status");
-            debug << "stopReason=" << reason << ' ';
+            debug << "stopReason=" << reason << " outage=" << outage << ' ';
             if (reason == 0 && sessionIp != r.localIp) {
                 seenSession = 0;
                 reconnect = outage && o.autoReconnect && !s.paused ? Reconnect::Outage : Reconnect::None;

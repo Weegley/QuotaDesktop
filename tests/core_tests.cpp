@@ -581,6 +581,49 @@ void testProtection() {
     auto result = h.run(Action::Wallet);
     CHECK(result.error && result.connected && result.ownerKnown && result.quotaKnown);
 }
+void testWakeRecovery() {
+    for (bool reconnect : {false, true}) {
+        for (bool expiredLogin : {false, true}) {
+            Fixture f;
+            f.req.options.autoConnect = true;
+            f.req.options.autoReconnect = reconnect;
+            f.seconds = 1329;
+            CHECK(f.run(Action::Tick).connected);
+            f.now += 3675;
+            f.core.networkLost(); // Wake with working Wi-Fi and the same IP.
+            f.online = false;
+            f.auth = !expiredLogin;
+            f.stopReason = 5;
+            f.seconds = 14400;
+            const auto s = f.run(Action::Tick);
+            CHECK(s.debug.find("stopReason=5 outage=1") != std::string::npos);
+            CHECK(s.connected == reconnect && s.quotaKnown);
+            CHECK(f.posts.size() == size_t(expiredLogin) + size_t(reconnect));
+            if (reconnect)
+                CHECK(f.posts.back() == "Internet/Login" && s.nextRenew == 14100);
+            f.core.networkLost();
+            CHECK(f.run(Action::Tick).connected == reconnect);
+            CHECK(f.posts.size() == size_t(expiredLogin) + size_t(reconnect));
+        }
+    }
+    for (int reason : {2, 3, 4, 5}) {
+        Fixture f;
+        f.req.options.autoConnect = true;
+        CHECK(f.run(Action::Tick).connected);
+        f.core.networkLost();
+        f.online = false;
+        f.stopReason = reason;
+        f.req.paused = reason == 5;
+        CHECK(!f.run(Action::Tick).connected && f.posts.empty());
+    }
+    Fixture low;
+    CHECK(low.run(Action::Tick).connected);
+    low.core.networkLost();
+    low.online = false;
+    low.stopReason = 5;
+    low.mb = low.limit;
+    CHECK(low.run(Action::Tick).quotaBlocked && low.posts.empty());
+}
 void testRecovery() {
     Fixture settings;
     CHECK(settings.run(Action::Tick).connected);
@@ -741,6 +784,7 @@ int main(int argc, char** argv) {
         testAuth();
         testHire();
         testProtection();
+        testWakeRecovery();
         testRecovery();
         testResumeAfterManualDisconnect();
         testRenewWhileConnectionPaused();
