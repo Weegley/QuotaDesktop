@@ -1,4 +1,6 @@
-## v1.0.17
+## v1.0.17.12
+
+> [v1.0.17.12](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.12)
 
 ### What's new
 
