@@ -1,3 +1,13 @@
+## v1.0.18
+
+### What's new
+
+- After a gap in quota readings, the traffic log now compares account and adapter usage over the full interval. Each adapter byte is counted once.
+
+### Что нового
+
+- Если свежая квота пришла с задержкой, журнал теперь показывает расход аккаунта и разницу с трафиком адаптера за весь промежуток. Расход адаптера учитывается один раз.
+
 ## v1.0.18.15
 
 > [v1.0.18.15](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.15)

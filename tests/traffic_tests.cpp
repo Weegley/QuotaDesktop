@@ -238,9 +238,74 @@ void stale() {
     f.s.devices.push_back(phone);
     auto restored = f.run(70);
     CHECK(restored.alerts.size() == 1);
-    CHECK(event(restored, "Sample")[8].empty() && event(restored, "Sample")[20].empty());
+    auto resumed = event(restored, "Sample");
+    CHECK(resumed[8] == "10" && resumed[18] == "0" && resumed[20] == "9.99996");
     f.s.used += 5;
     CHECK(event(f.run(130), "Sample")[8] == "5");
+}
+void quotaGaps() {
+    Fixture f;
+    f.s.limit = 102400;
+    f.s.used = 22120.14;
+    f.run(0);
+    f.s.used = 22122.83;
+    CHECK(f.run(14).rows.empty()); // Usage refresh before a full sample is due
+    f.in.freshQuota = false;
+    f.in.counters.received += 643074;
+    auto cached = event(f.run(60), "Sample");
+    CHECK(cached[8].empty() && cached[18] == "643074" && cached[20].empty());
+    f.in.freshQuota = true;
+    f.s.used = 22124.06;
+    f.in.counters.sent += 51845;
+    auto recovered = event(f.run(74), "Sample");
+    CHECK(recovered[8] == "3.92" && recovered[18] == "51845" && recovered[20] == "3.225081");
+    CHECK(recovered[21] == "14" && recovered[29].find("74 s") != std::string::npos);
+    f.s.used = 22125.17;
+    f.in.counters.received += 189092;
+    auto next = event(f.run(133), "Sample");
+    CHECK(next[8] == "1.11" && next[18] == "189092" && next[20] == "0.920908");
+    CHECK(std::stoull(cached[18]) + std::stoull(recovered[18]) + std::stoull(next[18]) == 884011);
+
+    enum Scenario { Continuous, Interrupted, MissingCounters, Overflow, NewCarrier, NewAccount, NewPeriod };
+    for (auto scenario : {Continuous, Interrupted, MissingCounters, Overflow, NewCarrier, NewAccount, NewPeriod}) {
+        Fixture g;
+        g.run(0);
+        g.in.freshQuota = false;
+        g.in.counters.sent += 100;
+        if (scenario == Interrupted)
+            g.in.discontinuity = true;
+        if (scenario == MissingCounters)
+            g.in.counters.valid = false;
+        if (scenario == Overflow)
+            g.in.counters.received = (std::numeric_limits<std::uint64_t>::max)() - 100;
+        auto a = event(g.run(60), "Sample");
+        CHECK(a[8].empty() && a[20].empty());
+        g.in.discontinuity = false;
+        g.in.counters.valid = true;
+        g.in.counters.sent += scenario == Overflow ? 6'000'000'000ULL : 200;
+        if (scenario == NewCarrier)
+            ++g.s.carrierId;
+        if (scenario == NewAccount)
+            g.in.key = "b";
+        auto b = g.run(120);
+        if (scenario != NewCarrier && scenario != NewAccount)
+            CHECK(event(b, "Sample")[8].empty());
+        g.in.freshQuota = true;
+        g.s.used += 3;
+        if (scenario == NewPeriod)
+            g.s.resetUtc = "2024-02-01T00:00:00Z";
+        g.in.counters.sent += 5;
+        auto c = event(g.run(120), "Sample"); // same-second recovery
+        const bool reset = scenario == NewCarrier || scenario == NewAccount || scenario == NewPeriod;
+        CHECK(c[8] == (reset ? "" : "3"));
+        CHECK(c[20] == (scenario == Continuous ? "2.999695" : ""));
+        if (scenario == Continuous)
+            CHECK(a[18] == "100" && event(b, "Sample")[18] == "200" && c[18] == "5");
+        g.s.used += 1;
+        ++g.in.counters.sent;
+        auto d = event(g.run(180), "Sample");
+        CHECK(d[8] == "1" && d[18] == "1" && d[20] == "0.999999");
+    }
 }
 } // namespace
 
@@ -258,6 +323,7 @@ int main() {
         counters();
         resetsBetweenSamples();
         stale();
+        quotaGaps();
         std::cout << "Traffic tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

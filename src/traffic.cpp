@@ -118,6 +118,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
         addRow(logging ? "AccountChanged" : "Start");
     if (!logging || !in.logging || switched) {
         previous.reset();
+        previousQuota.reset();
         sampledAt = in.elapsed;
         carrier = 0;
     }
@@ -188,6 +189,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
         if (carrier && carrier != s.carrierId) {
             fill(addRow("CarrierChanged"));
             previous.reset();
+            previousQuota.reset();
             sampledAt = in.elapsed;
         }
         carrier = s.carrierId;
@@ -223,16 +225,17 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
             old.lastReceived = c.received;
             old.lastSent = c.sent;
         }
-        if (quota && old.used >= 0) {
-            if (s.used < old.lastUsed || s.limit != old.limit || s.resetUtc != old.resetUtc ||
-                s.period != old.period)
-                old.quotaReset = true;
-            old.lastUsed = s.used;
-        }
+    }
+    if (quota && previousQuota) {
+        auto& old = *previousQuota;
+        if (s.used < old.lastUsed || s.limit != old.limit || s.resetUtc != old.resetUtc || s.period != old.period)
+            old.reset = true;
+        old.lastUsed = s.used;
     }
     // A fallback has no simultaneous server reading. Resume alignment at the next real quota poll.
     // Poll scheduling uses request start times, which can precede completion by a second or two.
-    const bool aligned = quota && (!previous || previous->used < 0 || in.elapsed - sampledAt >= 58);
+    const bool aligned = quota && (!previousQuota || previousQuota->elapsed != sampledAt ||
+                                   in.elapsed - sampledAt >= 58);
     if (!aligned && !((in.fallback || in.poll) && needsSample(in.elapsed)))
         return out;
 
@@ -251,15 +254,11 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
     if (previous && previous->interrupted)
         append(row[Notes], "network discontinuity");
 
-    if (previous && in.elapsed > sampledAt) {
+    // Each local interval belongs to exactly one CSV row, even if quota arrives in the same second.
+    std::optional<std::uint64_t> intervalBytes;
+    if (previous && in.elapsed >= sampledAt) {
         row[IntervalSeconds] = std::to_string(in.elapsed - sampledAt);
         const auto& old = *previous;
-        const bool sameQuota = quota && old.used >= 0 && !old.quotaReset;
-        if (sameQuota)
-            row[QuotaDeltaMB] = mb(s.used - old.used);
-        else if (quota && old.used >= 0)
-            append(row[Notes], "quota reset or changed");
-
         if (!old.interrupted && c.valid && old.counters.valid && ip == old.ip && !ip.empty()) {
             const auto received = c.received - old.counters.received;
             const auto sent = c.sent - old.counters.sent;
@@ -270,13 +269,40 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
                 const double local = static_cast<double>(total) / 1'000'000;
                 row[TotalDeltaBytes] = std::to_string(total);
                 row[TotalDeltaMB] = mb(local);
-                if (sameQuota)
-                    row[DifferenceMB] = mb(s.used - old.used - local);
+                intervalBytes = total;
             } else
                 append(row[Notes], "total counter overflow");
         }
     }
-    previous = Sample{c, ip, s.resetUtc, s.period, quota ? s.used : -1, quota ? s.limit : -1};
+    // Accumulate only for comparison. Never emit these bytes again in the local delta columns.
+    if (previousQuota) {
+        auto& base = *previousQuota;
+        if (!intervalBytes)
+            base.localBytes.reset();
+        else if (base.localBytes) {
+            if (*intervalBytes <= (std::numeric_limits<std::uint64_t>::max)() - *base.localBytes)
+                *base.localBytes += *intervalBytes;
+            else {
+                base.localBytes.reset();
+                append(row[Notes], "comparison counter overflow");
+            }
+        }
+        if (quota && base.reset)
+            append(row[Notes], "quota reset or changed");
+        else if (quota && in.elapsed > base.elapsed) {
+            const double delta = s.used - base.used;
+            row[QuotaDeltaMB] = mb(delta);
+            if (base.elapsed != sampledAt)
+                append(row[Notes], "quota interval " + std::to_string(in.elapsed - base.elapsed) + " s");
+            if (base.localBytes)
+                row[DifferenceMB] = mb(delta - static_cast<double>(*base.localBytes) / 1'000'000);
+            else
+                append(row[Notes], "incomplete adapter interval");
+        }
+    }
+    if (quota)
+        previousQuota = QuotaSample{in.elapsed, s.resetUtc, s.period, s.used, s.limit};
+    previous = Sample{c, ip};
     sampledAt = in.elapsed;
     return out;
 }

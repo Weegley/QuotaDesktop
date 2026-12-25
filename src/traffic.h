@@ -37,13 +37,19 @@ public:
 private:
     struct Sample {
         TrafficCounters counters;
-        std::string ip, resetUtc, period;
-        double used = -1, limit = -1;
+        std::string ip;
         std::uint64_t lastReceived = counters.received, lastSent = counters.sent;
-        double lastUsed = used;
-        bool interrupted = false, quotaReset = false;
+        bool interrupted = false;
+    };
+    struct QuotaSample {
+        Id elapsed;
+        std::string resetUtc, period;
+        double used, limit, lastUsed = used;
+        bool reset = false;
+        std::optional<std::uint64_t> localBytes = 0;
     };
     std::optional<Sample> previous;
+    std::optional<QuotaSample> previousQuota;
     Id sampledAt = 0, carrier = 0;
     bool logging = false, notifyReady = false;
     std::string key, account;
