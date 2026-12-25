@@ -178,6 +178,32 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         require(fs::remove(root));
     }
 
+    void recordUpgradeSample() {
+        // The test profile is login-blocked. Supply the two verified snapshots without network access.
+        require(frame->profile().loginBlocked() && !frame->job.valid());
+        auto& s = frame->state;
+        s.trusted = s.reachable = s.authenticated = s.connected = s.ownerKnown = true;
+        s.carrierRead = s.volumeEnabled = s.quotaRead = s.quotaKnown = true;
+        s.sessionId = 33;
+        s.carrierId = 17;
+        s.email = "test@example.invalid";
+        s.used = restarted ? 15 : 12;
+        s.limit = 1000;
+        s.resetUtc = "2099-01-01T00:00:00Z";
+        frame->ip = "192.0.2.1";
+        Result r;
+        r.physicalAdapter = "{A}";
+        r.counters = {"Test", "{A}", "", 10000000, 2000000, true, 17};
+        r.trafficUtc = std::time(nullptr);
+        r.trafficElapsed = Id(GetTickCount64() / 1000);
+        if (restarted) {
+            require(frame->restartSample.has_value());
+            r.counters.received += 2618038;
+        }
+        frame->trafficUpdate(&r);
+        require(!frame->restartSample && frame->traffic.checkpoint().has_value());
+    }
+
     void success() {
         require(frame->IsShownOnScreen());
         require(restarted && frame->book->GetSelection() == 4 && frame->prefs.compact == compact);
@@ -312,11 +338,20 @@ public:
         p.profiles = {Profile{}};
         p.active = 0;
         p.current().loggedOut = true;
+        if (compact) {
+            p.trafficLog = true;
+            p.current().trusted = "test-ship";
+            p.current().username = "test@example.invalid";
+            if (!restarted)
+                clearTrafficLogs(trafficLogDirectory());
+        }
         if (!restarted && compact)
             p.availableVersion = "1.0.0.13";
         Register();
         registered = true;
         frame = new Frame(std::move(p), false, true, restarted);
+        if (compact)
+            recordUpgradeSample();
         SetTopWindow(frame);
         frame->ShowWithoutActivating();
         trace("Frame initialized");

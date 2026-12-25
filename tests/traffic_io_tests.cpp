@@ -58,6 +58,48 @@ template <class Predicate> bool waitFor(Predicate predicate) {
     return true;
 }
 
+void testCheckpoint(const fs::path& dir) {
+    TrafficCheckpoint point{};
+    point.accountKey = "account";
+    point.received = 9'007'199'254'740'993ULL;
+    point.pendingBytes = 643074;
+    point.used = 22120.14;
+    auto save = [&] {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-03-31T23:59:59Z"));
+        auto stop = row("2026-04-01T00:00:01Z");
+        stop[1] = "Stop";
+        writer.enqueue(std::move(stop));
+        writer.finish(point);
+    };
+    save();
+    auto read = takeTrafficCheckpoint(dir);
+    check(read && read->received == point.received && read->used == point.used &&
+              read->pendingBytes == point.pendingBytes, "checkpoint precision or midnight rollover");
+    check(!takeTrafficCheckpoint(dir), "checkpoint replay");
+    save();
+    std::ofstream(dir / "traffic-2026-03-31.csv", std::ios::app) << "changed";
+    check(!takeTrafficCheckpoint(dir), "modified CSV accepted");
+    save();
+    std::ofstream(dir / "traffic-2026-04-02.csv") << "later session";
+    check(!takeTrafficCheckpoint(dir), "stale checkpoint accepted across UTC midnight");
+    fs::remove(dir / "traffic-2026-04-02.csv");
+    std::ofstream(dir / "traffic-resume.json") << "{";
+    check(!takeTrafficCheckpoint(dir), "truncated checkpoint accepted");
+    check(contents(dir / "traffic-resume.json") == "{", "unrecognized file was deleted");
+    fs::remove(dir / "traffic-resume.json");
+    {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T00:00:01Z"));
+        writer.enqueue(row("invalid"));
+        check(waitFor([&] { return writer.takeError(); }), "writer should report invalid date");
+        writer.finish(point);
+        check(!takeTrafficCheckpoint(dir), "checkpoint saved after write failure");
+    }
+    save();
+    clearTrafficLogs(dir);
+    check(fs::is_empty(dir), "data reset left checkpoint");
+}
 void testLogs(const fs::path& dir) {
     const auto first = dir / "traffic-2026-03-31.csv";
     const auto next = dir / "traffic-2026-04-01.csv";
@@ -139,6 +181,7 @@ int main(int argc, char** argv) try {
     if (argc == 4 && std::string_view(argv[1]) == "--adapter") {
         auto sample = quota::sampleTraffic(argv[2], argv[3]);
         check(sample.valid && sample.guid == argv[3], "physical adapter not verified");
+        check(sample.addressCreated != 0, "address creation timestamp unavailable");
         check(!quota::sampleTraffic(argv[2], "{00000000-0000-0000-0000-000000000000}").valid,
               "accepted mismatched interface");
         std::cout << sample.received << " " << sample.sent << "\n";
@@ -146,6 +189,7 @@ int main(int argc, char** argv) try {
     }
     Fixture fixture;
     testLogs(fixture.root / "TrafficLogs");
+    testCheckpoint(fixture.root / "restart");
     for (const auto& ip : {"", "invalid", "0.0.0.0", "127.0.0.1"}) {
         auto sample = quota::sampleTraffic(ip, {});
         check(!sample.valid && !sample.note.empty(), "unavailable or loopback interface accepted");

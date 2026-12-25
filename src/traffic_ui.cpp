@@ -122,20 +122,49 @@ void Frame::trafficError() {
     }
 }
 
+void Frame::finishTraffic() {
+    if (demo)
+        return;
+    try {
+        auto saved = prefs.trafficLog && !trafficInterrupted && own() && state.connected
+                         ? traffic.checkpoint()
+                         : std::nullopt;
+        if (saved && (saved->accountKey != trafficAccountKey() || saved->session != state.sessionId ||
+                      saved->carrier != state.carrierId || saved->guid != trafficAdapter))
+            saved.reset();
+        trafficUpdate(nullptr, true);
+        if (trafficWriter)
+            trafficWriter->finish(saved);
+    } catch (...) {
+        trafficError();
+    }
+}
+
 void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
     const bool logging = prefs.trafficLog && !stop;
     const bool alerts = prefs.notifyDevices && !stop;
     if (demo || (!monitoring && !logging && !alerts))
         return;
     try {
+        const bool starting = !monitoring;
         monitoring = logging || alerts;
         const auto key = trafficAccountKey();
         static const Whitelist empty;
         const auto list = prefs.whitelists.find(key);
         const bool verified = result && state.trusted && state.authenticated && state.reachable && !key.empty();
         const bool paired = verified && state.quotaKnown && state.quotaRead && result->trafficUtc;
+        if (!logging || (!starting && trafficInterrupted) || (result && result->resumed))
+            restartSample.reset();
+        if (restartSample && result &&
+            (!state.reachable || result->physicalAdapter != restartSample->guid || ip != restartSample->ip ||
+             (!key.empty() && key != restartSample->accountKey) ||
+             (state.carrierRead && state.carrierId != restartSample->carrier) ||
+             (state.ownerKnown && state.sessionId != restartSample->session)))
+            restartSample.reset();
         if (result) {
-            if (result->resumed || ip.empty() || result->physicalAdapter != trafficAdapter)
+            // Initial adapter discovery is checked against the saved GUID by TrafficMonitor.
+            if (result->resumed || ip.empty() ||
+                (result->physicalAdapter != trafficAdapter && !(restartSample && trafficAdapter.empty())))
                 trafficInterrupted = true;
             trafficAdapter = result->physicalAdapter;
         }
@@ -173,7 +202,15 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
             else if (result)
                 input.counters.note = result->counters.note;
         }
-        auto output = traffic.update(input);
+        if (logging) {
+            input.accountKey = key;
+            if (auto bias = sleepTimeMs())
+                input.sleepMs = static_cast<Id>(*bias);
+        }
+        auto output = traffic.update(input, restartSample ? &*restartSample : nullptr);
+        if (restartSample && (paired || std::any_of(output.rows.begin(), output.rows.end(),
+                                                    [](const auto& row) { return row[1] == "Sample"; })))
+            restartSample.reset();
         trafficInterrupted = false;
         alertDevices(output.alerts);
         if (!output.rows.empty()) {

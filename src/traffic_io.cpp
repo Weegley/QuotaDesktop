@@ -5,6 +5,7 @@
 #include <objbase.h>
 
 #include "traffic_io.h"
+#include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
 #include <exception>
@@ -15,6 +16,9 @@
 
 namespace quota {
 namespace fs = std::filesystem;
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(TrafficCheckpoint, accountKey, ip, guid, resetUtc, period, session, carrier,
+                                  addressCreated, utc, elapsed, quotaElapsed, sleepMs, received, sent,
+                                  lastReceived, lastSent, pendingBytes, used, lastUsed, limit)
 namespace {
 using namespace std::chrono;
 
@@ -213,9 +217,73 @@ TrafficCounters sampleTraffic(const std::string& localIp, const std::string& ada
     return result;
 }
 
+namespace {
+constexpr auto checkpointFile = L"traffic-resume.json";
+constexpr DWORD maxCheckpoint = 16384;
+
+// A Stop can land in tomorrow's CSV. Track the sample file and any later log, so a
+// locked, unconsumed checkpoint cannot be replayed after another run wrote new rows.
+nlohmann::json logEvidence(const fs::path& directory, const std::string& date) {
+    const std::wstring day(date.begin(), date.end());
+    if (!parseDay(day))
+        throw std::runtime_error("Invalid traffic checkpoint date");
+    nlohmann::json files = nlohmann::json::object();
+    for (const auto& item : fs::directory_iterator(directory)) {
+        const auto name = item.path().filename().wstring();
+        if (name.size() != 22 || !name.starts_with(L"traffic-") || !name.ends_with(L".csv"))
+            continue;
+        const auto part = name.substr(8, 10);
+        if (part < day || !parseDay(part))
+            continue;
+        const auto attrs = GetFileAttributesW(item.path().c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+            continue;
+        files[std::string(part.begin(), part.end())] = {item.file_size(),
+                                                       item.last_write_time().time_since_epoch().count()};
+    }
+    return files;
+}
+} // namespace
+
+// Only accept a single, ordinary file. Delete through the same handle before returning its contents.
+std::optional<TrafficCheckpoint> takeTrafficCheckpoint(const fs::path& directory) {
+    if (!fs::exists(directory))
+        return {};
+    requireDirectory(directory);
+    const auto path = directory / checkpointFile;
+    if (!fs::exists(path))
+        return {};
+    LogFile file(path, false);
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(file.handle, &info) || info.nNumberOfLinks != 1 ||
+        (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        throw std::runtime_error("Unsafe traffic checkpoint");
+    if (info.nFileSizeHigh || info.nFileSizeLow > maxCheckpoint)
+        return {};
+    std::string data(info.nFileSizeLow, '\0');
+    DWORD count = 0;
+    if (!ReadFile(file.handle, data.data(), DWORD(data.size()), &count, nullptr) || count != data.size())
+        throw std::runtime_error("Cannot read traffic checkpoint");
+    try {
+        const auto doc = nlohmann::json::parse(data);
+        if (doc.at("format") != "QuotaDesktop.Traffic.1")
+            return {};
+        FILE_DISPOSITION_INFO remove{TRUE};
+        if (!SetFileInformationByHandle(file.handle, FileDispositionInfo, &remove, sizeof(remove)))
+            throw std::runtime_error("Cannot consume traffic checkpoint");
+        const auto date = doc.at("day").get<std::string>();
+        if (!doc.at("files").contains(date) || logEvidence(directory, date) != doc.at("files"))
+            return {};
+        return doc.at("sample").get<TrafficCheckpoint>();
+    } catch (const nlohmann::json::exception&) {
+        return {};
+    }
+}
 void clearTrafficLogs(const fs::path& directory) {
-    if (fs::exists(directory))
+    if (fs::exists(directory)) {
+        takeTrafficCheckpoint(directory);
         cleanup(directory, {});
+    }
 }
 
 TrafficWriter::TrafficWriter(fs::path path) : directory(std::move(path)) {
@@ -227,6 +295,10 @@ TrafficWriter::TrafficWriter(fs::path path) : directory(std::move(path)) {
 }
 
 TrafficWriter::~TrafficWriter() {
+    finish();
+}
+
+void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint) {
     if (worker.joinable()) {
         {
             std::lock_guard lock(mutex);
@@ -235,6 +307,29 @@ TrafficWriter::~TrafficWriter() {
         wake.notify_one();
         worker.join();
     }
+    if (!checkpoint || writeFailed || failed || lastSampleFile.empty())
+        return;
+    requireDirectory(directory);
+    const auto date = lastSampleFile.filename().string().substr(8, 10);
+    const nlohmann::json doc = {{"format", "QuotaDesktop.Traffic.1"}, {"sample", *checkpoint},
+                                {"day", date}, {"files", logEvidence(directory, date)}};
+    const auto bytes = doc.dump();
+    if (bytes.size() > maxCheckpoint)
+        throw std::runtime_error("Traffic checkpoint too large");
+    // Publish a complete document without overwriting an unrecognized file.
+    const auto path = directory / checkpointFile;
+    const auto temp = directory / (L"traffic-resume-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (h == INVALID_HANDLE_VALUE)
+        throw std::runtime_error("Cannot create traffic checkpoint");
+    DWORD count = 0;
+    const bool ok = WriteFile(h, bytes.data(), DWORD(bytes.size()), &count, nullptr) && count == bytes.size();
+    CloseHandle(h);
+    if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        throw std::runtime_error("Cannot write traffic checkpoint");
+    }
 }
 
 void TrafficWriter::enqueue(TrafficRow row) {
@@ -242,7 +337,7 @@ void TrafficWriter::enqueue(TrafficRow row) {
     size_t budget = 1024 * 1024;
     for (const auto& value : row) {
         if (value.size() > budget) {
-            failed = true;
+            failed = writeFailed = true;
             return;
         }
         budget -= value.size();
@@ -250,13 +345,13 @@ void TrafficWriter::enqueue(TrafficRow row) {
     try {
         std::lock_guard lock(mutex);
         if (!worker.joinable() || row.size() != columns || pending.size() >= 64) {
-            failed = true;
+            failed = writeFailed = true;
             return;
         }
         pending.push_back(std::move(row));
         wake.notify_one();
     } catch (...) {
-        failed = true;
+        failed = writeFailed = true;
     }
 }
 
@@ -280,13 +375,16 @@ void TrafficWriter::run() {
                 throw std::runtime_error("Invalid traffic timestamp");
             fs::create_directories(directory);
             requireDirectory(directory);
-            LogFile(directory / (L"traffic-" + date + L".csv"), true).append(csv(row));
+            const auto file = directory / (L"traffic-" + date + L".csv");
+            LogFile(file, true).append(csv(row));
+            if (row[1] == "Sample")
+                lastSampleFile = file;
             if (day != lastCleanup) {
                 lastCleanup = day;
                 cleanup(directory, *day - std::chrono::days(30));
             }
         } catch (...) {
-            failed = true;
+            failed = writeFailed = true;
         }
     }
 }

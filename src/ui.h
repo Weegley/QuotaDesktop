@@ -82,6 +82,7 @@ struct DebugLog {
     Response request(Client& client, const std::string& method, const std::string& path,
                      const std::string& body = {});
 };
+std::optional<ULONGLONG> sleepTimeMs();
 struct Session {
     std::atomic_bool cancelled = false, wake = false;
     // Only the worker updates the sleep counter and touches Core during a request.
@@ -135,6 +136,8 @@ class Frame : public wxFrame {
     void updateDeviceNames();
     void forgetComputerNames();
     TrafficMonitor traffic;
+    std::optional<TrafficCheckpoint> restartSample;
+    void finishTraffic();
     std::unique_ptr<TrafficWriter> trafficWriter;
     bool monitoring = false, trafficInterrupted = false;
     std::string trafficAdapter;

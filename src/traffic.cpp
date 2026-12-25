@@ -88,7 +88,40 @@ bool TrafficMonitor::needsSample(Id elapsed) const {
     return logging && elapsed - sampledAt >= 60;
 }
 
-TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
+std::optional<TrafficCheckpoint> TrafficMonitor::checkpoint() const {
+    if (!logging || !previous || !previousQuota || previous->interrupted || previousQuota->reset ||
+        !previousQuota->localBytes || !carrier)
+        return {};
+    const auto& p = *previous;
+    const auto& c = p.counters;
+    const auto& q = *previousQuota;
+    if (!c.valid || c.guid.empty() || !c.addressCreated || p.accountKey.empty() || !p.session || p.ip.empty() ||
+        p.sleepMs < 0 || q.resetUtc.empty())
+        return {};
+    return TrafficCheckpoint{p.accountKey, p.ip, c.guid, q.resetUtc, q.period, p.session, carrier,
+                             c.addressCreated, p.utc, sampledAt, q.elapsed, p.sleepMs, c.received, c.sent,
+                             p.lastReceived, p.lastSent, *q.localBytes, q.used, q.lastUsed, q.limit};
+}
+
+static bool continuous(const TrafficCheckpoint& p, const TrafficInput& in, const std::string& ip) {
+    const auto& s = in.snap;
+    const auto& c = in.counters;
+    // Tick count includes sleep. Cross-check wall time, sleep bias and the IP creation timestamp.
+    if (p.elapsed < 0 || p.quotaElapsed < 0 || p.quotaElapsed > p.elapsed || p.utc <= 0 || in.utc < p.utc ||
+        in.elapsed < p.elapsed || std::abs((in.utc - p.utc) - (in.elapsed - p.elapsed)) > 2 ||
+        p.sleepMs < 0 || in.sleepMs < 0 || std::abs(in.sleepMs - p.sleepMs) > 1000)
+        return false;
+    return !in.discontinuity && !p.accountKey.empty() && p.accountKey == in.accountKey && s.trusted &&
+           s.authenticated && s.ownerKnown && s.connected && !s.foreign && p.session && p.session == s.sessionId &&
+           s.carrierRead && p.carrier && p.carrier == s.carrierId && !p.resetUtc.empty() &&
+           p.resetUtc == s.resetUtc && p.period == s.period && p.limit == s.limit && p.used >= 0 &&
+           p.lastUsed >= p.used && s.used >= p.lastUsed && c.valid && !ip.empty() && ip == p.ip &&
+           !p.guid.empty() && p.guid == c.guid && p.addressCreated && p.addressCreated == c.addressCreated &&
+           p.received <= p.lastReceived && p.lastReceived <= c.received && p.sent <= p.lastSent &&
+           p.lastSent <= c.sent && (p.pendingBytes <= p.received || p.pendingBytes - p.received <= p.sent);
+}
+
+TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckpoint* resume) {
     TrafficOutput out;
     auto addRow = [&](const char* event) -> TrafficRow& {
         auto& row = out.rows.emplace_back(Columns);
@@ -212,10 +245,23 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
         return out;
 
     const auto& c = in.counters;
+    const bool restored = resume && !previous && quota && continuous(*resume, in, ip);
+    if (restored) {
+        const auto& p = *resume;
+        auto counters = c;
+        counters.received = p.received;
+        counters.sent = p.sent;
+        previous = Sample{counters, ip, p.accountKey, p.session, p.utc, p.sleepMs};
+        previousQuota = QuotaSample{p.quotaElapsed, p.resetUtc, p.period, p.used, p.limit, p.lastUsed,
+                                    false, p.pendingBytes};
+        sampledAt = p.elapsed;
+    }
     if (previous) {
         // A reset can be hidden by subsequent traffic before the next full minute.
         // Track these checks independently of the two values used for subtraction.
         auto& old = *previous;
+        if (in.poll && (s.sessionId != old.session || in.accountKey != old.accountKey))
+            old.session = 0;
         if (in.discontinuity || (in.poll && !ip.empty() && ip != old.ip))
             old.interrupted = true;
         if (old.counters.valid && (c.valid || !c.note.empty())) {
@@ -234,7 +280,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
     }
     // A fallback has no simultaneous server reading. Resume alignment at the next real quota poll.
     // Poll scheduling uses request start times, which can precede completion by a second or two.
-    const bool aligned = quota && (!previousQuota || previousQuota->elapsed != sampledAt ||
+    const bool aligned = quota && (restored || !previousQuota || previousQuota->elapsed != sampledAt ||
                                    in.elapsed - sampledAt >= 58);
     if (!aligned && !((in.fallback || in.poll) && needsSample(in.elapsed)))
         return out;
@@ -244,6 +290,8 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
     row[AdapterName] = c.name;
     row[AdapterGuid] = c.guid;
     row[Notes] = c.note;
+    if (restored)
+        append(row[Notes], "resumed after restart");
     if (c.valid) {
         row[ReceivedBytes] = std::to_string(c.received);
         row[SentBytes] = std::to_string(c.sent);
@@ -289,7 +337,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
         }
         if (quota && base.reset)
             append(row[Notes], "quota reset or changed");
-        else if (quota && in.elapsed > base.elapsed) {
+        else if (quota && (restored || in.elapsed > base.elapsed)) {
             const double delta = s.used - base.used;
             row[QuotaDeltaMB] = mb(delta);
             if (base.elapsed != sampledAt)
@@ -302,7 +350,8 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
     }
     if (quota)
         previousQuota = QuotaSample{in.elapsed, s.resetUtc, s.period, s.used, s.limit};
-    previous = Sample{c, ip};
+    previous = Sample{c, ip, in.accountKey, s.connected && s.ownerKnown && !s.foreign ? s.sessionId : 0,
+                      in.utc, in.sleepMs};
     sampledAt = in.elapsed;
     return out;
 }

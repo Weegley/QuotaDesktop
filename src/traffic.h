@@ -13,6 +13,13 @@ struct TrafficCounters {
     bool valid = false;
     Id addressCreated = 0;
 };
+// A continuation is valid only for the same verified session and Windows counter lifetime.
+struct TrafficCheckpoint {
+    std::string accountKey, ip, guid, resetUtc, period;
+    Id session, carrier, addressCreated, utc, elapsed, quotaElapsed, sleepMs;
+    std::uint64_t received, sent, lastReceived, lastSent, pendingBytes;
+    double used, lastUsed, limit;
+};
 struct TrafficInput {
     std::string key, account, ip;
     Id utc = 0, elapsed = 0; // UTC epoch seconds, monotonic seconds
@@ -23,6 +30,8 @@ struct TrafficInput {
     TrafficCounters counters;
     bool fallback = false;
     std::map<Id, std::string> computerNames;
+    std::string accountKey;
+    Id sleepMs = -1;
 };
 struct TrafficOutput {
     std::vector<TrafficRow> rows;
@@ -30,14 +39,16 @@ struct TrafficOutput {
 };
 class TrafficMonitor {
 public:
-    TrafficOutput update(const TrafficInput& input);
+    TrafficOutput update(const TrafficInput& input, const TrafficCheckpoint* resume = nullptr);
+    std::optional<TrafficCheckpoint> checkpoint() const;
     bool needsSample(Id elapsed) const;
     TrafficRow nameResolved(Id utc, const std::string& ip, const std::string& name) const;
 
 private:
     struct Sample {
         TrafficCounters counters;
-        std::string ip;
+        std::string ip, accountKey;
+        Id session, utc, sleepMs;
         std::uint64_t lastReceived = counters.received, lastSent = counters.sent;
         bool interrupted = false;
     };

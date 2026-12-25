@@ -1,3 +1,13 @@
+## v1.0.18
+
+### What's new
+
+- Traffic logging now includes the interval across a normal restart or update when the same session and counters can be verified. This works from the second launch of a version that saves readings.
+
+### Что нового
+
+- Журнал расхода учитывает промежуток между штатным выходом и следующим запуском, в том числе при обновлении. Для этого программа проверяет сессию и непрерывность счётчиков. Функция работает со второго запуска версии, которая сохраняет показания.
+
 ## v1.0.18.16
 
 > [v1.0.18.16](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.16)

@@ -35,10 +35,10 @@ struct Fixture {
         s.used = 12.25;
         s.resetUtc = "2024-01-02T00:00:00Z";
     }
-    TrafficOutput run(Id seconds) {
+    TrafficOutput run(Id seconds, const TrafficCheckpoint* resume = nullptr) {
         in.utc = 1'704'067'170 + seconds;
         in.elapsed = seconds;
-        return monitor.update(in);
+        return monitor.update(in, resume);
     }
 };
 TrafficRow event(const TrafficOutput& out, const std::string& name) {
@@ -243,6 +243,69 @@ void stale() {
     f.s.used += 5;
     CHECK(event(f.run(130), "Sample")[8] == "5");
 }
+void restarts() {
+    Fixture f;
+    f.in.accountKey = "ship-account";
+    f.in.sleepMs = 500;
+    f.run(100);
+    auto saved = f.monitor.checkpoint();
+    CHECK(saved);
+    f.monitor = {};
+    f.in.counters.received += 2'618'038;
+    auto resumed = event(f.run(105, &*saved), "Sample");
+    CHECK(resumed[8] == "0" && resumed[18] == "2618038" && resumed[20] == "-2.618038" &&
+          resumed[21] == "5" && resumed[29] == "resumed after restart");
+    f.in.counters.sent += 633927;
+    f.s.used += 4.09;
+    auto normal = event(f.run(165), "Sample");
+    CHECK(normal[8] == "4.09" && normal[18] == "633927" && normal[20] == "3.456073");
+    // The last local interval was already logged, but still belongs in the quota comparison.
+    f.in.freshQuota = false;
+    f.in.counters.sent += 120000;
+    CHECK(event(f.run(225), "Sample")[18] == "120000");
+    saved = f.monitor.checkpoint();
+    CHECK(saved && saved->pendingBytes == 120000);
+    f.monitor = {};
+    f.in.freshQuota = true;
+    f.in.counters.received += 130000;
+    f.s.used += 1;
+    auto bridged = event(f.run(230, &*saved), "Sample");
+    CHECK(bridged[8] == "1" && bridged[18] == "130000" && bridged[20] == "0.75");
+    CHECK(bridged[29].find("65 s") != std::string::npos);
+    saved = f.monitor.checkpoint();
+    CHECK(saved && saved->pendingBytes == 0);
+    f.monitor = {};
+    ++f.in.counters.sent;
+    f.s.used += 0.01;
+    auto rapid = event(f.run(230, &*saved), "Sample");
+    CHECK(rapid[18] == "1" && rapid[8] == "0.01" && rapid[20] == "0.009999");
+    auto reject = [&](auto change) {
+        auto bad = *saved;
+        change(bad);
+        f.monitor = {};
+        auto fresh = event(f.run(235, &bad), "Sample");
+        CHECK(fresh[8].empty() && fresh[18].empty() && fresh[20].empty());
+    };
+    reject([](auto& p) { p.accountKey = "other"; });
+    reject([](auto& p) { ++p.session; });
+    reject([](auto& p) { ++p.carrier; });
+    reject([](auto& p) { p.guid = "{B}"; });
+    reject([](auto& p) { ++p.addressCreated; });
+    reject([](auto& p) { p.ip = "192.0.2.3"; });
+    reject([](auto& p) { ++p.limit; });
+    reject([](auto& p) { p.period = "other"; });
+    reject([](auto& p) { p.resetUtc.clear(); });
+    reject([](auto& p) { p.sleepMs += 10000; });
+    reject([](auto& p) { p.utc -= 100; });
+    reject([](auto& p) { p.elapsed += 1000; });
+    reject([](auto& p) { p.lastSent += 50; });
+    reject([](auto& p) { p.pendingBytes = UINT64_MAX; });
+    reject([](auto& p) { ++p.lastUsed; });
+    f.in.discontinuity = true;
+    reject([](auto&) {});
+    f.run(240);
+    CHECK(!f.monitor.checkpoint());
+}
 void quotaGaps() {
     Fixture f;
     f.s.limit = 102400;
@@ -324,6 +387,7 @@ int main() {
         resetsBetweenSamples();
         stale();
         quotaGaps();
+        restarts();
         std::cout << "Traffic tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

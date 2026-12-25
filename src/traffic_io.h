@@ -16,6 +16,8 @@ public:
     explicit TrafficWriter(std::filesystem::path directory);
     ~TrafficWriter();
     void enqueue(TrafficRow row);
+    // Drain the queue and persist a continuation only after all CSV writes succeeded.
+    void finish(const std::optional<TrafficCheckpoint>& checkpoint = {});
     bool takeError() { return failed.exchange(false); }
 
 private:
@@ -24,10 +26,14 @@ private:
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<TrafficRow> pending;
-    std::atomic_bool failed = false;
+    std::atomic_bool failed = false, writeFailed = false;
     bool stopping = false;
+    std::filesystem::path lastSampleFile;
     std::thread worker;
 };
+
+// Consumes the checkpoint before starting a new log. Never reuse it after a crash.
+std::optional<TrafficCheckpoint> takeTrafficCheckpoint(const std::filesystem::path& directory);
 
 // Explicit application data reset only. Drain the writer before calling.
 void clearTrafficLogs(const std::filesystem::path& directory);

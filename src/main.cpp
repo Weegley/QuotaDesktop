@@ -100,6 +100,15 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     prefs.resumeVersion.clear();
     prefs.resumeTab = prefs.resumeSettings = -1;
     build();
+    if (!demo) {
+        try {
+            auto saved = takeTrafficCheckpoint(trafficLogDirectory());
+            if (prefs.trafficLog)
+                restartSample = std::move(saved);
+        } catch (...) {
+            trafficError();
+        }
+    }
     loadProfile(false);
     if (resume) {
         prefs.compact = compact;
@@ -164,7 +173,7 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
-    trafficUpdate(nullptr, true);
+    finishTraffic();
     flushDebug();
     if (helpButton)
         ::ShowWindow(helpButton, SW_HIDE);

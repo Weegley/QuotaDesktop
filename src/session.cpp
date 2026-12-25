@@ -1,15 +1,14 @@
 #include "ui.h"
 #include <cstdio>
 namespace quota {
-namespace {
 std::optional<ULONGLONG> sleepTimeMs() {
     ULONGLONG awake = 0;
     const auto uptime = GetTickCount64();
-    if (!QueryUnbiasedInterruptTime(&awake) || awake / 10000 > uptime || GetTickCount64() - uptime > 100)
+    if (!QueryUnbiasedInterruptTime(&awake) || GetTickCount64() - uptime > 100)
         return std::nullopt;
-    return uptime - awake / 10000;
+    // Before the first sleep the higher-resolution clock may be slightly ahead of GetTickCount64.
+    return uptime - (std::min)(uptime, awake / 10000);
 }
-} // namespace
 
 bool Session::wakePending(std::optional<ULONGLONG> current) {
     // Clock bias covers a missed power notification. A slow request or a
