@@ -73,6 +73,7 @@ inline wxCheckBox* check(wxWindow* p, wxSizer* z, wxString text, bool on) {
     return w;
 }
 // Workers never touch wx controls or retain a pointer to the frame.
+std::string logTimestamp();
 struct DebugLog {
     std::mutex mutex;
     std::deque<std::string> lines;
@@ -159,12 +160,20 @@ class Frame : public wxFrame {
     wxChoice *profiles{}, *channel{}, *filter{};
     wxListCtrl *devices{}, *totals{}, *days{};
     struct LogEntry {
-        uint64_t order;
+        Clock::time_point added;
         int level;
-        wxString line;
+        std::string line;
     };
-    uint64_t logOrder = 0;
-    std::deque<LogEntry> history, debugHistory;
+    std::deque<LogEntry> history;
+    // deque end insertions preserve references. Remove the index entry before expiring its row.
+    std::deque<const LogEntry*> logRows;
+    wxButton *olderLog{}, *newerLog{};
+    static constexpr size_t logPageSize = 1000;
+    size_t logEnd = 0; // Zero follows the newest page.
+    int logFilter = -1;
+    void addLog(int level, std::string line, Clock::time_point added = Clock::now());
+    void showLogPage();
+    std::string logText() const;
     std::shared_ptr<DebugLog> debugLog = std::make_shared<DebugLog>();
     void flushDebug();
     Clock::time_point checkStarted{}, downloadStarted{};

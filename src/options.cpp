@@ -421,8 +421,8 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
     auto* closeToTray = general->check(t("Close to tray", "Закрывать в трей"), p.closeToTray);
     auto* logfile =
         general->check(t("Save a log in the temporary folder", "Сохранять журнал во временной папке"), p.logFile);
-    general->note(t("The log uses up to three 2 MB files in %TEMP%\\QuotaDesktop.",
-                    "Журнал занимает до трёх файлов по 2 МБ в %TEMP%\\QuotaDesktop."));
+    general->note(t("Up to three daily logs (UTC) in %TEMP%\\QuotaDesktop.",
+                    "До трёх суточных журналов (UTC) в %TEMP%\\QuotaDesktop."));
 
     auto* autoProfile = general->check(t("All profiles: switch automatically, prefer Ethernet",
                                          "Все профили: переключать автоматически, приоритет LAN"),

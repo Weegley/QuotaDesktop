@@ -249,6 +249,22 @@ void Frame::portal(bool webmail) {
         origin += "/";
     wxLaunchDefaultBrowser(origin + (webmail ? "webmail" : ""));
 }
+static bool matchesLog(int filter, int level) {
+    return filter == 0 || (filter == 6 ? level != 4 : filter == level + 1);
+}
+void Frame::addLog(int level, std::string line, Clock::time_point added) {
+    while (!history.empty() && added - history.front().added > 24h) {
+        if (!logRows.empty() && logRows.front() == &history.front()) {
+            logRows.pop_front();
+            if (logEnd && --logEnd == 0)
+                logEnd = (std::min)(logPageSize, logRows.size());
+        }
+        history.pop_front();
+    }
+    history.push_back({added, level, std::move(line)});
+    if (matchesLog(logFilter, level))
+        logRows.push_back(&history.back());
+}
 void Frame::flushDebug() {
     std::deque<std::string> batch;
     {
@@ -257,16 +273,15 @@ void Frame::flushDebug() {
     }
     if (batch.empty())
         return;
+    const auto previousRows = logRows.size();
     std::string file;
-    for (const auto& line : batch) {
-        debugHistory.push_back({++logOrder, 4, W(line)});
-        if (debugHistory.size() > 4000)
-            debugHistory.pop_front();
+    for (auto& line : batch) {
         if (!demo && prefs.logFile) {
             if (!file.empty())
                 file += "\r\n";
             file += line;
         }
+        addLog(4, std::move(line));
     }
     if (!file.empty())
         try {
@@ -274,41 +289,54 @@ void Frame::flushDebug() {
         } catch (...) {
             prefs.logFile = false;
         }
-    if (logView && book->GetSelection() == 4 && (filter->GetSelection() == 0 || filter->GetSelection() == 5))
-        renderLog();
+    if (logView && book->GetSelection() == 4 &&
+        (logRows.size() != previousRows || matchesLog(filter->GetSelection(), 4)))
+        showLogPage();
 }
 void Frame::record(int level, wxString text) {
     flushDebug();
     static const char* levels[] = {"INFO", "OK", "WARN", "ERROR"};
-    auto line = now() + "   " + levels[level] + "   " + text;
-    history.push_back({++logOrder, level, line});
-    if (history.size() > 1000)
-        history.pop_front();
+    auto line = logTimestamp() + "   " + levels[level] + "   " + S(text);
+    addLog(level, line);
     if (logView)
-        renderLog();
+        showLogPage();
     if (!demo && prefs.logFile)
         try {
-            appendLog(logPath(), S(line));
+            appendLog(logPath(), line);
         } catch (...) {
             prefs.logFile = false;
         }
 }
 void Frame::renderLog() {
-    wxString text;
-    int n = filter->GetSelection();
-    auto pos = logView->GetInsertionPoint();
-    // Keep the last 1000 ordinary messages even during rapid quota retries.
-    auto traceIt = n == 0 || n == 5 ? debugHistory.begin() : debugHistory.end();
-    for (const auto& entry : history) {
-        while (traceIt != debugHistory.end() && traceIt->order < entry.order)
-            text += (traceIt++)->line + "\n";
-        if (!n || n == 6 || entry.level + 1 == n)
-            text += entry.line + "\n";
+    logFilter = filter->GetSelection();
+    logRows.clear();
+    for (const auto& entry : history)
+        if (matchesLog(logFilter, entry.level))
+            logRows.push_back(&entry);
+    logEnd = 0;
+    showLogPage();
+}
+void Frame::showLogPage() {
+    if (logFilter != filter->GetSelection()) {
+        renderLog();
+        return;
     }
-    while (traceIt != debugHistory.end())
-        text += (traceIt++)->line + "\n";
-    logView->ChangeValue(text);
-    logView->ShowPosition(autoScroll->IsChecked() ? logView->GetLastPosition() : pos);
+    const auto end = logEnd ? logEnd : logRows.size();
+    const auto begin = end > logPageSize ? end - logPageSize : 0;
+    olderLog->Enable(begin != 0);
+    newerLog->Enable(end < logRows.size());
+    std::string text;
+    for (auto i = begin; i < end; ++i)
+        text += logRows[i]->line + "\n";
+    const auto pos = logView->GetInsertionPoint();
+    logView->ChangeValue(W(text));
+    logView->ShowPosition(!logEnd && autoScroll->IsChecked() ? logView->GetLastPosition() : pos);
+}
+std::string Frame::logText() const {
+    std::string text;
+    for (const auto* entry : logRows)
+        text += entry->line + "\n";
+    return text;
 }
 void Frame::notify(int bit, wxString text) {
     record(bit == 0 || bit == 2 || bit == 3 || bit == 7 ? 1 : 2, text);
@@ -374,7 +402,8 @@ void Frame::writeFile(bool csv) {
             for (auto& d : c.days)
                 out << quote(c.name) << "," << quote(d.date) << "," << d.mb << "\r\n";
     } else
-        out << S(logView->GetValue());
+        for (const auto* entry : logRows)
+            out << entry->line << "\r\n";
     out.close();
     if (!out)
         tell(T("Save failed", "Ошибка сохранения"));

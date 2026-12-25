@@ -29,12 +29,16 @@ bool Session::consumeWake(std::optional<ULONGLONG> current) {
     return true;
 }
 
-void DebugLog::add(std::string text) {
+std::string logTimestamp() {
     SYSTEMTIME t{};
     GetLocalTime(&t);
     char stamp[40];
-    std::snprintf(stamp, sizeof(stamp), "%02d:%02d:%02d.%03d   DEBUG   ", t.wHour, t.wMinute, t.wSecond,
-                  t.wMilliseconds);
+    std::snprintf(stamp, sizeof(stamp), "%04d-%02d-%02d %02d:%02d:%02d.%03d", t.wYear, t.wMonth,
+                  t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    return stamp;
+}
+void DebugLog::add(std::string text) {
+    auto stamp = logTimestamp() + "   DEBUG   ";
     std::lock_guard lock(mutex);
     if (lines.size() >= 2048)
         lines.pop_front();

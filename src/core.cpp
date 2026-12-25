@@ -459,6 +459,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
     debug.imbue(std::locale::classic());
     debug.precision(12);
     const char* renewal = nullptr;
+    bool retryScheduled = false;
     auto text = [&](const char* en, const char* ru) { return std::string(r.russian ? ru : en); };
     auto finish = [&](std::string message = {}, bool error = false) {
         s.message = std::move(message);
@@ -467,6 +468,19 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             s.loggedOut = true;
         auto result = snapshotAt(now);
         if (s.changed) {
+            // Manual requests may return before the quota branch (e.g. denied
+            // wallet history). Keep the pending logout for this session only.
+            if (walletRetrySession && walletRetrySession == s.sessionId && s.connected &&
+                s.quotaBlocked && o.protectWallet && now < retryAt) {
+                retryScheduled = true;
+                nextPoll = (std::min)(nextPoll, retryAt);
+            }
+            // Only consecutive failed attempts climb the retry ladder. A
+            // confirmed quota stop also completes a successful server check.
+            if (!retryScheduled) {
+                failureCount = 0;
+                retryAt = walletRetrySession = 0;
+            }
             if (renewal)
                 debug << "renew=" << renewal << " nextRenewSec=" << result.nextRenew << ' ';
             if (s.quotaKnown && nextQuota > now)
@@ -520,12 +534,20 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.changed = false;
         return finish(s.message, s.error);
     }
+    // A later transport failure must not revive an expired wallet retry.
+    if (now >= retryAt)
+        walletRetrySession = 0;
     nextPoll = now + std::clamp(o.pollSeconds, 1, 300);
     const Api api{transport};
     bool signedInNow = false;
     auto backoff = [&]() {
         constexpr int delays[] = {5, 15, 30, 60, 120, 300};
-        nextPoll = retryAt = now + delays[failureCount];
+        retryScheduled = true;
+        // An early manual request can fail while a protective logout is pending.
+        // Keep its original deadline even if the network retry would be later.
+        const auto deadline = now + delays[failureCount];
+        retryAt = walletRetrySession && now < retryAt ? (std::min)(retryAt, deadline) : deadline;
+        nextPoll = retryAt;
         failureCount = (std::min)(5, failureCount + 1);
     };
     try {
@@ -737,9 +759,13 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             }
         }
 
+        const bool pendingDisconnect = walletRetrySession && walletRetrySession == s.sessionId && now < retryAt;
+        const bool checkLiveQuota =
+            s.connected && (s.quotaBlocked ? o.protectWallet && sessionCarrier == s.carrierId && !pendingDisconnect
+                                           : s.remaining >= 0 && s.remaining <= o.renewBefore);
         const bool refreshQuota = !tick || previous != s.carrierId || !s.quotaKnown || now >= nextQuota ||
-                                  (s.connected && s.remaining >= 0 && s.remaining <= o.renewBefore) || startup ||
-                                  reconnect != Reconnect::None || sessionEnded || newSession;
+                                  checkLiveQuota || startup || reconnect != Reconnect::None || sessionEnded ||
+                                  newSession;
         Period period;
         if (refreshQuota) {
             const int interval = readQuota(api, s, current, o.protectWallet ? (std::max)(0, o.reserveMB) : -1,
@@ -812,22 +838,33 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 debug << "quotaReset=pending refusedCarrier=" << refusedCarrier << ' ';
             }
         }
+        auto waitForQuota = [&] {
+            // Anchor to the quota read, not the latest session poll. An earlier
+            // server reset is a reason to recheck, never proof of a new period.
+            nextQuota = quotaMeasured + (s.resetSeconds > 0 ? (std::min)(300, s.resetSeconds) : 300);
+            if (!s.connected)
+                nextPoll = nextQuota;
+            else
+                nextPoll = (std::min)(nextPoll, now + 5);
+        };
         if (s.quotaBlocked) {
             debug << "quota=blocked ";
             if (s.connected)
                 renewal = "quota_blocked";
             if (roaming && o.protectWallet) {
+                waitForQuota();
                 debug << "walletProtection=unbound_gateway ";
                 return fail("Quota limit reached. Check connection manually",
                             "Лимит квоты. Проверьте подключение вручную");
             }
-            if (s.connected && tick && o.protectWallet && now >= retryAt) {
+            if (s.connected && tick && o.protectWallet && !pendingDisconnect) {
                 const auto id = s.sessionId;
                 const Id verified = observe(api, s, r.localIp);
                 if (!s.connected || s.sessionId != id || (verified && verified != s.carrierId) ||
                     idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                     return fail("Session changed", "Сессия изменилась");
                 debug << "walletProtection=disconnect ";
+                walletRetrySession = id;
                 auto reply = api.post("Internet/Login/Logout?ipAddress=" + r.localIp);
                 if (!accepted(reply)) {
                     backoff();
@@ -843,6 +880,11 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     return fail("Waiting for disconnect", "Ожидание отключения");
                 }
             }
+            if (s.connected && o.protectWallet) {
+                if (!pendingDisconnect)
+                    nextPoll = (std::min)(nextPoll, now + 5);
+            } else if (s.ownerKnown && !s.foreign && (!refusedCarrier || refusedCarrier == s.carrierId))
+                waitForQuota();
             return finish(text("Quota limit reached", "Достигнут лимит квоты"));
         }
         // Only the profile's Keep session alive option controls the renewal timer.
@@ -896,6 +938,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                         refusedEnd = utc(s.resetUtc);
                         resume = o.afterReset;
                         s.quotaBlocked = true;
+                        waitForQuota();
                         return fail("Quota exceeded", "Квота исчерпана");
                     }
                     if (detail == "User must have a hire") {
@@ -938,7 +981,6 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             if (tick && !o.autoConnect)
                 startup = false;
             debug << "connect=" << (s.paused ? "paused" : awaitingLogin ? "unconfirmed" : "idle") << ' ';
-            failureCount = 0;
             if (sessionEnded)
                 return finish(text("Session ended", "Сессия завершена"));
             if (awaitingLogin)
@@ -961,7 +1003,6 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             s.lastRenew = formatNow("%H:%M:%S");
             renewAttempts = 0;
             renewBaseline = -1;
-            failureCount = 0;
             return finish(text("Session renewed", "Сессия продлена"));
         }
         if (renewBaseline >= 0 && now < renewAt) {
@@ -1009,7 +1050,6 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             renewal = "sent";
             return finish(text("Renew request sent", "Запрос продления отправлен"));
         }
-        failureCount = 0;
         return finish();
     } catch (const Failure& f) {
         debug << "failureStatus=" << f.status << ' ';

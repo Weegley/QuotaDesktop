@@ -26,8 +26,8 @@ struct Fixture {
     double mb = 15.5, limit = 1536;
     bool auth = true, online = true, foreign = false, missing = false, switchId = false;
     bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
-    int shipRequests = 0;
-    bool wrongPost = false, emptyProviders = false;
+    int shipRequests = 0, quotaRequests = 0;
+    bool wrongPost = false, emptyProviders = false, rejectDisconnect = false;
     Response daily{200, R"({"carrierUsage":{"310001":[{"date":"2026-12-21T00:00:00Z","megabyteUsage":2.5}]}})"};
     Response signIn{200, "true"}, connect{200, "true"}, passwordChange{200, "true"};
     std::vector<std::string> posts;
@@ -74,6 +74,8 @@ struct Fixture {
                 return ok(true);
             }
             if (path == "Internet/Login/Logout?ipAddress=" + req.localIp) {
+                if (rejectDisconnect)
+                    return {503, ""};
                 online = false;
                 return ok(true);
             }
@@ -121,11 +123,13 @@ struct Fixture {
         }
         if (path == "Carrier/Available")
             return ok(emptyProviders ? Json::array() : Json::array({carrier}));
-        if (path == "Internet/Quota/Overview")
+        if (path == "Internet/Quota/Overview") {
+            ++quotaRequests;
             return ok({{"mbQuotaEnabled", true},
                        {"timeQuotaEnabled", false},
                        {"quotaCurrency", "USD"},
                        {"maxNumberOfDevices", limitUnknown ? Json(nullptr) : Json(maxDevices)}});
+        }
         if (path == "Internet/Quota/Carrier?carrierId=" + std::to_string(current))
             return ok({{"carrierId", current},
                        {"freeQuota", limit},
@@ -224,22 +228,22 @@ void testQuota() {
     CHECK(f.run(Action::Tick).quotaBlocked && !f.online && f.posts.size() == 1);
     CHECK(f.run(Action::Renew).quotaBlocked && f.posts.size() == 1);
     f.mb = 0;
-    f.now += 30;
+    f.now += 300;
     CHECK(f.run(Action::Tick).quotaBlocked && !f.online && f.posts.size() == 1);
     f.periodStart = f.periodEnd;
     f.periodEnd = "2026-12-24T00:00:00Z";
-    f.now += 90;
+    f.now += 300;
     CHECK(f.run(Action::Tick).quotaBlocked && f.posts.size() == 1); // Server still in the old day.
     f.serverNow = "2026-12-23T00:00:01Z";
     ++f.current;
-    f.now += 90;
+    f.now += 300;
     CHECK(!f.run(Action::Tick).connected && f.posts.size() == 1); // Different channel.
     --f.current;
     f.now += 90;
     f.mb = 1536;
     CHECK(f.run(Action::Tick).quotaBlocked && f.posts.size() == 1);
     f.mb = 0;
-    f.now += 90;
+    f.now += 300;
     CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
     f.current++;
     f.mb = 1536;
@@ -339,6 +343,126 @@ void testQuota() {
     stopped.periodEnd = "2026-12-23T00:00:00Z";
     stopped.now += 5;
     CHECK(stopped.run(Action::Tick).quotaBlocked && stopped.posts.empty());
+}
+void testQuotaPolling() {
+    Fixture idle;
+    idle.online = false;
+    idle.mb = idle.limit;
+    idle.unavailable = true;
+    CHECK(idle.run(Action::Tick).debug.find("retryInSec=5") != std::string::npos);
+    idle.now += 5;
+    idle.unavailable = false;
+    auto stopped = idle.run(Action::Tick);
+    CHECK(stopped.quotaBlocked && stopped.debug.find("pollInSec=300") != std::string::npos);
+    const int requests = idle.shipRequests;
+    idle.now += 299;
+    CHECK(!idle.core.due() && !idle.run(Action::Tick).changed && idle.shipRequests == requests);
+    ++idle.now;
+    CHECK(idle.core.due() && idle.run(Action::Tick).quotaBlocked && idle.quotaRequests == 2);
+    idle.unavailable = true;
+    idle.now += 300;
+    CHECK(idle.run(Action::Tick).debug.find("retryInSec=5") != std::string::npos);
+
+    Fixture reset;
+    reset.periodEnd = "2026-12-22T03:00:20Z";
+    reset.mb = reset.limit;
+    CHECK(reset.run(Action::Tick).quotaBlocked && !reset.online);
+    reset.now += 19;
+    CHECK(!reset.core.due());
+    reset.periodStart = reset.serverNow = reset.periodEnd;
+    reset.periodEnd = "2026-12-23T00:00:00Z";
+    reset.mb = 0;
+    ++reset.now;
+    CHECK(reset.core.due() && reset.run(Action::Tick).connected && reset.posts.size() == 2);
+
+    Fixture denied;
+    denied.online = false;
+    denied.connect = {400, R"({"detail":"MB quota exceeded"})"};
+    CHECK(denied.run(Action::Connect).quotaBlocked);
+    denied.now += 299;
+    CHECK(!denied.core.due() && denied.run(Action::Refresh).quotaBlocked && denied.quotaRequests == 2);
+    ++denied.current;
+    denied.core.refreshSoon();
+    CHECK(denied.run(Action::Tick).carrierId == denied.current && denied.posts.size() == 1);
+    denied.connect = {200, "true"};
+    CHECK(denied.run(Action::Connect).connected && denied.posts.size() == 2);
+
+    Fixture live;
+    live.req.options.protectWallet = false;
+    live.seconds = 200;
+    live.mb = live.limit;
+    CHECK(live.run(Action::Tick).quotaBlocked);
+    live.now += 15;
+    CHECK(live.run(Action::Tick).changed && live.quotaRequests == 1);
+    live.now += 285;
+    CHECK(live.run(Action::Tick).quotaBlocked && live.quotaRequests == 2 && live.posts.empty());
+    ++live.current;
+    live.mb = 0;
+    live.seconds = 3550;
+    live.now += 5;
+    CHECK(!live.run(Action::Tick).quotaBlocked && live.quotaRequests == 3);
+
+    Fixture recovered;
+    recovered.unavailable = true;
+    for (int delay : {5, 15, 30, 60, 120}) {
+        CHECK(recovered.run(Action::Tick).error);
+        recovered.now += delay;
+    }
+    CHECK(recovered.run(Action::Tick).debug.find("retryInSec=300") != std::string::npos);
+    recovered.unavailable = false;
+    recovered.mb = recovered.limit;
+    CHECK(recovered.run(Action::Refresh).quotaBlocked && recovered.posts.empty());
+    recovered.now += 5;
+    CHECK(recovered.core.due() && !recovered.run(Action::Tick).connected && recovered.posts.size() == 1);
+
+    Fixture deniedHistory;
+    deniedHistory.mb = deniedHistory.limit;
+    deniedHistory.rejectDisconnect = deniedHistory.walletDenied = true;
+    CHECK(deniedHistory.run(Action::Tick).error && deniedHistory.posts.size() == 1);
+    deniedHistory.now += 4;
+    CHECK(deniedHistory.run(Action::Wallet).error);
+    deniedHistory.rejectDisconnect = false;
+    ++deniedHistory.now;
+    CHECK(deniedHistory.core.due() && !deniedHistory.run(Action::Tick).connected && deniedHistory.posts.size() == 2);
+
+    Fixture early;
+    early.mb = early.limit;
+    early.rejectDisconnect = true;
+    CHECK(early.run(Action::Tick).error && early.posts.size() == 1);
+    early.now += 4;
+    early.unavailable = true;
+    CHECK(early.run(Action::Refresh).debug.find("retryInSec=1") != std::string::npos);
+    early.unavailable = early.rejectDisconnect = false;
+    ++early.now;
+    CHECK(early.core.due() && !early.run(Action::Tick).connected && early.posts.size() == 2);
+
+    Fixture mixed;
+    mixed.mb = mixed.limit;
+    mixed.rejectDisconnect = true;
+    CHECK(mixed.run(Action::Tick).error && mixed.posts.size() == 1);
+    mixed.now += 5;
+    mixed.unavailable = true;
+    CHECK(mixed.run(Action::Tick).debug.find("retryInSec=15") != std::string::npos);
+    mixed.unavailable = mixed.rejectDisconnect = false;
+    CHECK(mixed.run(Action::Refresh).quotaBlocked);
+    mixed.now += 5;
+    CHECK(mixed.core.due() && !mixed.run(Action::Tick).connected && mixed.posts.size() == 2);
+
+    Fixture wallet;
+    wallet.mb = wallet.limit;
+    wallet.rejectDisconnect = true;
+    CHECK(wallet.run(Action::Tick).error && wallet.posts.size() == 1);
+    wallet.now += 4;
+    CHECK(!wallet.core.due() && wallet.run(Action::Refresh).quotaBlocked);
+    ++wallet.now;
+    CHECK(wallet.core.due() && wallet.run(Action::Tick).error && wallet.posts.size() == 2);
+    wallet.now += 14;
+    CHECK(!wallet.core.due());
+    ++wallet.now;
+    wallet.rejectDisconnect = false;
+    CHECK(wallet.run(Action::Tick).quotaBlocked && !wallet.online && wallet.posts.size() == 3);
+    wallet.now += 299;
+    CHECK(!wallet.core.due());
 }
 void testDebugTrace() {
     Fixture f;
@@ -780,6 +904,7 @@ int main(int argc, char** argv) {
         testOwnership();
         testSession();
         testQuota();
+        testQuotaPolling();
         testDebugTrace();
         testAuth();
         testHire();

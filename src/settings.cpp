@@ -134,7 +134,10 @@ void clearLogs(const fs::path& path) {
 }
 void appendLog(const fs::path& path, const std::string& line) {
     fs::create_directories(path.parent_path());
-    if (fs::exists(path) && fs::file_size(path) + line.size() + 2 > 2 * 1024 * 1024) {
+    // Rotate by UTC day so even busy DEBUG logs retain the previous full day across restarts.
+    using std::chrono::days;
+    using std::chrono::floor;
+    if (fs::exists(path) && floor<days>(fs::last_write_time(path)) < floor<days>(fs::file_time_type::clock::now())) {
         fs::remove(rotated(path, 2));
         for (int i = 1; i >= 0; --i)
             if (fs::exists(rotated(path, i)))
@@ -389,7 +392,10 @@ void settingsTests() {
     auto log = dir / "quota.log";
     appendLog(log, std::string(2 * 1024 * 1024 - 2, 'X'));
     appendLog(log, "OK");
-    check(fs::exists(rotated(log, 1)));
+    check(fs::file_size(log) > 2 * 1024 * 1024);
+    fs::last_write_time(log, fs::file_time_type::clock::now() - std::chrono::hours(25));
+    appendLog(log, "Next day");
+    check(fs::file_size(rotated(log, 1)) > 2 * 1024 * 1024 && fs::file_size(log) == 10);
     clearLogs(log);
     fs::remove(dir);
 }

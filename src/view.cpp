@@ -243,6 +243,16 @@ void Frame::build() {
     r->Add(filter, 1, wxRIGHT, 10);
     filter->Bind(wxEVT_CHOICE, [this](auto&) { renderLog(); });
     autoScroll = check(p, r, T("Auto-scroll", "Автопрокрутка"), true);
+    olderLog = button(p, r, T("Older", "Раньше"), [this] {
+        auto end = logEnd ? logEnd : logRows.size();
+        if (end > logPageSize)
+            logEnd = end - logPageSize;
+        showLogPage();
+    });
+    newerLog = button(p, r, T("Newer", "Позже"), [this] {
+        logEnd = logEnd + logPageSize >= logRows.size() ? 0 : logEnd + logPageSize;
+        showLogPage();
+    });
     logView = new wxTextCtrl(p, wxID_ANY, "", wxDefaultPosition, wxDefaultSize,
                              wxTE_READONLY | wxTE_MULTILINE | wxTE_DONTWRAP);
     z->Add(logView, 1, wxEXPAND | wxTOP | wxBOTTOM, 5);
@@ -251,8 +261,8 @@ void Frame::build() {
         p, r, T("Clear", "Очистить"),
         [this] {
             flushDebug();
+            logRows.clear();
             history.clear();
-            debugHistory.clear();
             renderLog();
             if (!demo)
                 try {
@@ -262,7 +272,7 @@ void Frame::build() {
                 }
         },
         1);
-    button(p, r, T("Copy", "Копировать"), [this] { copy(logView->GetValue()); }, 1);
+    button(p, r, T("Copy", "Копировать"), [this] { copy(W(logText())); }, 1);
     button(p, r, T("Save to file", "Сохранить"), [this] { writeFile(false); }, 1);
     updatePanel = new wxPanel(root);
     updatePanel->SetBackgroundColour("#12344A");

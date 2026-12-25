@@ -128,7 +128,7 @@ public:
                 if (i % 10 == 0)
                     wxYieldIfNeeded();
             }
-            require(frame->debugHistory.size() == 4000 && !frame->history.empty());
+            require(frame->logRows.size() >= 30000 && frame->history.size() >= 30000);
             hook.Unregister();
             delete frame;
             code = 0;

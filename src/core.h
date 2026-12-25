@@ -102,6 +102,7 @@ private:
     Snapshot snapshotAt(Id now) const;
     std::function<Id()> clock_;
     Snapshot state;
+    Id walletRetrySession = 0;
     Id seenSession = 0, sessionCarrier = 0, sessionPeriodEnd = -1, sessionExpires = -1;
     bool explicitCarrier = false;
     std::int64_t nextPoll = 0, nextQuota = 0, retryAt = 0, renewAt = 0, measured = 0, quotaMeasured = 0;

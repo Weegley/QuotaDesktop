@@ -1,3 +1,19 @@
+## v1.0.17
+
+### What's new
+
+- When the quota runs out, the app checks it every five minutes or sooner if the server reports an earlier reset. Wallet protection stays active.
+- A successful check clears the network failure counter. The next outage starts with a five-second retry.
+- Log entries now include the local date and time. Browse the last 24 hours of the current run in pages of 1,000 entries. Copy and Save include all entries matching the filter.
+- Optional file logging now keeps up to three daily files in the temporary folder.
+
+### Что нового
+
+- При исчерпании квоты приложение проверяет её каждые пять минут или раньше, если сервер сообщил о более скором начале нового периода. Защита кошелька продолжает работать.
+- Успешная проверка сбрасывает счётчик сетевых ошибок. При следующем сбое первая повторная попытка выполняется через пять секунд.
+- В журнале появились местная дата и время. За текущий запуск доступны последние 24 часа по 1 000 записей на странице. Копирование и сохранение включают все записи по выбранному фильтру.
+- Если включена запись журнала во временную папку, там хранится до трёх суточных файлов.
+
 ## v1.0.17.11
 
 > [v1.0.17.11](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.11)

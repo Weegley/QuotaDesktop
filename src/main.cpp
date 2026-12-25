@@ -277,8 +277,43 @@ void Frame::selfTest() {
         auto log = logView->GetValue();
         check(log.Contains("DEBUG") && log.Contains("POST Internet/Login/{id}") && log.Contains("HTTP=0") &&
               !log.Contains("987654") && !log.Contains("192.0.2.99") && !log.Contains("private-body"));
+        check(log.size() >= 24 && log[4] == '-' && log[7] == '-' && log[10] == ' ' && log[19] == '.');
+        auto start = Clock::now();
+        addLog(4, "oldest debug", start);
+        for (int i = 0; i < 5000; ++i)
+            addLog(4, "debug filler", start + 12h);
+        addLog(4, "latest debug", start + 24h);
+        showLogPage();
+        check(olderLog->IsEnabled() && !logView->GetValue().Contains("oldest debug") &&
+              logView->GetValue().Contains("latest debug") && logText().find("oldest debug") != std::string::npos);
+        auto browse = [&](wxButton* button) {
+            wxCommandEvent event(wxEVT_BUTTON, button->GetId());
+            check(button->GetEventHandler()->ProcessEvent(event));
+        };
+        for (int i = 0; i < 5; ++i)
+            browse(olderLog);
+        check(!olderLog->IsEnabled() && logView->GetValue().Contains("oldest debug"));
+        for (int i = 0; i < 5; ++i)
+            browse(newerLog);
+        check(!newerLog->IsEnabled() && logView->GetValue().Contains("latest debug"));
+        addLog(4, "one second later", start + 24h + 1s);
+        check(logRows.size() == 5002 && logText().find("oldest debug") == std::string::npos);
+        logRows.clear();
+        history.clear();
         filter->SetSelection(6);
         renderLog();
+        const auto previousPage = book->GetSelection();
+        book->ChangeSelection(4);
+        addLog(0, "expired info", Clock::now() - 25h);
+        showLogPage();
+        check(logView->GetValue().Contains("expired info"));
+        debugLog->add("expire ordinary rows");
+        flushDebug();
+        check(logView->GetValue().empty() && logText().empty());
+        book->ChangeSelection(previousPage);
+        record(0, "date test");
+        auto info = logView->GetValue();
+        check(info.size() >= 24 && info[4] == '-' && info[7] == '-' && info[19] == '.' && info.Contains("INFO"));
     }
     check(downloadStatus(0, 2000000, false).StartsWith("0%"));
     check(downloadStatus(999999, 2000000, true).StartsWith("49%"));
