@@ -223,7 +223,7 @@ void Frame::removeData(bool all) {
             try {
                 trafficUpdate(nullptr, true);
                 trafficWriter.reset();
-                clearTrafficLogs(logPath().parent_path() / L"TrafficLogs");
+                clearTrafficLogs(trafficLogDirectory());
                 clearLogs(logPath());
                 auto path = configPath();
                 std::filesystem::remove(path);

@@ -178,7 +178,7 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
         alertDevices(output.alerts);
         if (!output.rows.empty()) {
             if (!trafficWriter)
-                trafficWriter = std::make_unique<TrafficWriter>(logPath().parent_path() / L"TrafficLogs");
+                trafficWriter = std::make_unique<TrafficWriter>(trafficLogDirectory());
             for (auto& row : output.rows)
                 trafficWriter->enqueue(std::move(row));
         }

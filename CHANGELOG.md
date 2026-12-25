@@ -1,3 +1,13 @@
+## v1.0.18
+
+### What's new
+
+- New application and traffic logs are saved alongside settings in %LOCALAPPDATA%\QuotaDesktop so temporary file cleanup does not erase them. Earlier logs remain in %TEMP%\QuotaDesktop.
+
+### Что нового
+
+- Теперь журнал программы и CSV-файлы расхода трафика сохраняются рядом с настройками в %LOCALAPPDATA%\QuotaDesktop. Очистка временной папки их не затронет. Старые журналы остаются в %TEMP%\QuotaDesktop.
+
 ## v1.0.18.13
 
 > [v1.0.18.13](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.13)

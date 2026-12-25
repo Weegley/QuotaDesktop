@@ -49,6 +49,7 @@ struct Preferences {
 };
 std::filesystem::path configPath();
 std::filesystem::path logPath();
+std::filesystem::path trafficLogDirectory();
 Preferences loadSettings(const std::filesystem::path& path);
 void saveSettings(const Preferences& prefs, const std::filesystem::path& path);
 void appendLog(const std::filesystem::path& path, const std::string& line);

@@ -533,9 +533,9 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
     auto* minimizeToTray = general->check(t("Minimize to tray", "Сворачивать в трей"), p.minimizeToTray);
     auto* closeToTray = general->check(t("Close to tray", "Закрывать в трей"), p.closeToTray);
     auto* logfile =
-        general->check(t("Save a log in the temporary folder", "Сохранять журнал во временной папке"), p.logFile);
-    general->note(t("Up to three daily logs (UTC) in %TEMP%\\QuotaDesktop.",
-                    "До трёх суточных журналов (UTC) в %TEMP%\\QuotaDesktop."));
+        general->check(t("Save the application log", "Сохранять журнал программы"), p.logFile);
+    general->note(t("Up to three daily logs (UTC) in %LOCALAPPDATA%\\QuotaDesktop.",
+                    "До трёх суточных журналов (UTC) в %LOCALAPPDATA%\\QuotaDesktop."));
 
     auto* autoProfile = general->check(t("All profiles: switch automatically, prefer Ethernet",
                                          "Все профили: переключать автоматически, приоритет LAN"),
@@ -546,7 +546,7 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
         check(general, logRow, t("Log traffic usage", "Вести журнал расхода трафика"), p.trafficLog);
     button(general, logRow, t("Open log folder", "Открыть папку журналов"), [&] {
         try {
-            const auto folder = logPath().parent_path() / L"TrafficLogs";
+            const auto folder = trafficLogDirectory();
             std::filesystem::create_directories(folder);
             if (wxLaunchDefaultApplication(folder.wstring()))
                 return;
@@ -555,8 +555,8 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
         wxMessageBox(t("Could not open the traffic log folder.", "Не удалось открыть папку журналов трафика."),
                      dialog.GetTitle(), wxOK | wxICON_WARNING, &dialog);
     });
-    general->note(t("Daily CSV files (UTC) are kept for 31 days in %TEMP%\\QuotaDesktop\\TrafficLogs.",
-                    "Суточные CSV-файлы (UTC) хранятся 31 день в %TEMP%\\QuotaDesktop\\TrafficLogs."));
+    general->note(t("Daily CSV files (UTC) are kept for 31 days in %LOCALAPPDATA%\\QuotaDesktop\\TrafficLogs.",
+                    "Суточные CSV-файлы (UTC) хранятся 31 день в %LOCALAPPDATA%\\QuotaDesktop\\TrafficLogs."));
     auto* deviceRow = row(general->body);
     auto* notifyDevices =
         check(general, deviceRow, t("Notify when new devices connect", "Уведомлять о подключении новых устройств"),

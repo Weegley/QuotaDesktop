@@ -15,13 +15,15 @@ An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x6
 ![Compact mode](docs/screenshots/compact-en.png)
 
 <details>
-<summary>Devices, data usage and profiles</summary>
+<summary>Devices, data usage, profiles and general settings</summary>
 
 ![My Devices](docs/screenshots/devices-en.png)
 
 ![Data usage](docs/screenshots/usage-en.png)
 
 ![Profiles](docs/screenshots/more-en.png)
+
+![General settings](docs/screenshots/settings-en.png)
 
 </details>
 
@@ -42,7 +44,7 @@ Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a 
 - Copy a profile for LAN and Wi-Fi. Automatic selection prefers LAN among eligible profiles with a confirmed server, saved credentials and automatic login. A manual selection lasts until the network changes.
 - Set login, connection, renewal, recovery, timeouts and data reserve per profile. Tray behavior, notifications and appearance are shared. Both window sizes use the same center point.
 - Wi-Fi recovery uses saved Windows profiles without scanning nearby networks or requesting location. An unknown SSID cannot match a specific network. If Windows reports a manual disconnect, recovery pauses until you reconnect to that network on the same adapter.
-- **Remember credentials** saves unfinished input even before login. Automatic sign-in requires a successful manual login first. The password is protected with Windows DPAPI. Profile details and usernames are stored in `%LOCALAPPDATA%\QuotaDesktop\settings.json`. Optional logs go to `%TEMP%\QuotaDesktop`. Do not send diagnostic reports to Dualog.
+- **Remember credentials** saves unfinished input even before login. Automatic sign-in requires a successful manual login first. The password is protected with Windows DPAPI. Profile details and usernames are stored in `%LOCALAPPDATA%\QuotaDesktop\settings.json`. The optional application log is stored in `%LOCALAPPDATA%\QuotaDesktop\quota.log` (up to three daily files, UTC). Do not send diagnostic reports to Dualog.
 
 ## Usage and limits
 
@@ -56,7 +58,7 @@ Automatic renewal pauses if quota or session ownership is unknown or traffic is 
 
 - **Notify when new devices connect** uses Windows tray notifications independently of the other notification switches. The first reliable list is the baseline. Your PC and listed IPs are silent. A confirmed departure followed by a return can trigger another alert. Missing or contradictory responses do not clear the baseline.
 - **Whitelist** is available after sign-in. Add individual IPv4 or IPv6 addresses with optional descriptions, or choose a connected device. You can also right-click an entry in **My Devices**. Names and exclusions apply to this account on this ship. Your PC keeps its own label. All devices remain in the CSV.
-- **Log traffic usage** writes a separate UTF-8 CSV with semicolons and decimal points. **Open log folder** opens `%TEMP%\QuotaDesktop\TrafficLogs`. Files named `traffic-YYYY-MM-DD.csv` use UTC days. The writer keeps 31 days while logging is enabled. Turning logging off leaves existing files intact. Windows may clean the temporary folder. Treat logs as private because they include the account, addresses, interface details and descriptions.
+- **Log traffic usage** writes a separate UTF-8 CSV with semicolons and decimal points. **Open log folder** opens `%LOCALAPPDATA%\QuotaDesktop\TrafficLogs`. Files named `traffic-YYYY-MM-DD.csv` use UTC days. The writer keeps 31 days while logging is enabled. Turning logging off leaves existing files intact. Treat logs as private because they include the account, addresses, interface details and descriptions.
 
 With traffic logging enabled, Quota Desktop looks up listed PCs even in the tray. Otherwise it does so only while **My Devices** is visible. Each lookup uses the verified local IPv4 adapter and is cached for the device session. A successful lookup is logged immediately as `NameResolved` without affecting the next sample. An available NetBIOS name replaces the generic **Device** label. **This PC** and whitelist descriptions stay unchanged. The CSV column `DeviceNetBIOS` contains available IP/name pairs, including the local computer when connected. A name reported by a device is informational. Client isolation, a firewall or disabled NetBIOS may prevent a reply.
 

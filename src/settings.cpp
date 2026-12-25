@@ -39,11 +39,10 @@ fs::path configPath() {
 #endif
 }
 fs::path logPath() {
-#ifdef QUOTA_GUI_UPGRADE_TEST
-    return fs::current_path() / L"quota.log";
-#else
-    return fs::temp_directory_path() / L"QuotaDesktop" / L"quota.log";
-#endif
+    return configPath().parent_path() / L"quota.log";
+}
+fs::path trafficLogDirectory() {
+    return configPath().parent_path() / L"TrafficLogs";
 }
 Preferences loadSettings(const fs::path& path) {
     if (!fs::exists(path))
@@ -431,6 +430,8 @@ void settingsTests() {
     check(!forgotten.current().draft.active && forgotten.current().draft.protectedPassword.empty() &&
           forgotten.current().encrypted.empty() && forgotten.current().username.empty());
     fs::remove(file);
+    check(logPath() == configPath().parent_path() / "quota.log");
+    check(trafficLogDirectory() == configPath().parent_path() / "TrafficLogs");
     auto log = dir / "quota.log";
     appendLog(log, std::string(2 * 1024 * 1024 - 2, 'X'));
     appendLog(log, "OK");
