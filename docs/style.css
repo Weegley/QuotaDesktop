@@ -49,6 +49,7 @@ figcaption { margin-top: 12px; font-size: .79rem; color: var(--muted); text-alig
 .step-number { display: block; margin-bottom: 18px; color: var(--accent); font-size: 1.7rem; font-weight: 300; }
 .steps p, .features p, .formats p, details p { color: var(--muted); margin-bottom: 0; }
 .features { display: grid; grid-template-columns: 1fr 1fr; gap: 36px 64px; margin-top: 36px; }
+.screens { margin: 24px 0 0; text-align: center; color: var(--muted); }
 .features article { padding-left: 20px; border-left: 2px solid var(--accent); }
 .formats, .faq { display: grid; grid-template-columns: .9fr 1.1fr; gap: 64px; align-items: start; }
 table { border-collapse: collapse; width: 100%; font-size: .94rem; }

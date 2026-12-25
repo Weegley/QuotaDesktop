@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Quota Desktop — Dualog client for Windows</title>
-  <meta name="description" content="Track your Dualog data allowance, review daily usage and renew your shipboard internet session automatically. Free portable app for Windows 10 and 11 x64.">
+  <meta name="description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
   <link rel="canonical" href="https://weegley.github.io/QuotaDesktop/">
   <link rel="alternate" hreflang="en" href="https://weegley.github.io/QuotaDesktop/">
   <link rel="alternate" hreflang="ru" href="https://weegley.github.io/QuotaDesktop/ru/">
@@ -14,7 +14,7 @@
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Quota Desktop">
   <meta property="og:title" content="Quota Desktop — Dualog client for Windows">
-  <meta property="og:description" content="Track your Dualog data allowance, review daily usage and renew your shipboard internet session automatically. Free portable app for Windows 10 and 11 x64.">
+  <meta property="og:description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
   <meta property="og:url" content="https://weegley.github.io/QuotaDesktop/">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="ru_RU">
@@ -22,7 +22,7 @@
   <meta property="og:image:alt" content="Quota Desktop showing the active provider, remaining data and time to renewal">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Quota Desktop — Dualog client for Windows">
-  <meta name="twitter:description" content="Track your Dualog data allowance, review daily usage and renew your shipboard internet session automatically. Free portable app for Windows 10 and 11 x64.">
+  <meta name="twitter:description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
   <meta name="twitter:image" content="https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png">
   <script type="application/ld+json">
 {
@@ -36,7 +36,7 @@
     "price": "0",
     "priceCurrency": "USD"
   },
-  "description": "Track your Dualog data allowance, review daily usage and renew your shipboard internet session automatically. Free portable app for Windows 10 and 11 x64.",
+  "description": "Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.",
   "url": "https://weegley.github.io/QuotaDesktop/",
   "sameAs": "https://github.com/Weegley/QuotaDesktop",
   "downloadUrl": "https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip",
@@ -62,7 +62,7 @@
         <p class="eyebrow">Windows · Free · Open source</p>
         <h1 id="intro-title">Quota Desktop <span>Dualog for ship crews.</span></h1>
         <p class="lead">See how much data you have left and renew your internet session automatically.</p>
-        <p>Check the current provider, review daily usage and manage connected devices from one Windows app.</p>
+        <p>Check the current provider, compare daily usage and get notified when a new device connects to your account.</p>
         <div class="actions"><a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Download ZIP for x64 <span aria-hidden="true">↓</span></a>
           <a class="button" href="https://github.com/Weegley/QuotaDesktop">Source code <span aria-hidden="true">↗</span></a>
         </div>
@@ -95,7 +95,20 @@
         <article><h3>Daily usage</h3><p>Compare usage by provider and day using the history available from the ship’s server.</p></article>
         <article><h3>Connected devices</h3><p>See which devices use your account and disconnect a selected session by its IP address.</p></article>
         <article><h3>LAN and Wi-Fi profiles</h3><p>Save a profile for each adapter. When both profiles are available, automatic selection prefers a verified wired connection.</p></article>
+        <article><h3>New device alerts</h3><p>Right-click a device in My Devices to give it a description and add its IP address to the account’s whitelist. Whitelisted devices still appear in the log without triggering alerts.</p></article>
+        <article><h3>Traffic log</h3><p>Compare the change in your Dualog account quota with bytes sent and received by this PC’s network adapter. The app keeps daily CSV files for up to 31 days, using UTC.</p></article>
       </div>
+      <div class="features">
+        <figure class="app-preview">
+          <a href="screenshots/devices-en.png"><img src="screenshots/devices-en.png" width="826" height="745" loading="lazy" alt="My Devices with This PC and AURORA-PC connected"></a>
+          <figcaption>My Devices shows the computer’s NetBIOS name when available. Here it’s AURORA-PC.</figcaption>
+        </figure>
+        <figure class="app-preview">
+          <a href="screenshots/settings-en.png"><img src="screenshots/settings-en.png" width="968" height="873" loading="lazy" alt="General settings with traffic logging and device alerts enabled"></a>
+          <figcaption>Enable logging and alerts separately under More → General settings. Both are off by default.</figcaption>
+        </figure>
+      </div>
+      <p class="screens">More screenshots · <a href="screenshots/usage-en.png">Data Usage</a> · <a href="screenshots/more-en.png">More</a> · <a href="screenshots/compact-en.png">Compact mode</a></p>
     </section>
     <section class="section formats">
       <div><p class="eyebrow">Windows x64</p><h2>What you need</h2>
@@ -113,6 +126,7 @@
         <details><summary>Can I renew a session without Auto connect?</summary><p>Yes. Enable Keep session alive in the profile. Auto connect controls whether the app starts a new session. Renewal only needs an active session and available quota.</p></details>
         <details><summary>What happens when I disconnect?</summary><p>Disconnect pauses automatic connections until you reconnect on this PC or restart the app. Minimizing to the system tray keeps the app running.</p></details>
         <details><summary>Can renewal add data to my plan?</summary><p>No. Renewal extends the session timer. Your allowance and reset date come from the ship’s server. The app stops renewing when the quota is exhausted.</p></details>
+        <details><summary>Does monitoring work in the system tray?</summary><p>Yes. Alerts use the regular device checks. With traffic logging enabled, Quota Desktop also looks up NetBIOS names in the background and saves available names in a separate CSV column.</p></details>
         <details><summary>Where is my password stored?</summary><p>If you save it, Windows protects it with DPAPI for your user account. HTTP sends credentials in clear text. Only sign in on a trusted network.</p></details>
       </div>
     </section>
