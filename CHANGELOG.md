@@ -1,3 +1,13 @@
+## v1.0.18
+
+### What's new
+
+- Data Usage now opens on the active provider every time. Click a provider in the upper table to see its daily usage. Refreshing the data keeps your selection until you leave the tab.
+
+### Что нового
+
+- При каждом открытии вкладки «Расход» выделяется текущий провайдер. Чтобы посмотреть расход другого провайдера по дням, нажмите на его строку в верхней таблице. При обновлении данных выбор сохраняется до ухода с вкладки.
+
 ## v1.0.18.14
 
 > [v1.0.18.14](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.14)

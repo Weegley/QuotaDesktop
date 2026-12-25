@@ -48,7 +48,7 @@ Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a 
 
 ## Usage and limits
 
-The server reports the active provider and quota period. Selecting a provider in **Data Usage** changes the daily history you see. Traffic totals and estimates cover the whole account. The estimate needs at least two minutes of increasing usage.
+The server reports the active provider and quota period. Each time you open **Data Usage**, it shows the active provider’s daily history. Click another row in the upper table to view that provider’s history without switching your connection. Traffic totals and estimates cover the whole account. The estimate needs at least two minutes of increasing usage.
 
 Automatic renewal pauses if quota or session ownership is unknown or traffic is exhausted. Wallet protection can disconnect your own session when the reserve is reached. Delayed statistics may still result in charges. The wallet is read-only. Sign-On is a preview. Webmail and terms open in your browser without the application's cookies.
 

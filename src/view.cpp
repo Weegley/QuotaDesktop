@@ -162,17 +162,14 @@ void Frame::build() {
     label(p, row(z), T("Account usage by provider", "Расход аккаунта по каналам"), true, 1);
     totals =
         table(p, z, {{T("Provider", "Канал"), 155}, {T("Used / limit", "Расход / лимит"), 180}, {"%", 150}}, 54);
-    r = row(z);
-    label(p, r, T("Daily usage", "По дням"), true);
-    channel = new wxChoice(p, wxID_ANY);
-    channel->SetMinSize(FromDIP(wxSize(100, -1)));
-    r->Add(channel, 1);
-    channel->Bind(wxEVT_CHOICE, [this](auto&) {
-        const auto index = channel->GetSelection();
-        if (index >= 0 && size_t(index) < state.carriers.size())
+    totals->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent& event) {
+        const auto index = event.GetIndex();
+        if (index >= 0 && size_t(index) < state.carriers.size()) {
             selectedCarrier = state.carriers[index].id;
-        renderDays();
+            renderDays(index);
+        }
     });
+    dailyTitle = label(p, row(z), T("Daily usage", "По дням"), true, 1);
     days = table(p, z,
                  {{T("Date", "Дата"), 110},
                   {T("Traffic", "Расход"), 115},
@@ -337,6 +334,10 @@ void Frame::build() {
     book->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [this](wxBookCtrlEvent& e) {
         if (e.GetSelection() == 4)
             renderLog();
+        if (e.GetSelection() == 2) {
+            selectedCarrier = 0;
+            renderUsage();
+        }
         usagePending = e.GetSelection() == 2 && !(job.valid() && pending == Action::Usage);
         if (usagePending && !dispatchUsage())
             refreshView();

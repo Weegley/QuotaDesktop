@@ -513,11 +513,24 @@ void Frame::selfTest() {
         inFlight.set_value(Result{});
         job.get();
         check(dispatchUsage() && !usagePending && !dispatchUsage());
+        auto selectedRow = [&] { return totals->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED); };
+        check(selectedRow() == 0 && !selectedCarrier && days->GetItemCount() == 3);
+        totals->SetItemState(1, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+        check(selectedCarrier == 2 && days->GetItemCount() == 2 && dailyTitle->GetLabel().Contains("VSAT"));
+        renderLists();
+        check(selectedRow() == 1 && days->GetItemCount() == 2);
+        book->SetSelection(1);
+        book->SetSelection(2);
+        check(selectedRow() == 0 && !selectedCarrier && days->GetItemCount() == 3 &&
+              dailyTitle->GetLabel().Contains("Starlink"));
+        book->SetSelection(0);
         state.carrierId = 2;
+        book->SetSelection(2);
+        check(selectedRow() == 1 && !selectedCarrier && days->GetItemCount() == 2);
         state.carriers[1].dailyStatus = DailyStatus::Empty;
         state.carriers[1].days.clear();
         renderLists();
-        check(channel->GetSelection() == 1 && !dailyNote->GetLabel().empty());
+        check(selectedRow() == 1 && !dailyNote->GetLabel().empty());
         state.carrierId = 1;
         renderLists();
         book->SetSelection(0);

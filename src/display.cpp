@@ -33,17 +33,19 @@ wxString Frame::sizeText(double mb, int gbDecimals) {
 static wxString bar(double ratio) {
     return wxString(wxUniChar(0x2588), int(std::clamp(ratio, 0., 1.) * 14 + .5));
 }
-void Frame::renderDays() {
+void Frame::renderDays(long n) {
     days->DeleteAllItems();
-    int n = channel->GetSelection();
+    const auto title = T("Daily usage", "По дням");
     dailyMessage.clear();
     if (n < 0 || size_t(n) >= state.carriers.size()) {
+        dailyTitle->SetLabelText(title);
         if (state.usageLoaded)
             dailyMessage = T("No providers returned", "Сервер не вернул каналы");
         dailyNote->SetLabelText(dailyMessage);
         return;
     }
     const auto& carrier = state.carriers[n];
+    dailyTitle->SetLabelText(title + W("   ·   ") + W(carrier.name));
     switch (carrier.dailyStatus) {
     case DailyStatus::Empty:
         dailyMessage = T("No daily entries", "Список по дням пуст");
@@ -126,23 +128,35 @@ void Frame::renderLists() {
             devices->SetItemState(j, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
     }
     devices->Thaw();
-    int chosen = wxNOT_FOUND, active = wxNOT_FOUND;
-    channel->Clear();
+    renderUsage();
+}
+void Frame::renderUsage() {
+    // Restoring a row after polling must not count as a manual provider choice.
+    wxEventBlocker block(totals, wxEVT_LIST_ITEM_SELECTED);
+    long chosen = wxNOT_FOUND, active = wxNOT_FOUND;
+    totals->Freeze();
     totals->DeleteAllItems();
-    for (auto& c : s.carriers) {
-        int index = channel->Append(W(c.name));
-        if (c.id == selectedCarrier)
-            chosen = index;
-        if (c.id == s.carrierId)
-            active = index;
+    for (const auto& c : state.carriers) {
         auto j = totals->InsertItem(totals->GetItemCount(), W(c.name));
+        if (c.id == selectedCarrier)
+            chosen = j;
+        if (c.id == state.carrierId)
+            active = j;
         totals->SetItem(j, 1, sizeText(c.used) + " / " + sizeText(c.limit));
         if (c.limit > 0 && c.used >= 0)
             totals->SetItem(j, 2, bar(c.used / c.limit) + wxString::Format(" %.0f%%", 100 * c.used / c.limit));
     }
-    if (channel->GetCount())
-        channel->SetSelection(chosen >= 0 ? chosen : active >= 0 ? active : 0);
-    renderDays();
+    if (chosen == wxNOT_FOUND)
+        chosen = active;
+    if (chosen == wxNOT_FOUND && totals->GetItemCount())
+        chosen = 0;
+    if (chosen != wxNOT_FOUND) {
+        const int flags = wxLIST_STATE_SELECTED | wxLIST_STATE_FOCUSED;
+        totals->SetItemState(chosen, flags, flags);
+        totals->EnsureVisible(chosen);
+    }
+    totals->Thaw();
+    renderDays(chosen);
 }
 void Frame::refreshView() {
     auto& s = state;

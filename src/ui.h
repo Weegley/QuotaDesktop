@@ -184,7 +184,7 @@ class Frame : public wxFrame {
     wxButton *mode{}, *connect{}, *disconnect{}, *renew{}, *quick{}, *miniRenew{}, *loginButton{}, *logout{}, *change{},
         *wallet{}, *mail{}, *kick{}, *refresh{}, *readStats{};
     wxTextCtrl *host{}, *user{}, *pass{}, *logView{};
-    wxChoice *profiles{}, *channel{}, *filter{};
+    wxChoice *profiles{}, *filter{};
     wxListCtrl *devices{}, *totals{}, *days{};
     struct LogEntry {
         Clock::time_point added;
@@ -207,7 +207,7 @@ class Frame : public wxFrame {
     Id sampleCarrier = 0, selectedCarrier = 0;
     bool usagePending = false;
     bool dispatchUsage();
-    wxStaticText* dailyNote{};
+    wxStaticText *dailyTitle{}, *dailyNote{};
     wxString dailyMessage;
     std::string samplePeriod;
     double sampleUsed = 0;
@@ -250,7 +250,8 @@ class Frame : public wxFrame {
     void toggle();
     void refreshView();
     void renderLists();
-    void renderDays();
+    void renderUsage();
+    void renderDays(long index);
     void renderLog();
     void record(int level, wxString text);
     void notify(int bit, wxString text);
