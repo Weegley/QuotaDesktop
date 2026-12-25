@@ -12,6 +12,8 @@ struct Response {
 };
 using Transport = std::function<Response(const std::string&, const std::string&, const std::string&)>;
 enum class HireState { Unknown, Form, Pending, Accepted, Rejected, Expired, Login };
+std::string normalizeIp(const std::string& ip);
+bool validUtc(const std::string& text);
 HireState readHire(Response response, bool wasPending = false);
 std::string hireRequest(std::string fromUtc, std::string toUtc);
 
@@ -75,6 +77,8 @@ struct Snapshot {
     bool reachable = false, trusted = false, authenticated = false, connected = false;
     bool foreign = false, ownerKnown = false, paused = false, loggedOut = false;
     bool changeRequired = false, loginFailed = false, quotaBlocked = false, passwordChanged = false;
+    // Per-result provenance for passive observers. A countdown or cached quota is not a measurement.
+    bool devicesRead = false, quotaRead = false, carrierRead = false;
     bool webmail = false, devicesKnown = false, quotaKnown = false, volumeEnabled = false;
     std::string vessel, version, shipKey, email, provider, period, resetUtc, message, lastRenew;
     Id sessionId = 0, carrierId = 0;

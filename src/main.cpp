@@ -164,6 +164,7 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
+    trafficUpdate(nullptr, true);
     flushDebug();
     if (helpButton)
         ::ShowWindow(helpButton, SW_HIDE);
@@ -362,7 +363,9 @@ void Frame::selfTest() {
                         return wxID_CANCEL;
                     if (step == 2) {
                         for (auto child : tabs->GetPage(0)->GetChildren())
-                            if (auto action = wxDynamicCast(child, wxButton); action && action->IsShown() && !action->IsEnabled())
+                            if (auto action = wxDynamicCast(child, wxButton); action && action->IsShown() &&
+                                !action->IsEnabled() && (action->GetLabel() == "Check now" ||
+                                                         action->GetLabel() == W("Проверить сейчас")))
                                 ++step; // No network checks in demo mode.
                         return wxID_CANCEL;
                     }
@@ -456,7 +459,8 @@ void Frame::selfTest() {
                         return wxID_CANCEL;
                     for (auto child : tabs->GetPage(0)->GetChildren()) {
                         auto action = wxDynamicCast(child, wxButton);
-                        if (!action || !action->IsShown() || !action->IsEnabled())
+                        if (!action || !action->IsShown() || !action->IsEnabled() ||
+                            (action->GetLabel() != "Check now" && action->GetLabel() != W("Проверить сейчас")))
                             continue;
                         dialog->CallAfter([this, action, dialog] {
                             wxCommandEvent click(wxEVT_BUTTON, action->GetId());
@@ -664,6 +668,14 @@ void Frame::selfTest() {
         check(!updatePanel->IsShown() && prefs.availableVersion.empty());
         prefs.hideUpdateDialog = false;
         check(book->GetPageCount() == 5 && devices->GetItemCount() == 2 && days->GetItemCount() == 3);
+        const auto key = trafficAccountKey();
+        check(!key.empty() && key.find(profile().username) == std::string::npos);
+        prefs.whitelists[key] = {{ip, "Local"}, {"192.0.2.50", "Bridge PC"}};
+        renderLists();
+        check(devices->GetItemText(0) == T("This PC", "Этот ПК") && devices->GetItemText(1) == "Bridge PC");
+        prefs.whitelists.clear();
+        renderLists();
+        check(devices->GetItemText(1) == T("Device", "Устройство"));
         const auto quotaTip = wxString::Format("%.2f MB / %.2f MB", state.limit - state.used, state.limit);
         check(gauge->GetToolTipText() == quotaTip && smallGauge->GetToolTipText() == quotaTip);
         check(sizeText(1536, 2) == wxString::Format("%.2f GB", 1.536));

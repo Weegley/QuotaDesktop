@@ -11,6 +11,7 @@ namespace quota {
 
 inline constexpr std::string_view updateRepository = "Weegley/QuotaDesktop";
 
+std::string Sha256(std::string_view data);
 bool IsNewerVersion(std::string_view candidate, std::string_view installed);
 
 struct UpdateInfo {

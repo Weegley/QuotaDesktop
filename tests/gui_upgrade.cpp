@@ -35,6 +35,149 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
     int confirmations = 0;
     std::optional<int> code;
 
+    void testTraffic() {
+        namespace fs = std::filesystem;
+        auto before = fs::current_path();
+        auto root = fs::temp_directory_path() / ("qd-monitor-" + std::to_string(GetCurrentProcessId()) + "-" +
+                                                 std::to_string(GetTickCount64()));
+        require(fs::create_directory(root));
+        fs::current_path(root);
+        Preferences p;
+        p.language = 1;
+        p.autoProfile = p.notify = false;
+        p.current().username = "master@example.invalid";
+        p.current().trusted = "ship";
+        frame = new Frame(std::move(p), false, true);
+        require(!frame->IsShown() && !frame->trafficWriter && !frame->job.valid());
+        auto& s = frame->state;
+        frame->ip = "192.0.2.1";
+        s.trusted = s.reachable = s.authenticated = s.ownerKnown = true;
+        s.email = frame->profile().username;
+        s.devicesKnown = s.devicesRead = true;
+        s.maxDevices = 5;
+        Result r;
+        frame->profile().username = "Master";
+        s.authenticated = false;
+        require(frame->trafficAccountKey().empty());
+        s.authenticated = true;
+        s.devices = {{2, "192.0.2.2"}};
+        struct EditList final : wxModalDialogHook {
+            int Enter(wxDialog* dialog) override {
+                if (dialog->GetTitle() == "General settings") {
+                    dialog->CallAfter([dialog] {
+                        auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                        require(tabs);
+                        auto page = tabs->GetPage(0);
+                        for (auto child : page->GetChildren()) {
+                            if (auto box = wxDynamicCast(child, wxCheckBox);
+                                box && box->GetLabel() == "Notify when new devices connect")
+                                box->SetValue(true);
+                        }
+                        click(findButton(page, "Whitelist"));
+                        click(dialog->FindWindow(wxID_OK));
+                    });
+                    return wxID_NONE;
+                }
+                if (dialog->GetTitle() == "Whitelist") {
+                    dialog->CallAfter([dialog] {
+                        click(findButton(dialog, "Choose from connected devices"));
+                        dialog->EndModal(wxID_OK);
+                    });
+                    return wxID_NONE;
+                }
+                if (dialog->GetTitle() == "Add to whitelist") {
+                    for (auto child : dialog->GetChildren())
+                        if (auto text = wxDynamicCast(child, wxTextCtrl))
+                            text->ChangeValue("Bridge");
+                    return wxID_OK;
+                }
+                return wxID_CANCEL;
+            }
+        } editor;
+        editor.Register();
+        frame->prefsDialog();
+        editor.Unregister();
+        require(frame->prefs.notifyDevices && !frame->prefs.trafficLog && !frame->refreshPending);
+        require(frame->prefs.whitelists.at(frame->trafficAccountKey()).at("192.0.2.2") == "Bridge");
+        require(loadSettings(configPath()).whitelists == frame->prefs.whitelists);
+        s.devices.clear();
+        frame->trafficUpdate(&r);
+        s.devices = {{1, frame->ip}, {2, "192.0.2.2"}, {3, "192.0.2.3", "2026-12-25T14:32:00Z"}};
+        frame->trafficUpdate(&r);
+        require(frame->testDeviceAlert.Contains("192.0.2.3") && frame->testDeviceAlert.Contains("3 of 5") &&
+                frame->testDeviceAlert.Contains("2026-12-25 14:32 UTC") &&
+                !frame->testDeviceAlert.Contains("192.0.2.2"));
+        require(!frame->trafficWriter && !fs::exists("TrafficLogs"));
+        frame->testDeviceAlert.clear();
+        auto devices = s.devices;
+        s.devices.clear();
+        s.ownerKnown = false;
+        frame->trafficUpdate(&r);
+        s.ownerKnown = true;
+        s.devices = devices;
+        frame->trafficUpdate(&r);
+        require(frame->testDeviceAlert.empty());
+        frame->nameTarget = s.devices.back();
+        std::promise<std::string> delayed;
+        frame->nameLookup = delayed.get_future();
+        s.devices.back().id = 11;
+        frame->renderLists();
+        delayed.set_value("OLD-PC");
+        frame->updateDeviceNames();
+        require(frame->computerNames.empty());
+        frame->computerNames[2] = {"192.0.2.2", "BRIDGE-PC"};
+        frame->nameTarget = s.devices.back();
+        std::promise<std::string> resolved;
+        frame->nameLookup = resolved.get_future();
+        resolved.set_value("CAPTAIN-PC");
+        frame->updateDeviceNames();
+        require(frame->devices->GetItemText(1) == "Bridge");
+        require(frame->devices->GetItemText(2) == "CAPTAIN-PC" && frame->devices->GetToolTipText().empty());
+        frame->prefs.trafficLog = true;
+        frame->trafficUpdate();
+        frame->toggle();
+        frame->ru = true;
+        s.devices.pop_back();
+        frame->trafficUpdate(&r);
+        require(frame->testDeviceAlert.empty());
+        s.devices.push_back({4, "192.0.2.3", "2026-12-25T14:35:00Z"});
+        frame->trafficUpdate(&r);
+        require(frame->testDeviceAlert.Contains(W("Новое устройство")) &&
+                frame->testDeviceAlert.Contains("25.12.2026 14:35 UTC"));
+        require(!frame->IsShown() && frame->prefs.compact && frame->testNameRequests == 0);
+        frame->updateDeviceNames();
+        require(frame->testNameRequests == 1 && frame->nameLookup.valid());
+        frame->updateDeviceNames();
+        frame->updateDeviceNames();
+        require(frame->testNameRequests == 1 && frame->computerNames.at(4).name == "TEST-PC");
+        frame->prefs.trafficLog = false;
+        frame->trafficUpdate();
+        s.devices.push_back({5, "192.0.2.4"});
+        frame->updateDeviceNames();
+        require(frame->testNameRequests == 1);
+        frame->trafficUpdate(nullptr, true);
+        require(!frame->job.valid());
+        delete frame;
+        frame = nullptr;
+        std::string log;
+        for (const auto& item : fs::directory_iterator("TrafficLogs")) {
+            std::ifstream input(item.path(), std::ios::binary);
+            log.append(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
+        }
+        require(log.find(";Start;") != std::string::npos && log.find(";Stop;") != std::string::npos &&
+                log.find(";DevicesChanged;") != std::string::npos &&
+                log.find("192.0.2.2=Bridge") != std::string::npos &&
+                log.find("192.0.2.2=BRIDGE-PC") != std::string::npos &&
+                log.find(";NameResolved;") != std::string::npos &&
+                log.find("192.0.2.3=TEST-PC") != std::string::npos);
+        clearTrafficLogs("TrafficLogs");
+        fs::remove("TrafficLogs");
+        fs::remove(configPath());
+        fs::remove("gui.log");
+        fs::current_path(before);
+        require(fs::remove(root));
+    }
+
     void success() {
         require(frame->IsShownOnScreen());
         require(restarted && frame->book->GetSelection() == 4 && frame->prefs.compact == compact);
@@ -102,6 +245,11 @@ public:
             args.emplace_back(argv[i]);
         if ((code = RunUpdateMode(args)))
             return true;
+        if (argc == 2 && args[1] == L"--traffic") {
+            testTraffic();
+            code = 0;
+            return true;
+        }
         if (argc == 2 && args[1] == L"--stress") {
             struct Dismiss final : wxModalDialogHook {
                 int Enter(wxDialog*) override { return wxID_NO; }

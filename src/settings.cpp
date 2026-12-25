@@ -10,6 +10,7 @@
 namespace quota {
 namespace fs = std::filesystem;
 using json = nlohmann::json;
+constexpr size_t maxSettingsBytes = 2 * 1024 * 1024;
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Automation, autoLogin, autoConnect, keepAlive, autoReconnect)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionSettings, afterServer, afterReset, protectWallet, reserveMB,
                                                 renewBefore, pollSeconds)
@@ -22,7 +23,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, l
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
                                                 thresholds, colors, hideUpdateDialog, availableVersion,
-                                                resumeVersion, resumeTab, resumeSettings)
+                                                resumeVersion, resumeTab, resumeSettings, trafficLog, notifyDevices,
+                                                whitelists)
 
 fs::path configPath() {
 #ifdef QUOTA_GUI_UPGRADE_TEST
@@ -37,15 +39,29 @@ fs::path configPath() {
 #endif
 }
 fs::path logPath() {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    return fs::current_path() / L"quota.log";
+#else
     return fs::temp_directory_path() / L"QuotaDesktop" / L"quota.log";
+#endif
 }
 Preferences loadSettings(const fs::path& path) {
     if (!fs::exists(path))
         return {};
-    if (fs::file_size(path) > 2 * 1024 * 1024)
+    if (fs::file_size(path) > maxSettingsBytes)
         throw std::runtime_error("Settings too large");
     const auto data = json::parse(std::ifstream(path));
     auto p = data.get<Preferences>();
+    for (auto& [account, entries] : p.whitelists) {
+        Whitelist normalized;
+        for (auto& [address, description] : entries) {
+            const auto ip = normalizeIp(address);
+            if (!ip.empty())
+                normalized.try_emplace(ip, std::move(description));
+        }
+        entries = std::move(normalized);
+    }
+    std::erase_if(p.whitelists, [](const auto& item) { return item.first.empty() || item.second.empty(); });
     // Upgrade the last visible mode from builds that stored two outer rectangles.
     if (!p.center.valid) {
         for (auto key : {p.compact ? "mini" : "full", p.compact ? "full" : "mini"}) {
@@ -117,10 +133,14 @@ void saveSettings(const Preferences& prefs, const fs::path& path) {
             f.username.clear();
             f.encrypted.clear();
         }
+    // Never replace a working configuration with one too large to load on the next launch.
+    const auto encoded = json(clean).dump(2);
+    if (encoded.size() > maxSettingsBytes)
+        throw std::runtime_error("Settings too large");
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(tmp, std::ios::binary | std::ios::trunc);
-    out << json(clean).dump(2);
+    out << encoded;
     out.close();
     if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
         throw std::runtime_error("Cannot store settings");
@@ -205,6 +225,28 @@ void settingsTests() {
         << R"({"toTray":true,"compact":true,"mini":{"x":-910,"y":20,"w":420,"h":250},"full":{"x":0,"y":10,"w":600,"h":500}})";
     auto migrated = loadSettings(file);
     check(migrated.center.valid && migrated.center.x == -700 && migrated.center.y == 145);
+    check(!migrated.trafficLog && !migrated.notifyDevices && migrated.whitelists.empty());
+    std::ofstream(file) << R"({"whitelists":{"a":{"192.0.2.1":"Мостик","192.0.2.1/24":"bad",
+        "2001:0db8::1":"","2001:db8::1":""},"b":{"192.0.2.1":"Captain's laptop"}}})";
+    auto monitor = loadSettings(file);
+    check(monitor.whitelists.at("a") == Whitelist{{"192.0.2.1", "Мостик"}, {"2001:db8::1", ""}});
+    check(monitor.whitelists.at("b").at("192.0.2.1") == "Captain's laptop");
+    for (int flags = 0; flags < 4; ++flags) {
+        monitor.trafficLog = (flags & 1) != 0;
+        monitor.notifyDevices = (flags & 2) != 0;
+        saveSettings(monitor, file);
+        const auto restored = loadSettings(file);
+        check(restored.trafficLog == monitor.trafficLog && restored.notifyDevices == monitor.notifyDevices &&
+              restored.whitelists == monitor.whitelists);
+    }
+    monitor.whitelists.at("a").at("192.0.2.1").assign(maxSettingsBytes, 'x');
+    bool rejected = false;
+    try {
+        saveSettings(monitor, file);
+    } catch (const std::runtime_error&) {
+        rejected = true;
+    }
+    check(rejected && loadSettings(file).whitelists.at("a").at("192.0.2.1") == "Мостик");
     Preferences p;
     check(migrated.minimizeToTray && !migrated.closeToTray && migrated.current().warning == 100 &&
           json(migrated.current().flags) == json(SessionSettings{}));

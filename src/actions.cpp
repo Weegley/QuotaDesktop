@@ -44,6 +44,9 @@ void Frame::confirmLogout(Device expected, bool stop, bool forget) {
         session->cancelled = true;
     state = {};
     state.loggedOut = state.paused = true;
+    trafficInterrupted = true;
+    trafficAdapter.clear();
+    trafficUpdate();
     renderLists();
     refreshView();
     dispatchLogout();
@@ -102,6 +105,11 @@ void Frame::disconnectDevice() {
         return;
     }
     auto d = state.devices[n];
+    if (d.ip.find(':') != std::string::npos) {
+        tell(T("This server connection only supports disconnecting IPv4 addresses.",
+               "Через это подключение можно отключать только устройства с IPv4-адресом."));
+        return;
+    }
     if (d.ip == ip && (!own() || d.id != state.sessionId))
         return;
     if (ask(T("Disconnect device ", "Отключить устройство ") + W(d.ip) + "?"))
@@ -119,6 +127,9 @@ void Frame::prefsDialog(int page) {
         return;
     auto next = prefs;
     SettingsUpdates controls;
+    controls.accountKey = trafficAccountKey();
+    if (state.authenticated && state.ownerKnown && state.devicesKnown)
+        controls.devices = state.devices;
     if (!demo && !downloading.valid() && !offerOpen) {
         controls.check = [&](bool start) -> wxString {
             try {
@@ -164,6 +175,7 @@ void Frame::prefsDialog(int page) {
     }
 
     if (next.autoProfile != prefs.autoProfile) {
+        refreshPending = true;
         checkingProfile = -1;
         manualProfile = false;
         nextProfileProbe = scan = {};
@@ -186,7 +198,9 @@ void Frame::prefsDialog(int page) {
         book->ChangeSelection(3);
         position();
     }
-    refreshPending = true;
+    if (!rebuild)
+        renderLists();
+    trafficUpdate();
     refreshView();
     save();
 }
@@ -207,12 +221,16 @@ void Frame::removeData(bool all) {
     if (all) {
         if (!demo)
             try {
+                trafficUpdate(nullptr, true);
+                trafficWriter.reset();
+                clearTrafficLogs(logPath().parent_path() / L"TrafficLogs");
                 clearLogs(logPath());
                 auto path = configPath();
                 std::filesystem::remove(path);
                 path += L".tmp";
                 std::filesystem::remove(path);
             } catch (...) {
+                trafficUpdate();
                 tell(T("Some files could not be deleted", "Не все файлы удалось удалить"));
                 return;
             }

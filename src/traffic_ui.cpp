@@ -1,0 +1,201 @@
+#include "ui.h"
+#include <ctime>
+
+namespace quota {
+std::string Frame::trafficAccountKey() {
+    const auto& p = profile();
+    if (p.username.empty() || p.trusted.empty())
+        return {};
+    // Bind to the ship and canonical account, never to a Windows adapter or a session ID.
+    // Keep the last verified identity during transient API failures.
+    auto login = p.trusted + '\n' + S(W(p.username).Lower());
+    if (login != verifiedLogin) {
+        verifiedLogin = login;
+        verifiedAccount.clear();
+    }
+    if (state.trusted && state.authenticated && !state.email.empty())
+        verifiedAccount = S(W(state.email).Lower());
+    // An unverified user name may be an alias. Never save a second whitelist under it.
+    if (verifiedAccount.empty())
+        return {};
+    try {
+        return Sha256(p.trusted + '\n' + verifiedAccount);
+    } catch (...) {
+        return {};
+    }
+}
+
+void Frame::forgetComputerNames() {
+    computerNames.clear();
+    nameTarget = {};
+}
+
+void Frame::updateDeviceNames() {
+    if (nameLookup.valid()) {
+        if (nameLookup.wait_for(0s) != std::future_status::ready)
+            return;
+        auto name = nameLookup.get();
+        if (nameTarget.id) {
+            const bool found = !name.empty();
+            computerNames[nameTarget.id] = {nameTarget.ip, name};
+            if (found) {
+                if (prefs.trafficLog && trafficWriter && own() && state.devicesKnown)
+                    trafficWriter->enqueue(traffic.nameResolved(std::time(nullptr), nameTarget.ip, name));
+                renderLists();
+            }
+            nameTarget = {};
+        }
+    }
+    const bool viewing = devices->IsShownOnScreen() && !IsIconized() && IsEnabled();
+    if (demo || !own() || !state.devicesKnown || ip.empty() || (!prefs.trafficLog && !viewing))
+        return;
+    // Resolve only listed peers, one at a time. Cache misses too, so ordinary
+    // list refreshes never repeat a lookup for the same session.
+    for (const auto& peer : state.devices) {
+        if (peer.ip == ip || peer.ip.find(':') != std::string::npos || computerNames.contains(peer.id))
+            continue;
+        nameTarget = peer;
+        try {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+            std::promise<std::string> response;
+            response.set_value("TEST-PC");
+            nameLookup = response.get_future();
+            ++testNameRequests;
+#else
+            nameLookup = std::async(std::launch::async, [target = peer.ip, local = ip, binding = profile().network] {
+                try {
+                    return computerNameAt(target, local, binding);
+                } catch (...) {
+                    return std::string{};
+                }
+            });
+#endif
+        } catch (...) {
+            computerNames[peer.id] = {peer.ip, {}};
+            nameTarget = {};
+        }
+        break;
+    }
+}
+
+void Frame::alertDevices(const std::vector<Device>& additions) {
+    if (additions.empty())
+        return;
+    auto title = T("New device connected", "Новое устройство в сети");
+    auto accountName = W(profile().username).Left(64);
+    accountName.Replace("\r", " ");
+    accountName.Replace("\n", " ");
+    auto body = T("Account: ", "Учётная запись: ") + accountName + "\n";
+    body += T("IP address: ", "IP-адрес: ") + W(additions.front().ip);
+    if (additions.size() > 1) {
+        title = T("New devices connected", "Новые устройства в сети");
+        for (size_t i = 1; i < additions.size(); ++i) {
+            if (body.size() > 108) {
+                body += wxString::Format(" (+%u)", unsigned(additions.size() - i));
+                break;
+            }
+            body += ", " + W(additions[i].ip);
+        }
+    }
+    body += T("\nConnected devices: ", "\nПодключено устройств: ") +
+            wxString::Format("%u", unsigned(state.devices.size()));
+    if (state.maxDevices > 0)
+        body += T(" of ", " из ") + wxString::Format("%d", state.maxDevices);
+    const auto& since = additions.front().since;
+    if (additions.size() == 1 && validUtc(since)) {
+        const auto date =
+            ru ? since.substr(8, 2) + "." + since.substr(5, 2) + "." + since.substr(0, 4) : since.substr(0, 10);
+        body += T("\nSession started: ", "\nНачало сессии: ") + W(date + " " + since.substr(11, 5) + " UTC");
+    }
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    testDeviceAlert = title + "\n" + body;
+#endif
+    if (tray)
+        tray->ShowBalloon(title, body.Left(255));
+}
+
+void Frame::trafficError() {
+    if (Clock::now() >= trafficErrorAfter) {
+        trafficErrorAfter = Clock::now() + 5min;
+        record(2, T("Traffic monitoring failed. Check the log folder.",
+                    "Сбой мониторинга трафика. Проверьте папку журналов."));
+    }
+}
+
+void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
+    const bool logging = prefs.trafficLog && !stop;
+    const bool alerts = prefs.notifyDevices && !stop;
+    if (demo || (!monitoring && !logging && !alerts))
+        return;
+    try {
+        monitoring = logging || alerts;
+        const auto key = trafficAccountKey();
+        static const Whitelist empty;
+        const auto list = prefs.whitelists.find(key);
+        const bool verified = result && state.trusted && state.authenticated && state.reachable && !key.empty();
+        const bool paired = verified && state.quotaKnown && state.quotaRead && result->trafficUtc;
+        if (result) {
+            if (result->resumed || ip.empty() || result->physicalAdapter != trafficAdapter)
+                trafficInterrupted = true;
+            trafficAdapter = result->physicalAdapter;
+        }
+        // Profile changes must be visible even before authentication. The whitelist
+        // itself is always looked up by the separate verified account key above.
+        const auto identity = profile().trusted + '\n' + S(W(profile().username).Lower());
+        TrafficInput input{identity,
+                           profile().username,
+                           ip,
+                           paired ? result->trafficUtc : std::time(nullptr),
+                           paired ? result->trafficElapsed : Id(GetTickCount64() / 1000),
+                           logging,
+                           alerts,
+                           trafficInterrupted,
+                           paired,
+                           verified && state.ownerKnown && state.devicesRead && state.devicesKnown,
+                           result != nullptr,
+                           state,
+                           list == prefs.whitelists.end() ? empty : list->second,
+                           {},
+                           fallback};
+        if (logging && input.freshDevices) {
+            for (const auto& d : state.devices) {
+                if (own() && d.id == state.sessionId && d.ip == ip)
+                    input.computerNames.emplace(d.id, localComputerName());
+                else if (auto it = computerNames.find(d.id); it != computerNames.end() && it->second.ip == d.ip)
+                    input.computerNames.emplace(d.id, it->second.name);
+            }
+        }
+        if (logging && paired)
+            input.counters = result->counters;
+        else if (logging && (fallback || result) && traffic.needsSample(input.elapsed)) {
+            if (!trafficAdapter.empty())
+                input.counters = sampleTraffic(ip, trafficAdapter);
+            else if (result)
+                input.counters.note = result->counters.note;
+        }
+        auto output = traffic.update(input);
+        trafficInterrupted = false;
+        alertDevices(output.alerts);
+        if (!output.rows.empty()) {
+            if (!trafficWriter)
+                trafficWriter = std::make_unique<TrafficWriter>(logPath().parent_path() / L"TrafficLogs");
+            for (auto& row : output.rows)
+                trafficWriter->enqueue(std::move(row));
+        }
+        if (trafficWriter && trafficWriter->takeError())
+            trafficError();
+    } catch (...) {
+        trafficInterrupted = true;
+        trafficError();
+    }
+}
+
+void Frame::trafficTimer() {
+    // A normal quota poll takes precedence. During long quota holds this path only
+    // reads local counters, without waking Core or attempting authentication.
+    const Id elapsed = GetTickCount64() / 1000;
+    const int grace = state.quotaKnown && !state.quotaBlocked ? 4 : 0;
+    if (traffic.needsSample(elapsed - grace))
+        trafficUpdate(nullptr, false, true);
+}
+} // namespace quota

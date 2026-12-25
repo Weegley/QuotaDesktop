@@ -1,0 +1,283 @@
+#include "traffic.h"
+#include <algorithm>
+#include <charconv>
+#include <cmath>
+#include <ctime>
+#include <limits>
+#include <utility>
+
+namespace quota {
+namespace {
+// Keep the wire order in sync with the CSV header.
+enum Column {
+    TimestampUTC,
+    Event,
+    Account,
+    CarrierName,
+    Connected,
+    QuotaLimitMB,
+    QuotaUsedMB,
+    QuotaRemainingMB,
+    QuotaDeltaMB,
+    QuotaUpdatedUTC,
+    QuotaValid,
+    AdapterName,
+    AdapterGuid,
+    LocalIP,
+    ReceivedBytes,
+    SentBytes,
+    ReceivedDeltaBytes,
+    SentDeltaBytes,
+    TotalDeltaBytes,
+    TotalDeltaMB,
+    DifferenceMB,
+    IntervalSeconds,
+    DeviceCount,
+    DeviceLimit,
+    DeviceIPs,
+    DeviceSessions,
+    AddedDevices,
+    RemovedDevices,
+    DevicesValid,
+    Notes,
+    WhitelistedDevices,
+    UnknownDevices,
+    LocalDeviceIP,
+    DeviceNetBIOS,
+    Columns
+};
+std::string timestamp(Id seconds) {
+    const std::time_t t = seconds;
+    std::tm parts{};
+    char buffer[32]{};
+    if (gmtime_s(&parts, &t) || !std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &parts))
+        return {};
+    return buffer;
+}
+std::string mb(double value) {
+    // One byte is 0.000001 decimal MB. Do not round before subtracting.
+    char buffer[336];
+    auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value, std::chars_format::fixed, 6);
+    if (error != std::errc{})
+        return {};
+    while (end[-1] == '0')
+        --end;
+    if (end[-1] == '.')
+        --end;
+    return std::string(buffer, end);
+}
+void append(std::string& list, const std::string& value) {
+    if (!list.empty())
+        list += ", ";
+    list += value;
+}
+} // namespace
+
+// A reply may arrive between polls and the device may be gone by the next one.
+TrafficRow TrafficMonitor::nameResolved(Id utc, const std::string& ip, const std::string& name) const {
+    TrafficRow row(Columns);
+    row[TimestampUTC] = timestamp(utc);
+    row[Account] = account;
+    row[Event] = "NameResolved";
+    row[DeviceNetBIOS] = ip + "=" + name;
+    row[DevicesValid] = row[QuotaValid] = "0";
+    return row;
+}
+
+bool TrafficMonitor::needsSample(Id elapsed) const {
+    return logging && elapsed - sampledAt >= 60;
+}
+
+TrafficOutput TrafficMonitor::update(const TrafficInput& in) {
+    TrafficOutput out;
+    auto addRow = [&](const char* event) -> TrafficRow& {
+        auto& row = out.rows.emplace_back(Columns);
+        row[TimestampUTC] = timestamp(in.utc);
+        row[Account] = account;
+        row[Event] = event;
+        row[DevicesValid] = row[QuotaValid] = "0";
+        return row;
+    };
+    if (logging && !in.logging)
+        addRow("Stop");
+    if (!in.logging && !in.notify) {
+        *this = {};
+        return out;
+    }
+
+    const bool switched = key != in.key;
+    if (switched) {
+        devices.reset();
+        notifyReady = false;
+        key = in.key;
+    }
+    if (!in.notify)
+        notifyReady = false;
+    account = in.account;
+    if (in.logging && (!logging || switched))
+        addRow(logging ? "AccountChanged" : "Start");
+    if (!logging || !in.logging || switched) {
+        previous.reset();
+        sampledAt = in.elapsed;
+        carrier = 0;
+    }
+    logging = in.logging;
+
+    const auto& s = in.snap;
+    const auto ip = normalizeIp(in.ip);
+    // Active's id identifies a session. A renewal at the same address is not a new device.
+    std::set<std::string> current;
+    bool validDevices = in.poll && in.freshDevices && s.devicesKnown;
+    if (validDevices) {
+        for (const auto& device : s.devices) {
+            auto address = normalizeIp(device.ip);
+            if (address.empty() || !current.insert(address).second) {
+                validDevices = false;
+                break;
+            }
+        }
+    }
+    const bool devicesChanged = validDevices && devices && *devices != current;
+    if (devicesChanged && notifyReady) {
+        for (const auto& device : s.devices) {
+            auto address = normalizeIp(device.ip);
+            if (address != ip && !devices->contains(address) && !in.whitelist.contains(address)) {
+                out.alerts.push_back(device);
+                out.alerts.back().ip = address;
+                if (!validUtc(device.since))
+                    out.alerts.back().since.clear();
+            }
+        }
+    }
+    const bool quota = in.poll && in.freshQuota && s.quotaKnown && s.volumeEnabled && s.limit >= 0 &&
+                       s.used >= 0 && std::isfinite(s.limit) && std::isfinite(s.used);
+    auto fill = [&](TrafficRow& row) {
+        row[LocalIP] = row[LocalDeviceIP] = ip;
+        if (in.poll && in.freshDevices && s.ownerKnown)
+            row[Connected] = s.connected ? "1" : "0";
+        if (in.poll && s.carrierRead && s.carrierId)
+            row[CarrierName] = s.provider.empty() ? std::to_string(s.carrierId) : s.provider;
+        if (quota) {
+            row[QuotaLimitMB] = mb(s.limit);
+            row[QuotaUsedMB] = mb(s.used);
+            row[QuotaRemainingMB] = mb((std::max)(0.0, s.limit - s.used));
+            row[QuotaUpdatedUTC] = row[TimestampUTC];
+            row[QuotaValid] = "1";
+        }
+        if (!validDevices)
+            return;
+        row[DevicesValid] = "1";
+        row[DeviceCount] = std::to_string(s.devices.size());
+        if (s.maxDevices >= 0)
+            row[DeviceLimit] = std::to_string(s.maxDevices);
+        for (const auto& device : s.devices) {
+            const auto address = normalizeIp(device.ip);
+            append(row[DeviceIPs], address);
+            const auto computer = in.computerNames.find(device.id);
+            if (computer != in.computerNames.end() && !computer->second.empty())
+                append(row[DeviceNetBIOS], address + "=" + computer->second);
+            append(row[DeviceSessions], validUtc(device.since) ? address + "=" + device.since : address);
+            if (auto entry = in.whitelist.find(address); entry != in.whitelist.end()) {
+                const auto& description = entry->second;
+                append(row[WhitelistedDevices], description.empty() ? address : address + "=" + description);
+            } else if (address != ip)
+                append(row[UnknownDevices], address);
+        }
+    };
+    if (logging && in.poll && s.carrierRead && s.carrierId && (in.freshQuota || validDevices)) {
+        if (carrier && carrier != s.carrierId) {
+            fill(addRow("CarrierChanged"));
+            previous.reset();
+            sampledAt = in.elapsed;
+        }
+        carrier = s.carrierId;
+    }
+    if (logging && devicesChanged) {
+        auto& row = addRow("DevicesChanged");
+        fill(row);
+        for (const auto& address : current)
+            if (!devices->contains(address))
+                append(row[AddedDevices], address);
+        for (const auto& address : *devices)
+            if (!current.contains(address))
+                append(row[RemovedDevices], address);
+    }
+    if (validDevices) {
+        devices = std::move(current);
+        notifyReady = in.notify;
+    }
+    if (!logging)
+        return out;
+
+    const auto& c = in.counters;
+    if (previous) {
+        // A reset can be hidden by subsequent traffic before the next full minute.
+        // Track these checks independently of the two values used for subtraction.
+        auto& old = *previous;
+        if (in.discontinuity || (in.poll && !ip.empty() && ip != old.ip))
+            old.interrupted = true;
+        if (old.counters.valid && (c.valid || !c.note.empty())) {
+            if (!c.valid || c.guid != old.counters.guid || c.addressCreated != old.counters.addressCreated ||
+                c.received < old.lastReceived || c.sent < old.lastSent)
+                old.interrupted = true;
+            old.lastReceived = c.received;
+            old.lastSent = c.sent;
+        }
+        if (quota && old.used >= 0) {
+            if (s.used < old.lastUsed || s.limit != old.limit || s.resetUtc != old.resetUtc ||
+                s.period != old.period)
+                old.quotaReset = true;
+            old.lastUsed = s.used;
+        }
+    }
+    // A fallback has no simultaneous server reading. Resume alignment at the next real quota poll.
+    // Poll scheduling uses request start times, which can precede completion by a second or two.
+    const bool aligned = quota && (!previous || previous->used < 0 || in.elapsed - sampledAt >= 58);
+    if (!aligned && !((in.fallback || in.poll) && needsSample(in.elapsed)))
+        return out;
+
+    auto& row = addRow("Sample");
+    fill(row);
+    row[AdapterName] = c.name;
+    row[AdapterGuid] = c.guid;
+    row[Notes] = c.note;
+    if (c.valid) {
+        row[ReceivedBytes] = std::to_string(c.received);
+        row[SentBytes] = std::to_string(c.sent);
+    } else if (c.note.empty())
+        append(row[Notes], "adapter unavailable");
+    if (!quota)
+        append(row[Notes], s.quotaKnown ? "no fresh volume quota" : "quota unavailable");
+    if (previous && previous->interrupted)
+        append(row[Notes], "network discontinuity");
+
+    if (previous && in.elapsed > sampledAt) {
+        row[IntervalSeconds] = std::to_string(in.elapsed - sampledAt);
+        const auto& old = *previous;
+        const bool sameQuota = quota && old.used >= 0 && !old.quotaReset;
+        if (sameQuota)
+            row[QuotaDeltaMB] = mb(s.used - old.used);
+        else if (quota && old.used >= 0)
+            append(row[Notes], "quota reset or changed");
+
+        if (!old.interrupted && c.valid && old.counters.valid && ip == old.ip && !ip.empty()) {
+            const auto received = c.received - old.counters.received;
+            const auto sent = c.sent - old.counters.sent;
+            row[ReceivedDeltaBytes] = std::to_string(received);
+            row[SentDeltaBytes] = std::to_string(sent);
+            if (sent <= (std::numeric_limits<std::uint64_t>::max)() - received) {
+                const auto total = received + sent;
+                const double local = static_cast<double>(total) / 1'000'000;
+                row[TotalDeltaBytes] = std::to_string(total);
+                row[TotalDeltaMB] = mb(local);
+                if (sameQuota)
+                    row[DifferenceMB] = mb(s.used - old.used - local);
+            } else
+                append(row[Notes], "total counter overflow");
+        }
+    }
+    previous = Sample{c, ip, s.resetUtc, s.period, quota ? s.used : -1, quota ? s.limit : -1};
+    sampledAt = in.elapsed;
+    return out;
+}
+} // namespace quota

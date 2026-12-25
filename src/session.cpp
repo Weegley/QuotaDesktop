@@ -126,6 +126,7 @@ void Frame::save() {
     }
 }
 void Frame::cancelSession() {
+    forgetComputerNames();
     usagePending = false;
     selectedCarrier = 0;
     if (session)
@@ -193,6 +194,9 @@ void Frame::loadProfile(bool manual) {
     cancelSession();
     state = {};
     ip.clear();
+    trafficAdapter.clear();
+    trafficInterrupted = true;
+    trafficUpdate();
     remote.clear();
     updated.clear();
     secret.clear();
@@ -292,6 +296,10 @@ void Frame::testServer(bool login) {
     probeInfo.clear();
     cancelSession();
     state = {};
+    ip.clear();
+    trafficAdapter.clear();
+    trafficInterrupted = true;
+    trafficUpdate();
     renderLists();
     save();
     run(Action::Probe);
@@ -350,13 +358,16 @@ void Frame::run(Action a, Device target, bool stop) {
                   " autoReconnect=" + std::to_string(r.options.autoReconnect) +
                   " paused=" + std::to_string(r.paused) +
                   " reserveMB=" + std::to_string(r.options.reserveMB));
-    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog]() mutable {
+    const bool measure = prefs.trafficLog && a != Action::Probe && a != Action::Logout;
+    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog, measure,
+                                          knownAdapter = trafficAdapter]() mutable {
         Result out;
         out.source = ctx;
         auto& http = ctx->http;
         if (ctx->cancelled)
             return out;
-        if (ctx->consumeWake(sleepTimeMs()))
+        out.resumed = ctx->consumeWake(sleepTimeMs());
+        if (out.resumed)
             log->add("resume=1 recheck=network_session_quota");
         out.snap.paused = f.paused;
         out.snap.loggedOut = f.loggedOut;
@@ -398,6 +409,18 @@ void Frame::run(Action a, Device target, bool stop) {
             // Keep POST results: the server may already have applied the action.
             if (method == "GET" && (ctx->cancelled || ctx->wakePending(sleepTimeMs())))
                 return Response{};
+            // Pair the physical counters with the response containing freeQuotaUsed,
+            // before slower optional usage or wallet requests can skew the interval.
+            if (measure && !out.trafficUtc && reply.status == 200 &&
+                path.starts_with("/api/v1/Internet/Traffic/Me/Quota?")) {
+                out.trafficElapsed = GetTickCount64() / 1000;
+                out.trafficUtc = std::time(nullptr);
+                try {
+                    out.counters = sampleTraffic(out.ip, out.network.substr(0, out.network.find('|')));
+                } catch (...) {
+                    out.counters = {};
+                }
+            }
             return reply;
         };
         if (r.action != Action::Probe && r.action != Action::Logout && r.action != Action::Login &&
@@ -410,6 +433,24 @@ void Frame::run(Action a, Device target, bool stop) {
             }
         }
         out.snap = ctx->core.run(r, transport);
+        // Apply the same physical driver and VPN exclusions as the adapter chooser.
+        if (measure) {
+            try {
+                auto guid = out.network.substr(0, out.network.find('|'));
+                if (guid != knownAdapter || out.resumed) {
+                    const auto physical = adapters();
+                    if (std::none_of(physical.begin(), physical.end(), [&](const auto& item) {
+                            return item.id == guid;
+                        }))
+                        guid.clear();
+                }
+                if (guid.empty())
+                    out.counters = {"", "", "Physical adapter unknown"};
+                out.physicalAdapter = std::move(guid);
+            } catch (...) {
+                out.counters = {"", "", "Physical adapter unavailable"};
+            }
+        }
         if (r.action == Action::Logout || !out.snap.trusted || out.snap.passwordChanged)
             http.clearCookies();
         if (!out.snap.reachable)
@@ -466,6 +507,8 @@ void Frame::apply(Result result) {
         refreshView();
         return;
     }
+    if (ip != result.ip || result.resumed)
+        forgetComputerNames();
     ip = result.ip;
     remote = result.remote;
     if (!s.changed) {
@@ -563,6 +606,8 @@ void Frame::apply(Result result) {
     if (!result.reason.empty() && s.message != old.message)
         record(2, W(result.reason));
     state = std::move(s);
+    if (a != Action::Probe)
+        trafficUpdate(&result);
     renderLists();
     refreshView();
     if (a == Action::Wallet && state.authenticated) {
@@ -670,6 +715,8 @@ void Frame::poll() {
             apply(std::move(result));
         }
         dispatchLogout();
+        if (nameLookup.valid() || (!demo && (prefs.trafficLog || (book->GetSelection() == 1 && !prefs.compact))))
+            updateDeviceNames();
         modal = false;
         reopenSettings();
         updatePoll();
@@ -698,6 +745,8 @@ void Frame::poll() {
             } else
                 run(Action::Tick);
         }
+        if (prefs.trafficLog && !busy())
+            trafficTimer();
         if (!checking.valid() && !downloading.valid() && !offerOpen && prefs.frequency && state.connected &&
             own() && !state.quotaBlocked && state.quotaKnown && t >= retryCheck &&
             std::time(nullptr) - prefs.checked >= 86400LL * prefs.frequency)

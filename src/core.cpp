@@ -1,4 +1,6 @@
 #include "core.h"
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
@@ -154,7 +156,13 @@ std::vector<Device> activeDevices(const Api& api) {
     for (const auto& row : rows) {
         Device d{idOf(field(row, "id")), str(row, "ipAddress"), str(row, "logonTime"),
                  count(row, "remainingTimeSec")};
-        if (!d.id || !validIP(d.ip) || field(row, "status") != 0 || !field(row, "logoutTime").is_null())
+        // Remote IPv6 entries can be displayed and monitored. Session ownership
+        // and all commands still require the original strict IPv4 validation.
+        const bool v6 = d.ip.find(':') != std::string::npos;
+        if (v6)
+            d.ip = normalizeIp(d.ip);
+        if (!d.id || (v6 ? d.ip.empty() || d.ip == "::" || d.ip.starts_with("::ffff:") : !validIP(d.ip)) ||
+            field(row, "status") != 0 || !field(row, "logoutTime").is_null())
             throw Failure{-1};
         list.push_back(std::move(d));
     }
@@ -176,7 +184,7 @@ Id observe(const Api& api, Snapshot& s, const std::string& ip) {
     const auto mine = api.get("Internet/Login/IsLoggedIn");
     const auto local = api.get("Internet/Login/IsSomeoneLoggedIn");
     s.devices = activeDevices(api);
-    s.devicesKnown = true;
+    s.devicesRead = s.devicesKnown = true;
     if (!validIP(ip))
         return 0;
     const bool listed = std::any_of(s.devices.begin(), s.devices.end(), [&](const auto& x) { return x.ip == ip; });
@@ -376,6 +384,22 @@ void readWallet(const Api& api, Snapshot& s) {
 }
 } // namespace
 
+std::string normalizeIp(const std::string& ip) {
+    if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN ||
+        ip.find_first_not_of("0123456789abcdefABCDEF.:") != std::string::npos)
+        return {};
+    const int family = ip.find(':') == std::string::npos ? AF_INET : AF_INET6;
+    IN6_ADDR address{};
+    char text[INET6_ADDRSTRLEN]{};
+    if (InetPtonA(family, ip.c_str(), &address) != 1 || !InetNtopA(family, &address, text, sizeof(text)))
+        return {};
+    return text;
+}
+
+bool validUtc(const std::string& text) {
+    return utc(text) >= 0;
+}
+
 HireState readHire(Response response, bool wasPending) {
     if (response.status == 401)
         return HireState::Login;
@@ -425,6 +449,7 @@ Snapshot Core::snapshotAt(Id now) const {
 }
 Snapshot Core::countdown() const {
     auto result = snapshotAt(timeNow());
+    result.devicesRead = result.quotaRead = result.carrierRead = false;
     result.changed = false;
     result.passwordChanged = false;
     return result;
@@ -449,6 +474,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
     if ((reconnect == Reconnect::Outage && !o.autoReconnect) || (reconnect == Reconnect::Server && !o.afterServer))
         reconnect = Reconnect::None;
     auto& s = state;
+    s.devicesRead = s.quotaRead = s.carrierRead = false;
     s.changed = true;
     s.passwordChanged = false;
     s.paused = r.paused;
@@ -697,6 +723,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         auto current = api.get("Carrier/CurrentCarrier");
         auto previous = s.carrierId;
         s.carrierId = idOf(field(current, "id"));
+        s.carrierRead = s.carrierId != 0;
         debug << "carrier=" << s.carrierId << ' ';
         s.provider = str(current, "description");
         if (s.provider.empty())
@@ -770,6 +797,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         if (refreshQuota) {
             const int interval = readQuota(api, s, current, o.protectWallet ? (std::max)(0, o.reserveMB) : -1,
                                            duration, period, debug);
+            s.quotaRead = s.quotaKnown;
             nextQuota = now + interval;
             quotaMeasured = now;
         } else

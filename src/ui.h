@@ -7,6 +7,7 @@
 #include <wx/clipbrd.h>
 #include <wx/scrolwin.h>
 #include "settings.h"
+#include "traffic_io.h"
 #include "platform.h"
 #include "update.h"
 #include <future>
@@ -95,9 +96,14 @@ struct Session {
 struct Result {
     std::shared_ptr<Session> source;
     Snapshot snap;
-    std::string ip, remote, reason, network;
+    std::string ip, remote, reason, network, physicalAdapter;
+    bool resumed = false;
+    TrafficCounters counters;
+    Id trafficUtc = 0, trafficElapsed = 0;
 };
 struct SettingsUpdates {
+    std::string accountKey;
+    std::vector<Device> devices;
     std::function<wxString(bool)> check;
     std::optional<UpdateInfo> available;
     std::function<bool(wxWindow*, const UpdateInfo&, int, bool)> offer;
@@ -114,9 +120,30 @@ class Frame : public wxFrame {
     friend struct Tray;
 #ifdef QUOTA_GUI_UPGRADE_TEST
     friend class UpgradeTestApp;
+    wxString testDeviceAlert;
+    int testNameRequests = 0;
 #endif
     Preferences prefs;
     Profile& profile() { return prefs.current(); }
+    std::string trafficAccountKey();
+    struct ComputerName {
+        std::string ip, name;
+    };
+    std::map<Id, ComputerName> computerNames;
+    std::future<std::string> nameLookup;
+    Device nameTarget;
+    void updateDeviceNames();
+    void forgetComputerNames();
+    TrafficMonitor traffic;
+    std::unique_ptr<TrafficWriter> trafficWriter;
+    bool monitoring = false, trafficInterrupted = false;
+    std::string trafficAdapter;
+    std::string verifiedAccount, verifiedLogin;
+    Clock::time_point trafficErrorAfter{};
+    void trafficUpdate(const Result* result = nullptr, bool stop = false, bool fallback = false);
+    void trafficTimer();
+    void alertDevices(const std::vector<Device>& additions);
+    void trafficError();
     bool refreshPending = false;
     bool demo, testing, ru = false, closing = false, modal = false, dirty = false, requestLogin = false;
     wxTimer timer{this};

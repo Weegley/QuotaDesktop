@@ -1,0 +1,266 @@
+#include "traffic.h"
+#include <algorithm>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+
+namespace {
+using namespace quota;
+#define CHECK(x)                                                                                                  \
+    do {                                                                                                          \
+        if (!(x))                                                                                                 \
+            throw std::runtime_error("check failed at line " + std::to_string(__LINE__) + ": " #x);               \
+    } while (false)
+
+const Device pc{11, "192.0.2.1", "2023-12-31T23:50:00Z", 80};
+const Device phone{12, "192.0.2.2", "2023-12-31T23:58:07.125Z", 140};
+const Device tablet{13, "2001:0DB8:0::2", "2023-12-31T23:59:51Z", 420};
+struct Fixture {
+    Snapshot s;
+    Whitelist list;
+    TrafficMonitor monitor;
+    TrafficInput in{
+        "a",   "Master", pc.ip, 0,    0, true, true,
+        false, true,     true,  true, s, list, {"Ethernet", "{A}", "", 5'000'000'000, 7'000'000'000, true, 123}};
+    Fixture() {
+        s.reachable = s.trusted = s.authenticated = s.connected = s.ownerKnown = true;
+        s.devicesKnown = s.quotaKnown = s.volumeEnabled = true;
+        s.devices = {pc};
+        s.sessionId = pc.id;
+        s.maxDevices = 5;
+        s.carrierRead = true;
+        s.carrierId = 1;
+        s.provider = "Ship";
+        s.limit = 100;
+        s.used = 12.25;
+        s.resetUtc = "2024-01-02T00:00:00Z";
+    }
+    TrafficOutput run(Id seconds) {
+        in.utc = 1'704'067'170 + seconds;
+        in.elapsed = seconds;
+        return monitor.update(in);
+    }
+};
+TrafficRow event(const TrafficOutput& out, const std::string& name) {
+    auto row = std::find_if(out.rows.begin(), out.rows.end(), [&](const auto& r) { return r.at(1) == name; });
+    CHECK(row != out.rows.end() && row->size() == 34);
+    return *row;
+}
+void switches() {
+    for (int flags = 0; flags < 4; ++flags) {
+        Fixture f;
+        f.in.logging = (flags & 1) != 0;
+        f.in.notify = (flags & 2) != 0;
+        auto first = f.run(0);
+        CHECK(first.alerts.empty() && first.rows.empty() == !f.in.logging);
+        CHECK(!f.monitor.needsSample(59) && f.monitor.needsSample(60) == f.in.logging);
+        f.s.devices.push_back(phone);
+        auto next = f.run(10);
+        CHECK(next.alerts.size() == size_t(f.in.notify) && next.rows.empty() == !f.in.logging);
+        f.in.logging = f.in.notify = false;
+        auto stop = f.run(20);
+        if (flags & 1)
+            CHECK(event(stop, "Stop")[2] == "Master");
+        else
+            CHECK(stop.rows.empty());
+        CHECK(!f.monitor.needsSample(100));
+        f.in.logging = f.in.notify = true;
+        auto restarted = f.run(200);
+        CHECK(restarted.alerts.empty() && event(restarted, "Sample")[18].empty());
+    }
+}
+void devices() {
+    Fixture f;
+    f.list[phone.ip] = "Мостик; \"Phone\"";
+    f.s.devices.clear();
+    CHECK(f.run(0).alerts.empty());
+    f.s.devices = {pc, phone, tablet};
+    f.in.computerNames = {{pc.id, "CAPTAIN"}, {phone.id, "BRIDGE"}};
+    auto together = f.run(5);
+    CHECK(together.alerts.size() == 1 && together.alerts[0].ip == "2001:db8::2");
+    auto change = event(together, "DevicesChanged");
+    CHECK(change[22] == "3" && change[23] == "5" && change[28] == "1");
+    CHECK(change[24] == "192.0.2.1, 192.0.2.2, 2001:db8::2" && change[26] == change[24]);
+    CHECK(change[25].find(phone.ip + "=" + phone.since) != std::string::npos);
+    CHECK(change[30] == phone.ip + "=" + f.list.at(phone.ip) && change[31] == "2001:db8::2");
+    CHECK(change[33] == "192.0.2.1=CAPTAIN, 192.0.2.2=BRIDGE");
+    CHECK(change[32] == pc.ip && change[18].empty());
+    f.s.devices[0].remaining = 3600;
+    f.s.devices[0].id = ++f.s.sessionId;
+    f.s.devices[2].ip = "2001:db8::2";
+    std::reverse(f.s.devices.begin(), f.s.devices.end());
+    auto renew = f.run(10);
+    CHECK(renew.alerts.empty() && renew.rows.empty());
+
+    f.list.clear();
+    f.list["2001:db8::2"] = "";
+    CHECK(f.run(15).alerts.empty());
+    CHECK(change[30].find("Мостик") != std::string::npos);
+    f.in.freshDevices = false;
+    f.s.devices.clear();
+    CHECK(f.run(20).rows.empty());
+    f.in.freshDevices = true;
+    f.s.devices = {{22, "invalid", ""}};
+    CHECK(f.run(25).rows.empty());
+    f.s.devices = {pc, phone, tablet};
+    auto restored = f.run(30);
+    CHECK(restored.alerts.empty() && restored.rows.empty());
+    f.s.devices = {pc};
+    auto removed = event(f.run(35), "DevicesChanged");
+    CHECK(removed[27] == "192.0.2.2, 2001:db8::2" && removed[26].empty());
+    f.s.devices = {pc, phone, tablet};
+    f.s.devices[1].since = "not a UTC timestamp";
+    auto again = f.run(40);
+    CHECK(again.alerts.size() == 1 && again.alerts[0].ip == phone.ip && again.alerts[0].since.empty());
+    CHECK(event(again, "DevicesChanged")[25].find("not a UTC") == std::string::npos);
+    CHECK(f.run(45).alerts.empty());
+
+    f.in.key = "b";
+    f.in.account = "Other";
+    f.list.clear();
+    auto other = f.run(50);
+    CHECK(event(other, "AccountChanged")[2] == "Other" && other.alerts.empty());
+    CHECK(event(other, "Sample")[8].empty());
+    f.in.logging = false;
+    f.s.devices.clear();
+    f.run(55);
+    f.s.devices = {tablet};
+    CHECK(f.run(60).alerts.size() == 1);
+    f.list["2001:db8::2"] = "Tablet";
+    f.s.devices.clear();
+    f.run(65);
+    f.s.devices = {tablet};
+    CHECK(f.run(70).alerts.empty());
+}
+void enablingAlerts() {
+    Fixture f;
+    f.in.notify = false;
+    f.run(0);
+    f.in.notify = true;
+    f.in.poll = false;
+    f.run(3);
+    f.in.poll = true;
+    f.s.devices.push_back(phone);
+    auto baseline = f.run(10);
+    CHECK(baseline.alerts.empty() && event(baseline, "DevicesChanged")[26] == phone.ip);
+    f.s.devices.push_back(tablet);
+    CHECK(f.run(20).alerts.size() == 1);
+}
+void intervals() {
+    Fixture f;
+    auto start = f.run(0);
+    CHECK(event(start, "Start")[0] == "2023-12-31T23:59:30Z");
+    auto first = event(start, "Sample");
+    CHECK(first[8].empty() && first[18].empty() && first[20].empty() && first[21].empty());
+    CHECK(first[14] == "5000000000" && first[15] == "7000000000" && first[22] == "1");
+    f.s.used += 0.5;
+    f.in.counters.received += 100'000;
+    f.s.devices.push_back(phone);
+    CHECK(f.run(20).rows.size() == 1);
+    f.s.used += 1;
+    f.in.counters.received += 900'000;
+    f.in.counters.sent += 250'001;
+    auto sample = event(f.run(59), "Sample");
+    CHECK(sample[0] == "2024-01-01T00:00:29Z" && sample[9] == sample[0]);
+    CHECK(sample[5] == "100" && sample[6] == "13.75" && sample[7] == "86.25" && sample[8] == "1.5");
+    CHECK(sample[16] == "1000000" && sample[17] == "250001" && sample[18] == "1250001");
+    CHECK(sample[19] == "1.250001" && sample[20] == "0.249999" && sample[21] == "59");
+    f.s.used = 100;
+    CHECK(event(f.run(119), "Sample")[7] == "0");
+    f.s.used = 1;
+    CHECK(event(f.run(179), "Sample")[8].empty());
+    f.s.limit = 120;
+    CHECK(event(f.run(239), "Sample")[8].empty());
+    f.s.resetUtc = "2024-01-03T00:00:00Z";
+    CHECK(event(f.run(299), "Sample")[20].empty());
+    ++f.s.carrierId;
+    auto switched = f.run(309);
+    CHECK(event(switched, "CarrierChanged")[3] == "Ship");
+    CHECK(event(switched, "Sample")[8].empty() && event(switched, "Sample")[18].empty());
+    f.monitor = {};
+    auto restart = f.run(370);
+    CHECK(event(restart, "Sample")[18].empty() && restart.alerts.empty());
+}
+void counters() {
+    Fixture f;
+    f.run(0);
+    f.in.counters.received = 0;
+    CHECK(event(f.run(60), "Sample")[18].empty());
+    ++f.in.counters.sent;
+    CHECK(event(f.run(120), "Sample")[20] == "-0.000001");
+    f.in.counters.guid = "{B}";
+    CHECK(event(f.run(180), "Sample")[18].empty());
+    ++f.in.counters.addressCreated;
+    CHECK(event(f.run(240), "Sample")[18].empty());
+    f.in.ip = "192.0.2.3";
+    CHECK(event(f.run(300), "Sample")[18].empty());
+    f.in.discontinuity = true;
+    f.run(310);
+    f.in.discontinuity = false;
+    CHECK(event(f.run(600), "Sample")[18].empty());
+    f.in.counters.valid = false;
+    auto missing = event(f.run(660), "Sample");
+    CHECK(missing[14].empty() && missing[18].empty() && !missing[29].empty());
+    f.in.counters.valid = true;
+    CHECK(event(f.run(720), "Sample")[18].empty());
+    f.in.counters.sent = f.in.counters.received = (std::numeric_limits<std::uint64_t>::max)();
+    auto huge = event(f.run(780), "Sample");
+    CHECK(huge[18].empty() && huge[20].empty() && !huge[29].empty());
+}
+void resetsBetweenSamples() {
+    Fixture f;
+    f.run(0);
+    f.s.used += 10;
+    f.in.counters.sent += 10;
+    CHECK(f.run(15).rows.empty());
+    f.s.used -= 5;
+    f.in.counters.sent -= 5;
+    CHECK(f.run(30).rows.empty());
+    f.s.used += 10;
+    f.in.counters.sent += 10;
+    auto reset = event(f.run(60), "Sample");
+    CHECK(reset[8].empty() && reset[18].empty() && reset[20].empty());
+    CHECK(event(f.run(120), "Sample")[20] == "0");
+}
+void stale() {
+    Fixture f;
+    f.run(0);
+    f.in.poll = f.in.freshQuota = f.in.freshDevices = false;
+    f.in.fallback = true;
+    f.in.counters.received += 40;
+    auto offline = event(f.run(60), "Sample");
+    CHECK(offline[18] == "40" && offline[20].empty() && offline[8].empty() && offline[9].empty());
+    CHECK(offline[3].empty() && offline[4].empty());
+    CHECK(offline[10] == "0" && offline[28] == "0" && offline[22].empty() && offline[27].empty());
+    f.in.fallback = false;
+    f.in.poll = f.in.freshQuota = f.in.freshDevices = true;
+    f.s.used += 10;
+    f.s.devices.push_back(phone);
+    auto restored = f.run(70);
+    CHECK(restored.alerts.size() == 1);
+    CHECK(event(restored, "Sample")[8].empty() && event(restored, "Sample")[20].empty());
+    f.s.used += 5;
+    CHECK(event(f.run(130), "Sample")[8] == "5");
+}
+} // namespace
+
+int main() {
+    try {
+        CHECK(normalizeIp("2001:0DB8:0:0:0:0:0:1") == "2001:db8::1");
+        CHECK(normalizeIp("192.0.2.1") == pc.ip);
+        for (auto invalid : {"", "256.2.3.4", "1.2.3", "172.16.0.1/24", "bad", "fe80::1%3", "[::1]", ":::"})
+            CHECK(normalizeIp(invalid).empty());
+        CHECK(normalizeIp(std::string("::1\0ignored", 11)).empty());
+        switches();
+        devices();
+        enablingAlerts();
+        intervals();
+        counters();
+        resetsBetweenSamples();
+        stale();
+        std::cout << "Traffic tests passed\n";
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -1,5 +1,6 @@
 #include "ui.h"
 #include <wx/statline.h>
+#include <wx/textdlg.h>
 namespace quota {
 static wxListCtrl* table(wxWindow* parent, wxSizer* z, std::initializer_list<std::pair<wxString, int>> columns,
                          int stretch) {
@@ -110,6 +111,49 @@ void Frame::build() {
                      {T("Since (UTC)", "С (UTC)"), 175},
                      {T("Time left", "Осталось"), 93}},
                     1);
+    devices->Bind(wxEVT_CONTEXT_MENU, [this](wxContextMenuEvent& event) {
+        int flags = 0;
+        const auto point = event.GetPosition();
+        const long index = point == wxDefaultPosition
+                               ? devices->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED)
+                               : devices->HitTest(devices->ScreenToClient(point), flags);
+        if (index < 0)
+            return;
+        const auto key = trafficAccountKey();
+        const auto deviceAddress = normalizeIp(S(devices->GetItemText(index, 1)));
+        if (key.empty() || deviceAddress.empty())
+            return;
+        const auto accountList = prefs.whitelists.find(key);
+        const bool known = accountList != prefs.whitelists.end() && accountList->second.contains(deviceAddress);
+        wxMenu menu;
+        const auto action = menu.Append(wxID_ANY, known ? T("Remove from whitelist", "Удалить из белого списка")
+                                                        : T("Add to whitelist", "Добавить в белый список"));
+        if (devices->GetPopupMenuSelectionFromUser(menu) != action->GetId())
+            return;
+        wxString description;
+        if (!known) {
+            wxTextEntryDialog dialog(this,
+                                     W(deviceAddress) + "\n" + T("Description (optional)", "Описание (необязательно)"),
+                                     T("Add to whitelist", "Добавить в белый список"));
+            dialog.SetMaxLength(256);
+            dialog.FindWindow(wxID_CANCEL)->SetLabel(T("Cancel", "Отмена"));
+            if (dialog.ShowModal() != wxID_OK)
+                return;
+            description = dialog.GetValue().Trim().Trim(false);
+        }
+        // A poll or a profile switch can complete while the menu or dialog is open.
+        if (closing || key != trafficAccountKey())
+            return;
+        auto& entries = prefs.whitelists[key];
+        if (known) {
+            entries.erase(deviceAddress);
+            if (entries.empty())
+                prefs.whitelists.erase(key);
+        } else
+            entries.try_emplace(deviceAddress, S(description));
+        renderLists();
+        save();
+    });
     r = row(z);
     refresh = button(p, r, T("Refresh", "Обновить"), [this] { run(Action::Refresh); });
     r->AddStretchSpacer();

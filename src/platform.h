@@ -14,6 +14,8 @@ struct Adapter {
     std::string id, name, ip, ssid;
     bool wifi = false, ethernet = false;
 };
+std::string localComputerName();
+std::string computerNameAt(const std::string& target, const std::string& local, const std::string& binding);
 bool physicalDriver(unsigned flags);
 bool hiddenAdapter(unsigned type, const std::string& name, const std::string& description);
 enum class AdapterQuery { Physical, PhysicalWithSsid };

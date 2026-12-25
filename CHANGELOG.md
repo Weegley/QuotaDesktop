@@ -1,3 +1,19 @@
+## v1.0.18
+
+### What's new
+
+- Optional daily traffic logs compare the account quota with the physical adapter's byte counters. Open the log folder from General settings. CSV files cover up to 31 UTC days.
+- Optional alerts report newly connected devices using existing server polls. Manage each account's IP whitelist and descriptions in General settings or My Devices. The log includes all devices.
+- My Devices shows available NetBIOS names in place of the generic Device label. Traffic logging also resolves names in the tray and records them in a separate CSV column.
+- Both options are off by default and can be changed without restarting.
+
+### Что нового
+
+- Добавлен отдельный журнал расхода трафика. В нём можно сравнить расход квоты аккаунта со счётчиками физического адаптера. Папка открывается из общих настроек. CSV-файлы хранятся до 31 суток по UTC.
+- Добавлены уведомления о новых устройствах по результатам штатного опроса. Белый список IP и описания устройств задаются для каждого аккаунта в общих настройках или на вкладке «Устройства». В журнал попадают все устройства.
+- На вкладке «Устройства» доступные имена NetBIOS заменяют стандартную подпись «Устройство». При включённом журналировании имена определяются и в трее и сохраняются в отдельном столбце CSV.
+- Обе функции по умолчанию выключены и применяются без перезапуска.
+
 ## v1.0.17.12
 
 > [v1.0.17.12](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.17.12)

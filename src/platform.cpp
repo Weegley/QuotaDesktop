@@ -684,6 +684,121 @@ bool checkEndpoint(HINTERNET request, const Route& route) {
 
 } // namespace
 
+std::string localComputerName() {
+    wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};
+    DWORD size = DWORD(std::size(name));
+    return GetComputerNameW(name, &size) ? utf8(name) : std::string{};
+}
+
+// RFC 1002 §4.2.18. Only an active, unique workstation (<00>) names a PC.
+// Never present a group/domain name, MAC address or service as its identity.
+std::string workstationName(std::string_view packet, unsigned transaction) {
+    const auto byte = [&](size_t i) { return static_cast<unsigned char>(packet[i]); };
+    const auto word = [&](size_t i) { return unsigned(byte(i) * 256 + byte(i + 1)); };
+    if (packet.size() < 13 || word(0) != transaction || (word(2) & 0xfa0f) != 0x8000 || word(4) != 0 ||
+        word(6) != 1)
+        return {};
+    size_t pos = 12;
+    while (pos < packet.size() && byte(pos)) {
+        auto length = byte(pos++);
+        if (length > 63 || length > packet.size() - pos)
+            return {};
+        pos += length;
+    }
+    if (packet.size() - pos < 12 || word(pos + 1) != 0x21 || word(pos + 3) != 1)
+        return {};
+    const size_t size = word(pos + 9);
+    pos += 11;
+    const size_t count = byte(pos++);
+    if (size > packet.size() - pos + 1 || size < 1 + 18 * count)
+        return {};
+    for (size_t i = 0; i < count; ++i, pos += 18) {
+        if (byte(pos + 15) != 0 || (word(pos + 16) & 0x9c00) != 0x0400)
+            continue;
+        auto name = packet.substr(pos, 15);
+        while (!name.empty() && name.back() == ' ')
+            name.remove_suffix(1);
+        if (name.empty() ||
+            std::any_of(name.begin(), name.end(), [](unsigned char c) { return c < 32 || c == 127; }))
+            continue;
+        wchar_t decoded[16]{};
+        if (MultiByteToWideChar(CP_OEMCP, 0, name.data(), int(name.size()), decoded, 15))
+            return utf8(decoded);
+    }
+    return {};
+}
+
+std::string computerNameAt(const std::string& target, const std::string& local, const std::string& binding) {
+    if (target == local || !socketSupport())
+        return {};
+    const auto adapter = binding.substr(0, binding.find('|'));
+    const auto physical = adapters();
+    if (std::none_of(physical.begin(), physical.end(), [&](const Adapter& a) { return a.id == adapter; }))
+        return {};
+    // Client::networkId = adapter|server IP|Windows network GUID|optional SSID.
+    const auto network = binding.find('|', adapter.size() + 1);
+    if (network == std::string::npos)
+        return {};
+    const auto ssid = binding.find('|', network + 1);
+    Interface iface;
+    if (ssid == std::string::npos || !iface.select(adapter, binding.substr(ssid + 1)) ||
+        iface.network != binding.substr(network + 1, ssid - network - 1) ||
+        (iface.wifi && iface.ssid.empty() && iface.network.empty()))
+        return {};
+    MIB_UNICASTIPADDRESS_ROW address{};
+    address.InterfaceIndex = iface.index;
+    address.Address.Ipv4.sin_family = AF_INET;
+    sockaddr_in dest{};
+    dest.sin_family = AF_INET;
+    dest.sin_port = htons(137);
+    if (InetPtonA(AF_INET, target.c_str(), &dest.sin_addr) != 1 ||
+        InetPtonA(AF_INET, local.c_str(), &address.Address.Ipv4.sin_addr) != 1 ||
+        GetUnicastIpAddressEntry(&address) != NO_ERROR || address.DadState != IpDadStatePreferred ||
+        !address.OnLinkPrefixLength || address.OnLinkPrefixLength > 30)
+        return {};
+    const auto ip = ntohl(dest.sin_addr.s_addr);
+    const auto mask = 0xffffffffu << (32 - address.OnLinkPrefixLength);
+    if ((ip & mask) != (ntohl(address.Address.Ipv4.sin_addr.s_addr) & mask) || !(ip & ~mask) ||
+        (ip | mask) == 0xffffffffu || ip >= 0xe0000000u)
+        return {};
+
+    struct Socket {
+        SOCKET fd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        ~Socket() {
+            if (fd != INVALID_SOCKET)
+                closesocket(fd);
+        }
+    } sock;
+    const auto index = htonl(iface.index);
+    DWORD timeout = 900;
+    if (sock.fd == INVALID_SOCKET ||
+        setsockopt(sock.fd, IPPROTO_IP, IP_UNICAST_IF, reinterpret_cast<const char*>(&index), sizeof(index)) ||
+        setsockopt(sock.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout)) ||
+        bind(sock.fd, reinterpret_cast<sockaddr*>(&address.Address.Ipv4), sizeof(sockaddr_in)) ||
+        connect(sock.fd, reinterpret_cast<sockaddr*>(&dest), sizeof(dest)))
+        return {};
+
+    // One directed node status query for the listed device. No broadcasts or retries.
+    GUID id{};
+    if (FAILED(CoCreateGuid(&id)))
+        return {};
+    char request[50]{};
+    request[0] = char(id.Data1 >> 8);
+    request[1] = char(id.Data1);
+    request[5] = 1;
+    request[12] = 32;
+    request[13] = 'C';
+    request[14] = 'K';
+    std::fill(request + 15, request + 45, 'A');
+    request[47] = 0x21;
+    request[49] = 1;
+    if (send(sock.fd, request, sizeof(request), 0) != int(sizeof(request)))
+        return {};
+    char reply[4096];
+    const auto n = recv(sock.fd, reply, sizeof(reply), 0);
+    return n > 0 ? workstationName({reply, size_t(n)}, id.Data1 & 0xffff) : std::string{};
+}
+
 struct Client::Impl {
     Origin origin;
     std::string adapter, ssid, lastError;

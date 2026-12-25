@@ -163,6 +163,8 @@ struct HashHandle {
     }
 };
 
+} // namespace
+
 std::string Sha256(std::string_view data) {
     if (data.size() > packageLimit)
         throw std::runtime_error("Hash input exceeds size limit");
@@ -184,6 +186,7 @@ std::string Sha256(std::string_view data) {
     return Hex(digest.data(), digest.size());
 }
 
+namespace {
 struct HttpUrl {
     std::wstring host, path;
 };

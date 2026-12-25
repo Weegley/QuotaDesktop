@@ -1,7 +1,9 @@
 #pragma once
 #include "core.h"
+#include "traffic.h"
 #include <array>
 #include <filesystem>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -37,6 +39,8 @@ struct Preferences {
     bool compact = false, pin = false, startup = false, startHidden = false, minimizeToTray = true,
          closeToTray = false, logFile = false, notify = true;
     int notifications = 0x3f7;
+    bool trafficLog = false, notifyDevices = false;
+    std::map<std::string, Whitelist> whitelists;
     std::int64_t checked = 0;
     WindowCenter center;
     std::array<int, 3> thresholds{25, 50, 75};

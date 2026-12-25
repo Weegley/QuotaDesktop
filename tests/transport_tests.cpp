@@ -18,6 +18,7 @@
 namespace quota {
 std::vector<std::wstring> (*testSsids)(const std::string&) = nullptr;
 void testWifiEvent(WLAN_NOTIFICATION_DATA& event);
+std::string workstationName(std::string_view packet, unsigned transaction);
 } // namespace quota
 
 namespace {
@@ -425,6 +426,25 @@ int main(int argc, char** argv) {
     try {
         Winsock winsock;
         using quota::hiddenAdapter;
+        require(!quota::localComputerName().empty(), "local NetBIOS name");
+        // Synthetic node status response with an active group and a workstation.
+        std::string status(12, '\0');
+        status[1] = 7;
+        status[2] = '\x84';
+        status[7] = 1;
+        status += std::string("\x20") + "CK" + std::string(30, 'A');
+        status.append("\0\0\x21\0\1\0\0\0\0\0\x25\x02", 12);
+        status += "WORKGROUP      ";
+        status.append("\0\x84\0", 3);
+        status += "CAPTAIN-PC     ";
+        status.append("\0\x04\0", 3);
+        require(quota::workstationName(status, 7) == "CAPTAIN-PC", "unique active workstation");
+        require(quota::workstationName(status, 8).empty(), "wrong name request");
+        for (size_t length = 0; length < status.size(); ++length)
+            require(quota::workstationName(std::string_view(status).substr(0, length), 7).empty(),
+                    "short response");
+        status[status.size() - 3] = 32;
+        require(quota::workstationName(status, 7).empty(), "skip service and group names");
         require(quota::physicalDriver(0x84) && quota::physicalDriver(0x4), "physical network drivers");
         require(!quota::physicalDriver(0x81) && !quota::physicalDriver(0x2) && !quota::physicalDriver(0),
                 "virtual or unknown drivers");

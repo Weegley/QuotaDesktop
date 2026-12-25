@@ -1,0 +1,159 @@
+#include "traffic_io.h"
+#include <windows.h>
+#include <chrono>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <stdexcept>
+#include <utility>
+
+namespace {
+using namespace quota;
+namespace fs = std::filesystem;
+using namespace std::chrono_literals;
+
+void check(bool condition, const char* message) {
+    if (!condition)
+        throw std::runtime_error(message);
+}
+
+struct Fixture {
+    fs::path root = fs::temp_directory_path() / ("QuotaTrafficTests-" + std::to_string(GetCurrentProcessId()) +
+                                                 "-" + std::to_string(GetTickCount64()));
+    Fixture() { check(fs::create_directory(root), "failed to create test directory"); }
+    ~Fixture() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+};
+
+TrafficRow row(std::string time) {
+    TrafficRow result(34);
+    result[0] = std::move(time);
+    result[1] = "Sample";
+    result[2] = " =SUM(1;2)";
+    result[3] = "Судно \"А\"";
+    result[14] = "18446744073709551615";
+    result[20] = "-0.125";
+    result[29] = "one\r\ntwo";
+    result[30] = "10.0.0.1 (PC; \"Desk\")";
+    result[31] = "10.0.0.2";
+    result[32] = "10.0.0.3";
+    result[33] = "10.0.0.3=BRIDGE";
+    return result;
+}
+
+std::string contents(const fs::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+}
+
+template <class Predicate> bool waitFor(Predicate predicate) {
+    auto end = std::chrono::steady_clock::now() + 5s;
+    while (!predicate()) {
+        if (std::chrono::steady_clock::now() >= end)
+            return false;
+        std::this_thread::sleep_for(10ms);
+    }
+    return true;
+}
+
+void testLogs(const fs::path& dir) {
+    const auto first = dir / "traffic-2026-03-31.csv";
+    const auto next = dir / "traffic-2026-04-01.csv";
+    clearTrafficLogs(dir);
+    check(!fs::exists(dir), "reset created a log directory");
+    {
+        TrafficWriter writer(dir);
+        check(!fs::exists(dir), "idle writer created a log directory");
+        writer.enqueue(row("2026-03-31T23:59:59Z"));
+        check(waitFor([&] { return contents(first).ends_with("10.0.0.3;10.0.0.3=BRIDGE\r\n"); }),
+              "CSV unavailable during logging");
+        check(!writer.takeError(), "unexpected write failure");
+    }
+    const auto csv = contents(first);
+    check(csv.starts_with("\xEF\xBB\xBF"
+                          "TimestampUTC;Event;Account;Carrier;Connected;") &&
+              csv.find("Notes;WhitelistedDevices;UnknownDevices;LocalDeviceIP;DeviceNetBIOS\r\n") !=
+                  std::string::npos,
+          "unexpected CSV schema");
+    check(csv.find(";Sample;\"' =SUM(1;2)\";\"Судно \"\"А\"\"\";") != std::string::npos,
+          "formula escaping or UTF-8");
+    check(csv.find(";18446744073709551615;") != std::string::npos && csv.find(";-0.125;") != std::string::npos,
+          "numeric values changed");
+    check(csv.ends_with(";\"one\r\ntwo\";\"10.0.0.1 (PC; \"\"Desk\"\")\";10.0.0.2;10.0.0.3;10.0.0.3=BRIDGE\r\n"),
+          "bad CSV quoting");
+
+    // At midnight the March 1 file falls outside the inclusive 31-day window.
+    const auto expired = dir / "traffic-2026-03-01.csv";
+    const auto oldest = dir / "traffic-2026-03-02.csv";
+    const auto foreign = dir / "traffic-2026-01-01.csv";
+    const auto invalid = dir / "traffic-2026-02-29.csv";
+    const auto other = dir / "traffic-2026-02-28.csv.bak";
+    const auto folder = dir / "traffic-2025-12-31.csv";
+    const auto link = dir / "traffic-2026-02-20.csv";
+    for (const auto& file : {expired, oldest, invalid, other})
+        fs::copy_file(first, file);
+    std::error_code linkError;
+    fs::create_hard_link(other, link, linkError); // Some temporary volumes lack hard link support.
+    fs::create_directory(folder);
+    std::ofstream(foreign) << "not ours";
+    {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-03-31T23:59:59Z"));
+        writer.enqueue(row("2026-04-01T00:00:00Z"));
+    }
+    check(contents(first) == csv + csv.substr(csv.find("\r\n") + 2), "duplicate header after restart");
+    check(contents(next).find("2026-04-01T00:00:00Z;Sample;") != std::string::npos, "UTC rollover or drain");
+    check(!fs::exists(expired) && fs::exists(oldest), "incorrect retention cutoff");
+    check(contents(foreign) == "not ours" && fs::exists(invalid) && fs::exists(other) && fs::is_directory(folder),
+          "retention touched an unrelated file");
+    check(linkError || fs::exists(link), "retention deleted a hard link");
+    {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-01-01T00:00:00Z"));
+        check(waitFor([&] { return writer.takeError(); }), "foreign header accepted");
+        check(!writer.takeError(), "error flag did not clear");
+        if (!linkError) {
+            writer.enqueue(row("2026-02-20T00:00:00Z"));
+            check(waitFor([&] { return writer.takeError(); }), "append to a hard link accepted");
+            check(contents(other) == csv, "writer modified the linked file");
+        }
+        auto oversized = row("2026-04-01T00:00:30Z");
+        oversized[29].resize(1024 * 1024, 'a');
+        writer.enqueue(std::move(oversized));
+        check(writer.takeError(), "oversized record entered the queue");
+        writer.enqueue(row("2026-04-01T00:01:00Z"));
+    }
+    check(contents(foreign) == "not ours" && contents(next).find("00:01:00Z") != std::string::npos,
+          "writer did not recover after error");
+    clearTrafficLogs(dir);
+    check(!fs::exists(first) && !fs::exists(next) && !fs::exists(oldest), "explicit reset left generated logs");
+    check(contents(foreign) == "not ours" && fs::exists(invalid) && fs::exists(other) && fs::is_directory(folder),
+          "explicit reset touched an unrelated file");
+    check(linkError || fs::exists(link), "explicit reset deleted a hard link");
+}
+} // namespace
+
+int main(int argc, char** argv) try {
+    if (argc == 4 && std::string_view(argv[1]) == "--adapter") {
+        auto sample = quota::sampleTraffic(argv[2], argv[3]);
+        check(sample.valid && sample.guid == argv[3], "physical adapter not verified");
+        check(!quota::sampleTraffic(argv[2], "{00000000-0000-0000-0000-000000000000}").valid,
+              "accepted mismatched interface");
+        std::cout << sample.received << " " << sample.sent << "\n";
+        return 0;
+    }
+    Fixture fixture;
+    testLogs(fixture.root / "TrafficLogs");
+    for (const auto& ip : {"", "invalid", "0.0.0.0", "127.0.0.1"}) {
+        auto sample = quota::sampleTraffic(ip, {});
+        check(!sample.valid && !sample.note.empty(), "unavailable or loopback interface accepted");
+    }
+    check(!quota::sampleTraffic("127.0.0.1", "{00000000-0000-0000-0000-000000000000}").valid,
+          "ignored adapter binding");
+    std::cout << "Traffic I/O tests passed\n";
+} catch (const std::exception& error) {
+    std::cerr << error.what() << '\n';
+    return 1;
+}

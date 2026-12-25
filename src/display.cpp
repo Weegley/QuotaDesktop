@@ -84,12 +84,38 @@ void Frame::renderLists() {
                           (s.maxDevices > 0 ? wxString::Format(" / %d", s.maxDevices) : wxString()));
     long sel = devices->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
     auto keep = sel >= 0 ? devices->GetItemData(sel) : 0;
+    if (!s.devicesKnown || !s.ownerKnown) {
+        forgetComputerNames();
+    } else {
+        auto present = [&](Id id, const std::string& addressText) {
+            return std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& d) {
+                return d.id == id && d.ip == addressText;
+            });
+        };
+        std::erase_if(computerNames, [&](const auto& entry) { return !present(entry.first, entry.second.ip); });
+        if (nameTarget.id && !present(nameTarget.id, nameTarget.ip))
+            nameTarget = {};
+    }
     devices->Freeze();
     devices->DeleteAllItems();
+    const auto accountList =
+        prefs.whitelists.empty() ? prefs.whitelists.end() : prefs.whitelists.find(trafficAccountKey());
     for (auto& d : s.devices) {
-        bool here = d.ip == ip && d.id == s.sessionId && own();
-        auto j = devices->InsertItem(devices->GetItemCount(),
-                                     here ? T("This PC", "Этот ПК") : T("Device", "Устройство"));
+        const bool localSession = d.id == s.sessionId && own();
+        const auto deviceAddress =
+            localSession || accountList != prefs.whitelists.end() ? normalizeIp(d.ip) : std::string{};
+        const bool here = localSession && (d.ip == ip || (!deviceAddress.empty() && deviceAddress == normalizeIp(ip)));
+        auto name = here ? T("This PC", "Этот ПК") : T("Device", "Устройство");
+        const auto computer = computerNames.find(d.id);
+        if (!here && computer != computerNames.end() && computer->second.ip == d.ip && !computer->second.name.empty())
+            name = W(computer->second.name);
+        if (!here && accountList != prefs.whitelists.end()) {
+            const auto& entries = accountList->second;
+            const auto entry = entries.find(deviceAddress);
+            if (entry != entries.end() && !entry->second.empty())
+                name = W(entry->second);
+        }
+        auto j = devices->InsertItem(devices->GetItemCount(), name);
         devices->SetItemData(j, d.id);
         devices->SetItem(j, 1, W(d.ip));
         devices->SetItem(j, 2, value(d.since));
@@ -494,6 +520,8 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
     }
     if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
         session->wake = true;
+        forgetComputerNames();
+        trafficInterrupted = true;
         state.remaining = state.nextRenew = -1;
         state.ownerKnown = state.quotaKnown = false;
         tick = scan = Clock::now();

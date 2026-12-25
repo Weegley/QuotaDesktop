@@ -27,6 +27,7 @@ struct Fixture {
     bool auth = true, online = true, foreign = false, missing = false, switchId = false;
     bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
     int shipRequests = 0, quotaRequests = 0;
+    std::string additionalIp;
     bool wrongPost = false, emptyProviders = false, rejectDisconnect = false;
     Response daily{200, R"({"carrierUsage":{"310001":[{"date":"2026-12-21T00:00:00Z","megabyteUsage":2.5}]}})"};
     Response signIn{200, "true"}, connect{200, "true"}, passwordChange{200, "true"};
@@ -105,8 +106,15 @@ struct Fixture {
             return ok({{"loginInfo", device},
                        {"userInfo", {{"email", foreign ? "other@example.invalid" : req.username}}}});
         }
-        if (path == "Internet/Login/Active")
-            return ok(online && !foreign ? Json::array({device}) : Json::array());
+        if (path == "Internet/Login/Active") {
+            auto list = online && !foreign ? Json::array({device}) : Json::array();
+            if (!additionalIp.empty()) {
+                device["ipAddress"] = additionalIp;
+                device["id"] = session + 1;
+                list.push_back(device);
+            }
+            return ok(list);
+        }
         if (path == "Internet/Login/" + std::to_string(session)) {
             device["status"] = stopReason;
             device["logoutTime"] = ended;
@@ -343,6 +351,29 @@ void testQuota() {
     stopped.periodEnd = "2026-12-23T00:00:00Z";
     stopped.now += 5;
     CHECK(stopped.run(Action::Tick).quotaBlocked && stopped.posts.empty());
+}
+void testMeasurementSources() {
+    Fixture f;
+    auto first = f.run(Action::Tick);
+    CHECK(first.devicesRead && first.carrierRead && first.quotaRead && first.quotaKnown && first.devicesKnown);
+    CHECK(!f.core.countdown().quotaRead && !f.core.countdown().devicesRead);
+    auto skipped = f.run(Action::Tick);
+    CHECK(!skipped.devicesRead && !skipped.quotaRead);
+    f.now += 15;
+    auto cached = f.run(Action::Tick);
+    CHECK(cached.devicesRead && cached.quotaKnown && !cached.quotaRead && f.quotaRequests == 1);
+    f.unavailable = true;
+    auto offline = f.run(Action::Refresh);
+    CHECK(!offline.devicesRead && !offline.carrierRead && !offline.quotaRead && !offline.devicesKnown);
+    f.unavailable = false;
+    auto recovered = f.run(Action::Refresh);
+    CHECK(recovered.devicesRead && recovered.quotaRead && f.quotaRequests == 2);
+    f.additionalIp = "2001:0DB8:0::2";
+    auto mixed = f.run(Action::Refresh);
+    CHECK(mixed.devicesRead && mixed.devices.size() == 2 && mixed.devices[1].ip == "2001:db8::2");
+    CHECK(mixed.connected && mixed.sessionId == f.session && f.posts.empty());
+    f.additionalIp = "2001:db8::1/64";
+    CHECK(!f.run(Action::Refresh).devicesKnown);
 }
 void testQuotaPolling() {
     Fixture idle;
@@ -904,6 +935,7 @@ int main(int argc, char** argv) {
         testOwnership();
         testSession();
         testQuota();
+        testMeasurementSources();
         testQuotaPolling();
         testDebugTrace();
         testAuth();
