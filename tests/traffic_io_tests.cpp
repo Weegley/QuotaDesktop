@@ -5,6 +5,7 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace {
@@ -15,6 +16,11 @@ using namespace std::chrono_literals;
 void check(bool condition, const char* message) {
     if (!condition)
         throw std::runtime_error(message);
+}
+
+void checkReason(const char* reason, std::string_view expected) {
+    if (!reason || expected != reason)
+        throw std::runtime_error("Expected " + std::string(expected) + ", got " + (reason ? reason : "null"));
 }
 
 struct Fixture {
@@ -59,24 +65,47 @@ template <class Predicate> bool waitFor(Predicate predicate) {
 }
 
 void testCheckpoint(const fs::path& dir) {
+    const char* reason = nullptr;
+    check(!takeTrafficCheckpoint(dir, &reason), "checkpoint in missing directory");
+    checkReason(reason, "missing");
     TrafficCheckpoint point{};
     point.accountKey = "account";
     point.received = 9'007'199'254'740'993ULL;
     point.pendingBytes = 643074;
     point.used = 22120.14;
+    {
+        TrafficWriter writer(dir);
+        writer.finish(point, &reason);
+        checkReason(reason, "no_sample");
+    }
     auto save = [&] {
         TrafficWriter writer(dir);
         writer.enqueue(row("2026-03-31T23:59:59Z"));
         auto stop = row("2026-04-01T00:00:01Z");
         stop[1] = "Stop";
         writer.enqueue(std::move(stop));
-        writer.finish(point);
+        writer.finish(point, &reason);
+        checkReason(reason, "saved");
     };
     save();
-    auto read = takeTrafficCheckpoint(dir);
+    HANDLE lock = CreateFileW((dir / "traffic-resume.json").c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                              OPEN_EXISTING, 0, nullptr);
+    check(lock != INVALID_HANDLE_VALUE, "cannot lock checkpoint");
+    bool refused = false;
+    try {
+        takeTrafficCheckpoint(dir, &reason);
+    } catch (const fs::filesystem_error&) {
+        refused = true;
+    }
+    CloseHandle(lock);
+    check(refused, "locked checkpoint was consumed");
+    checkReason(reason, "open_failed");
+    auto read = takeTrafficCheckpoint(dir, &reason);
+    checkReason(reason, "loaded");
     check(read && read->received == point.received && read->used == point.used &&
               read->pendingBytes == point.pendingBytes, "checkpoint precision or midnight rollover");
-    check(!takeTrafficCheckpoint(dir), "checkpoint replay");
+    check(!takeTrafficCheckpoint(dir, &reason), "checkpoint replay");
+    checkReason(reason, "missing");
     {
         TrafficWriter offline(dir);
         auto start = row("2026-04-01T00:01:00Z");
@@ -90,13 +119,35 @@ void testCheckpoint(const fs::path& dir) {
               !retry->session && !takeTrafficCheckpoint(dir), "offline restart lost or duplicated quota");
     save();
     std::ofstream(dir / "traffic-2026-03-31.csv", std::ios::app) << "changed";
-    check(!takeTrafficCheckpoint(dir), "modified CSV accepted");
+    check(!takeTrafficCheckpoint(dir, &reason), "modified CSV accepted");
+    checkReason(reason, "evidence_changed");
+    save();
+    fs::remove(dir / "traffic-2026-04-01.csv");
+    check(!takeTrafficCheckpoint(dir, &reason), "missing Stop CSV accepted");
+    checkReason(reason, "evidence_missing");
     save();
     std::ofstream(dir / "traffic-2026-04-02.csv") << "later session";
-    check(!takeTrafficCheckpoint(dir), "stale checkpoint accepted across UTC midnight");
+    check(!takeTrafficCheckpoint(dir, &reason), "stale checkpoint accepted across UTC midnight");
+    checkReason(reason, "evidence_changed");
     fs::remove(dir / "traffic-2026-04-02.csv");
+    std::ofstream(dir / "traffic-resume.json") << R"({"format":"unknown"})";
+    check(!takeTrafficCheckpoint(dir, &reason), "foreign checkpoint accepted");
+    checkReason(reason, "unsupported_format");
     std::ofstream(dir / "traffic-resume.json") << "{";
-    check(!takeTrafficCheckpoint(dir), "truncated checkpoint accepted");
+    check(!takeTrafficCheckpoint(dir, &reason), "truncated checkpoint accepted");
+    checkReason(reason, "malformed");
+    {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T00:00:01Z"));
+        bool rejected = false;
+        try {
+            writer.finish(point, &reason);
+        } catch (const std::runtime_error&) {
+            rejected = true;
+        }
+        check(rejected, "overwrote foreign checkpoint");
+        checkReason(reason, "publish_failed");
+    }
     check(contents(dir / "traffic-resume.json") == "{", "unrecognized file was deleted");
     fs::remove(dir / "traffic-resume.json");
     {
@@ -104,7 +155,8 @@ void testCheckpoint(const fs::path& dir) {
         writer.enqueue(row("2026-04-01T00:00:01Z"));
         writer.enqueue(row("invalid"));
         check(waitFor([&] { return writer.takeError(); }), "writer should report invalid date");
-        writer.finish(point);
+        writer.finish(point, &reason);
+        checkReason(reason, "invalid_timestamp");
         check(!takeTrafficCheckpoint(dir), "checkpoint saved after write failure");
     }
     save();
@@ -112,6 +164,7 @@ void testCheckpoint(const fs::path& dir) {
     check(fs::is_empty(dir), "data reset left checkpoint");
 }
 void testBusyLog(const fs::path& dir) {
+    const char* reason = nullptr;
     fs::create_directories(dir);
     const auto path = dir / "traffic-2026-04-01.csv";
     auto block = [&] {
@@ -179,10 +232,24 @@ void testBusyLog(const fs::path& dir) {
         for (int i = 0; i < 8; ++i)
             writer.enqueue(row("2026-04-01T01:04:01Z"));
         auto start = std::chrono::steady_clock::now();
-        writer.finish(point);
+        writer.finish(point, &reason);
         CloseHandle(reader);
+        checkReason(reason, "csv_locked_at_shutdown");
         check(std::chrono::steady_clock::now() - start < 4s && writer.takeError() && !takeTrafficCheckpoint(dir),
               "locked shutdown exceeded shared deadline or saved invalid checkpoint");
+    }
+    {
+        auto reader = block();
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T01:05:00Z"));
+        check(waitFor([&] { return writer.retrying(); }), "writer was not held before queue test");
+        for (int i = 0; i < 65; ++i)
+            writer.enqueue(row("2026-04-01T01:05:01Z"));
+        CloseHandle(reader);
+        check(writer.takeError(), "queue overflow not reported");
+        writer.finish(point, &reason);
+        checkReason(reason, "queue_full");
+        check(!takeTrafficCheckpoint(dir), "queue overflow saved a checkpoint");
     }
 }
 
@@ -252,6 +319,9 @@ void testLogs(const fs::path& dir) {
         writer.enqueue(std::move(oversized));
         check(writer.takeError(), "oversized record entered the queue");
         writer.enqueue(row("2026-04-01T00:01:00Z"));
+        const char* reason = nullptr;
+        writer.finish(TrafficCheckpoint{}, &reason);
+        checkReason(reason, "csv_write_failed"); // First failure survives subsequent errors and recovery.
     }
     check(contents(foreign) == "not ours" && contents(next).find("00:01:00Z") != std::string::npos,
           "writer did not recover after error");

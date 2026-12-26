@@ -457,10 +457,14 @@ void Frame::toggle() {
     save();
 }
 void Frame::restore() {
-    Show();
+    const auto hwnd = HWND(GetHandle());
     Iconize(false);
+    Show();
+    // A launcher can hide the native window even when wxWidgets believes it is shown.
+    if (!::IsWindowVisible(hwnd) || ::IsIconic(hwnd))
+        Restore();
     Raise();
-    SetForegroundWindow(HWND(GetHandle()));
+    SetForegroundWindow(hwnd);
 }
 void Frame::positionHelp() {
     if (!helpButton || closing)

@@ -225,10 +225,12 @@ constexpr DWORD maxCheckpoint = 16384;
 
 // A Stop can land in tomorrow's CSV. Track the sample file and any later log, so a
 // locked, unconsumed checkpoint cannot be replayed after another run wrote new rows.
-nlohmann::json logEvidence(const fs::path& directory, const std::string& date) {
+nlohmann::json logEvidence(const fs::path& directory, const std::string& date, const char*& status) {
+    status = "invalid_day";
     const std::wstring day(date.begin(), date.end());
     if (!parseDay(day))
         throw std::runtime_error("Invalid traffic checkpoint date");
+    status = "evidence_read_failed";
     nlohmann::json files = nlohmann::json::object();
     for (const auto& item : fs::directory_iterator(directory)) {
         const auto name = item.path().filename().wstring();
@@ -248,38 +250,70 @@ nlohmann::json logEvidence(const fs::path& directory, const std::string& date) {
 } // namespace
 
 // Only accept a single, ordinary file. Delete through the same handle before returning its contents.
-std::optional<TrafficCheckpoint> takeTrafficCheckpoint(const fs::path& directory) {
-    if (!fs::exists(directory))
+std::optional<TrafficCheckpoint> takeTrafficCheckpoint(const fs::path& directory, const char** reason) {
+    const char* unused = nullptr;
+    auto& status = reason ? *reason : unused;
+    status = "directory_failed";
+    if (!fs::exists(directory)) {
+        status = "missing";
         return {};
+    }
     requireDirectory(directory);
+    status = "open_failed";
     const auto path = directory / checkpointFile;
-    if (!fs::exists(path))
+    if (!fs::exists(path)) {
+        status = "missing";
         return {};
+    }
     LogFile file(path, false);
+    status = "unsafe_file";
     BY_HANDLE_FILE_INFORMATION info{};
     if (!GetFileInformationByHandle(file.handle, &info) || info.nNumberOfLinks != 1 ||
         (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
         throw std::runtime_error("Unsafe traffic checkpoint");
-    if (info.nFileSizeHigh || info.nFileSizeLow > maxCheckpoint)
+    if (info.nFileSizeHigh || info.nFileSizeLow > maxCheckpoint) {
+        status = "too_large";
         return {};
+    }
+    status = "read_failed";
     std::string data(info.nFileSizeLow, '\0');
     DWORD count = 0;
     if (!ReadFile(file.handle, data.data(), DWORD(data.size()), &count, nullptr) || count != data.size())
         throw std::runtime_error("Cannot read traffic checkpoint");
     try {
+        status = "malformed";
         const auto doc = nlohmann::json::parse(data);
-        if (doc.at("format") != "QuotaDesktop.Traffic.1")
+        if (doc.at("format") != "QuotaDesktop.Traffic.1") {
+            status = "unsupported_format";
             return {};
+        }
+        status = "consume_failed";
         FILE_DISPOSITION_INFO remove{TRUE};
         if (!SetFileInformationByHandle(file.handle, FileDispositionInfo, &remove, sizeof(remove)))
             throw std::runtime_error("Cannot consume traffic checkpoint");
         const auto date = doc.at("day").get<std::string>();
-        if (!doc.at("files").contains(date) || logEvidence(directory, date) != doc.at("files"))
+        const auto& expected = doc.at("files");
+        if (!expected.contains(date)) {
+            status = "malformed";
             return {};
+        }
+        const auto actual = logEvidence(directory, date, status);
+        if (actual != expected) {
+            status = "evidence_changed";
+            for (auto it = expected.begin(); it != expected.end(); ++it)
+                if (!actual.contains(it.key())) {
+                    status = "evidence_missing";
+                    break;
+                }
+            return {};
+        }
+        status = "malformed";
         auto saved = doc.at("sample").get<TrafficCheckpoint>();
         saved.sourceDay = date;
+        status = "loaded";
         return saved;
     } catch (const nlohmann::json::exception&) {
+        status = "malformed";
         return {};
     }
 }
@@ -294,7 +328,7 @@ TrafficWriter::TrafficWriter(fs::path path) : directory(std::move(path)) {
     try {
         worker = std::thread(&TrafficWriter::run, this);
     } catch (...) {
-        failed = true;
+        fail("worker_start_failed");
     }
 }
 
@@ -302,7 +336,10 @@ TrafficWriter::~TrafficWriter() {
     finish();
 }
 
-void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint) {
+void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint, const char** reason) {
+    const char* unused = nullptr;
+    auto& status = reason ? *reason : unused;
+    status = "drain_failed";
     if (worker.joinable()) {
         {
             std::lock_guard lock(mutex);
@@ -313,20 +350,37 @@ void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint) {
         wake.notify_one();
         worker.join();
     }
-    if (!checkpoint || writeFailed || failed || (lastSampleFile.empty() && checkpoint->sourceDay.empty()))
+    if (const auto failure = firstFailure.load()) {
+        status = failure;
         return;
+    }
+    if (!checkpoint) {
+        status = "no_checkpoint";
+        return;
+    }
+    if (lastSampleFile.empty() && checkpoint->sourceDay.empty()) {
+        status = "no_sample";
+        return;
+    }
+    status = "directory_failed";
     requireDirectory(directory);
     const auto date = checkpoint->sourceDay.empty() ? lastSampleFile.filename().string().substr(8, 10)
                                                      : checkpoint->sourceDay;
-    const auto files = logEvidence(directory, date);
-    if (!files.contains(date))
+    const auto files = logEvidence(directory, date, status);
+    if (!files.contains(date)) {
+        status = "evidence_missing";
         return;
+    }
+    status = "serialize_failed";
     const nlohmann::json doc = {{"format", "QuotaDesktop.Traffic.1"}, {"sample", *checkpoint},
                                 {"day", date}, {"files", files}};
     const auto bytes = doc.dump();
-    if (bytes.size() > maxCheckpoint)
+    if (bytes.size() > maxCheckpoint) {
+        status = "too_large";
         throw std::runtime_error("Traffic checkpoint too large");
+    }
     // Publish a complete document without overwriting an unrecognized file.
+    status = "create_failed";
     const auto path = directory / checkpointFile;
     const auto temp = directory / (L"traffic-resume-" + std::to_wstring(GetCurrentProcessId()) + L".tmp");
     HANDLE h = CreateFileW(temp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
@@ -337,9 +391,18 @@ void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint) {
     const bool ok = WriteFile(h, bytes.data(), DWORD(bytes.size()), &count, nullptr) && count == bytes.size();
     CloseHandle(h);
     if (!ok || !MoveFileExW(temp.c_str(), path.c_str(), MOVEFILE_WRITE_THROUGH)) {
+        status = ok ? "publish_failed" : "write_failed";
         DeleteFileW(temp.c_str());
         throw std::runtime_error("Cannot write traffic checkpoint");
     }
+    status = "saved";
+}
+
+void TrafficWriter::fail(const char* reason) {
+    // takeError() acknowledges a UI notification, not the loss of a row.
+    const char* empty = nullptr;
+    firstFailure.compare_exchange_strong(empty, reason);
+    failed = true;
 }
 
 void TrafficWriter::enqueue(TrafficRow row) {
@@ -347,32 +410,36 @@ void TrafficWriter::enqueue(TrafficRow row) {
     size_t budget = 1024 * 1024;
     for (const auto& value : row) {
         if (value.size() > budget) {
-            failed = writeFailed = true;
+            fail("row_too_large");
             return;
         }
         budget -= value.size();
     }
     try {
         std::lock_guard lock(mutex);
-        if (!worker.joinable() || row.size() != columns || pending.size() >= 64) {
-            failed = writeFailed = true;
+        if (!worker.joinable()) {
+            fail("worker_unavailable");
+            return;
+        }
+        if (row.size() != columns || pending.size() >= 64) {
+            fail(row.size() != columns ? "invalid_row" : "queue_full");
             return;
         }
         pending.push_back(std::move(row));
         wake.notify_one();
     } catch (...) {
-        failed = writeFailed = true;
+        fail("enqueue_failed");
     }
 }
 
-void TrafficWriter::append(const fs::path& file, const std::string& line) {
+bool TrafficWriter::append(const fs::path& file, const std::string& line) {
     using namespace std::chrono;
     auto delay = 100ms;
     for (;;) {
         requireDirectory(directory);
         try {
             LogFile(file, true).append(line);
-            return;
+            return true;
         } catch (const std::system_error& e) {
             if (e.code().category() != std::system_category() ||
                 (e.code().value() != ERROR_SHARING_VIOLATION && e.code().value() != ERROR_LOCK_VIOLATION))
@@ -381,7 +448,7 @@ void TrafficWriter::append(const fs::path& file, const std::string& line) {
             std::unique_lock lock(mutex);
             const auto now = steady_clock::now();
             if (stopping && now >= stopDeadline)
-                throw;
+                return false;
             blocked = true;
             if (stopping)
                 wake.wait_until(lock, std::min(stopDeadline, now + 100ms));
@@ -404,25 +471,32 @@ void TrafficWriter::run() {
             row = std::move(pending.front());
             pending.pop_front();
         }
+        const char* failure = "invalid_timestamp";
         try {
             const auto prefix = row.front().substr(0, 10);
             const std::wstring date(prefix.begin(), prefix.end());
             auto day = parseDay(date);
             if (!day)
                 throw std::runtime_error("Invalid traffic timestamp");
+            failure = "csv_write_failed";
             fs::create_directories(directory);
             const auto file = directory / (L"traffic-" + date + L".csv");
-            append(file, csv(row));
+            if (!append(file, csv(row))) {
+                blocked = false;
+                fail("csv_locked_at_shutdown");
+                continue;
+            }
             blocked = false;
             if (row[1] == "Sample")
                 lastSampleFile = file;
             if (day != lastCleanup) {
                 lastCleanup = day;
+                failure = "csv_cleanup_failed";
                 cleanup(directory, *day - std::chrono::days(30));
             }
         } catch (...) {
             blocked = false;
-            failed = writeFailed = true;
+            fail(failure);
         }
     }
 }

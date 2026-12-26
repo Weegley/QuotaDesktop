@@ -1,3 +1,15 @@
+## v1.0.18
+
+### What's new
+
+- The tray menu and double-click now restore the window even if Windows hid it at launch.
+- DEBUG logs explain why saved traffic readings were accepted or rejected, with separate results for account usage and adapter counters.
+
+### Что нового
+
+- Окно снова открывается из меню трея и по двойному щелчку, даже если Windows скрыла его при запуске.
+- В DEBUG видны причины принятия или отклонения сохранённых показаний отдельно для расхода аккаунта и счётчиков адаптера.
+
 ## v1.0.18.18
 
 > [v1.0.18.18](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.18)

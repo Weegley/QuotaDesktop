@@ -252,7 +252,9 @@ void restarts() {
     CHECK(saved);
     f.monitor = {};
     f.in.counters.received += 2'618'038;
-    auto resumed = event(f.run(105, &*saved), "Sample");
+    auto result = f.run(105, &*saved);
+    CHECK(!result.restoration.quotaError && !result.restoration.adapterError);
+    auto resumed = event(result, "Sample");
     CHECK(resumed[8] == "0" && resumed[18] == "2618038" && resumed[20] == "-2.618038" &&
           resumed[21] == "5" && resumed[29] == "resumed after restart");
     f.in.counters.sent += 633927;
@@ -279,43 +281,51 @@ void restarts() {
     f.s.used += 0.01;
     auto rapid = event(f.run(230, &*saved), "Sample");
     CHECK(rapid[18] == "1" && rapid[8] == "0.01" && rapid[20] == "0.009999");
-    auto reject = [&](auto change) {
+    auto reject = [&](const std::string& reason, auto change) {
         auto bad = *saved;
         change(bad);
         f.monitor = {};
-        auto fresh = event(f.run(235, &bad), "Sample");
+        auto result = f.run(235, &bad);
+        CHECK(result.restoration.quotaError && result.restoration.quotaError == reason);
+        CHECK(result.restoration.adapterError && std::string(result.restoration.adapterError) == "quota_rejected");
+        auto fresh = event(result, "Sample");
         CHECK(fresh[8].empty() && fresh[18].empty() && fresh[20].empty());
     };
-    reject([](auto& p) { p.accountKey = "other"; });
-    reject([](auto& p) { ++p.carrier; });
-    reject([](auto& p) { ++p.limit; });
-    reject([](auto& p) { p.period = "other"; });
-    reject([](auto& p) { p.resetUtc.clear(); });
-    reject([](auto& p) { ++p.lastUsed; });
-    auto quotaOnly = [&](auto change) {
+    reject("account_changed", [](auto& p) { p.accountKey = "other"; });
+    reject("carrier_changed", [](auto& p) { ++p.carrier; });
+    reject("limit_changed", [](auto& p) { ++p.limit; });
+    reject("period_changed", [](auto& p) { p.period = "other"; });
+    reject("invalid_reset_time", [](auto& p) { p.resetUtc.clear(); });
+    reject("usage_decreased", [](auto& p) { ++p.lastUsed; });
+    auto quotaOnly = [&](const std::string& reason, auto change) {
         auto old = *saved;
         change(old);
         f.monitor = {};
-        auto fresh = event(f.run(235, &old), "Sample");
+        auto result = f.run(235, &old);
+        CHECK(result.restoration.adapterError && result.restoration.adapterError == reason);
+        CHECK(!result.restoration.quotaError);
+        auto fresh = event(result, "Sample");
         CHECK(fresh[8] == "0.01" && fresh[18].empty() && fresh[20].empty() && fresh[21].empty());
     };
-    quotaOnly([](auto& p) { ++p.session; });
-    quotaOnly([](auto& p) { p.guid = "{B}"; });
-    quotaOnly([](auto& p) { ++p.addressCreated; });
-    quotaOnly([](auto& p) { p.ip = "192.0.2.3"; });
-    quotaOnly([](auto& p) { p.sleepMs += 10000; });
-    quotaOnly([](auto& p) { p.utc -= 100; });
-    quotaOnly([](auto& p) { p.elapsed += 1000; });
-    quotaOnly([](auto& p) { p.lastSent += 50; });
-    quotaOnly([](auto& p) { p.pendingBytes = UINT64_MAX; });
+    quotaOnly("session_changed", [](auto& p) { ++p.session; });
+    quotaOnly("adapter_changed", [](auto& p) { p.guid = "{B}"; });
+    quotaOnly("address_lifetime_changed", [](auto& p) { ++p.addressCreated; });
+    quotaOnly("ip_changed", [](auto& p) { p.ip = "192.0.2.3"; });
+    quotaOnly("sleep_clock_changed", [](auto& p) { p.sleepMs += 10000; });
+    quotaOnly("uptime_mismatch", [](auto& p) { p.utc -= 100; });
+    quotaOnly("uptime_reset", [](auto& p) { p.elapsed += 1000; });
+    quotaOnly("sent_counter_reset", [](auto& p) { p.lastSent += 50; });
+    quotaOnly("invalid_pending_bytes", [](auto& p) { p.pendingBytes = UINT64_MAX; });
     f.in.resumed = true;
-    quotaOnly([](auto&) {});
+    quotaOnly("wake_detected", [](auto&) {});
     f.in.resumed = false;
     f.in.discontinuity = true;
-    quotaOnly([](auto&) {});
+    quotaOnly("network_discontinuity", [](auto&) {});
     f.run(240);
-    auto offline = f.monitor.checkpoint();
-    CHECK(offline && !offline->session);
+    CheckpointDecision decision;
+    auto offline = f.monitor.checkpoint(&decision);
+    CHECK(offline && !offline->session && !decision.quotaError && decision.adapterError);
+    CHECK(std::string(decision.adapterError) == "network_discontinuity");
 }
 
 void reboot() {

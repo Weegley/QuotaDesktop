@@ -101,11 +101,17 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     prefs.resumeTab = prefs.resumeSettings = -1;
     build();
     if (!demo) {
+        const char* reason = "directory_unavailable";
         try {
-            auto saved = takeTrafficCheckpoint(trafficLogDirectory());
+            auto saved = takeTrafficCheckpoint(trafficLogDirectory(), &reason);
             if (prefs.trafficLog)
                 restartSample = std::move(saved);
+            if (prefs.trafficLog || saved)
+                debugLog->add(std::string("traffic checkpoint read=") + reason +
+                              (!prefs.trafficLog ? " discarded=logging_disabled" :
+                               restartSample ? " sampleUtc=" + std::to_string(restartSample->utc) : ""));
         } catch (...) {
+            debugLog->add(std::string("traffic checkpoint read=") + reason);
             trafficError();
         }
     }
@@ -267,6 +273,16 @@ void Frame::selfTest() {
             throw std::runtime_error("UI smoke test");
     };
     check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
+    {
+        // Reproduce a launcher hiding the native window while wxWidgets considers it shown.
+        auto hwnd = HWND(GetHandle());
+        ShowWithoutActivating();
+        ::ShowWindow(hwnd, SW_HIDE);
+        check(IsShown() && !::IsWindowVisible(hwnd));
+        restore();
+        check(::IsWindowVisible(hwnd) && !::IsIconic(hwnd));
+        Hide();
+    }
     {
         Session sleeping(profile());
         check(!sleeping.consumeWake(100));

@@ -35,14 +35,20 @@ struct TrafficInput {
     Id sleepMs = -1;
     bool resumed = false; // Check the live adapter before the next scheduled sample.
 };
+// Static reason codes only. A null reason means the corresponding checks passed.
+struct CheckpointDecision {
+    const char* quotaError = nullptr;
+    const char* adapterError = nullptr;
+};
 struct TrafficOutput {
+    CheckpointDecision restoration;
     std::vector<TrafficRow> rows;
     std::vector<Device> alerts;
 };
 class TrafficMonitor {
 public:
     TrafficOutput update(const TrafficInput& input, const TrafficCheckpoint* resume = nullptr);
-    std::optional<TrafficCheckpoint> checkpoint() const;
+    std::optional<TrafficCheckpoint> checkpoint(CheckpointDecision* decision = nullptr) const;
     bool needsSample(Id elapsed) const;
     TrafficRow nameResolved(Id utc, const std::string& ip, const std::string& name) const;
 

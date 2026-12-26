@@ -122,23 +122,54 @@ void Frame::trafficError() {
     }
 }
 
+static std::string checkpointDetails(const CheckpointDecision& decision) {
+    auto status = [](const char* error) {
+        return error ? std::string("rejected:") + error : std::string("accepted");
+    };
+    return " quota=" + status(decision.quotaError) + " adapter=" + status(decision.adapterError);
+}
+
 void Frame::finishTraffic() {
     if (demo)
         return;
+    const char* reason = "prepare_failed";
+    CheckpointDecision decision;
     try {
-        auto saved = prefs.trafficLog ? traffic.checkpoint() : std::nullopt;
-        if (prefs.trafficLog && !saved && restartSample) {
+        auto saved = prefs.trafficLog ? traffic.checkpoint(&decision) : std::nullopt;
+        const bool carry = prefs.trafficLog && !saved && restartSample;
+        if (carry) {
             saved = restartSample;
-            saved->session = 0; // No fresh quota before another shutdown.
-        }
-        if (saved && (trafficInterrupted || !own() || !state.connected || saved->accountKey != trafficAccountKey() ||
-                      saved->session != state.sessionId || saved->carrier != state.carrierId ||
-                      saved->guid != trafficAdapter))
             saved->session = 0;
+            decision = {nullptr, "waiting_for_fresh_quota"};
+        }
+        if (saved && saved->session) {
+            if (trafficInterrupted)
+                decision.adapterError = "network_discontinuity";
+            else if (!own())
+                decision.adapterError = "ownership_unverified";
+            else if (!state.connected)
+                decision.adapterError = "disconnected";
+            else if (saved->accountKey != trafficAccountKey())
+                decision.adapterError = "account_changed";
+            else if (saved->session != state.sessionId)
+                decision.adapterError = "session_changed";
+            else if (saved->carrier != state.carrierId)
+                decision.adapterError = "carrier_changed";
+            else if (saved->guid != trafficAdapter)
+                decision.adapterError = "adapter_changed";
+            if (decision.adapterError)
+                saved->session = 0;
+        }
         trafficUpdate(nullptr, true);
+        reason = "no_writer";
         if (trafficWriter)
-            trafficWriter->finish(saved);
+            trafficWriter->finish(saved, &reason);
+        if (prefs.trafficLog)
+            debugLog->add(std::string("traffic checkpoint write=") + reason + checkpointDetails(decision) +
+                          (carry ? " carried_forward=1" : "") +
+                          (saved ? " sampleUtc=" + std::to_string(saved->utc) : ""));
     } catch (...) {
+        debugLog->add(std::string("traffic checkpoint write=") + reason);
         trafficError();
     }
 }
@@ -156,15 +187,36 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
         const auto list = prefs.whitelists.find(key);
         const bool verified = result && state.trusted && state.authenticated && state.reachable && !key.empty();
         const bool paired = verified && state.quotaKnown && state.quotaRead && result->trafficUtc;
-        if (!logging || (restartSample && verified &&
-                         (key != restartSample->accountKey ||
-                          (state.carrierRead && state.carrierId != restartSample->carrier))))
+        if (restartSample && (!logging || (verified && (key != restartSample->accountKey ||
+                (state.carrierRead && state.carrierId != restartSample->carrier))))) {
+            const char* reason = !logging ? (stop ? "shutdown" : "logging_disabled") :
+                                 key != restartSample->accountKey ? "account_changed" : "carrier_changed";
+            if (!stop)
+                debugLog->add("traffic checkpoint restore" + checkpointDetails({reason, "quota_rejected"}));
             restartSample.reset();
+        }
         // Waiting for Wi-Fi can invalidate local counters, never the server's cumulative usage.
-        if (restartSample && ((!starting && trafficInterrupted) ||
-            (result && (result->resumed || !state.reachable || result->physicalAdapter != restartSample->guid ||
-                        ip != restartSample->ip || (state.ownerKnown && state.sessionId != restartSample->session)))))
-            restartSample->session = 0;
+        if (restartSample && restartSample->session) {
+            const char* reason = nullptr;
+            if (!starting && trafficInterrupted)
+                reason = "network_discontinuity";
+            else if (result) {
+                if (result->resumed)
+                    reason = "wake_detected";
+                else if (!state.reachable)
+                    reason = "server_unreachable";
+                else if (result->physicalAdapter != restartSample->guid)
+                    reason = "adapter_changed";
+                else if (ip != restartSample->ip)
+                    reason = "ip_changed";
+                else if (state.ownerKnown && state.sessionId != restartSample->session)
+                    reason = "session_changed";
+            }
+            if (reason) {
+                debugLog->add(std::string("traffic checkpoint pending adapter=rejected:") + reason);
+                restartSample->session = 0;
+            }
+        }
         if (result) {
             // Initial adapter discovery is checked against the saved GUID by TrafficMonitor.
             if (ip.empty() ||
@@ -213,8 +265,12 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 input.sleepMs = static_cast<Id>(*bias);
         }
         auto output = traffic.update(input, restartSample ? &*restartSample : nullptr);
-        if (paired)
+        if (paired && restartSample) {
+            debugLog->add("traffic checkpoint restore" + checkpointDetails(output.restoration) +
+                          " sampleUtc=" + std::to_string(restartSample->utc) +
+                          " currentUtc=" + std::to_string(input.utc));
             restartSample.reset();
+        }
         trafficInterrupted = false;
         alertDevices(output.alerts);
         if (!output.rows.empty()) {

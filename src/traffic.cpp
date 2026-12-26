@@ -88,42 +88,134 @@ bool TrafficMonitor::needsSample(Id elapsed) const {
     return logging && elapsed - sampledAt >= 60;
 }
 
-std::optional<TrafficCheckpoint> TrafficMonitor::checkpoint() const {
-    if (!logging || !previous || !previousQuota || previousQuota->reset)
+std::optional<TrafficCheckpoint> TrafficMonitor::checkpoint(CheckpointDecision* decision) const {
+    const auto quotaError = [&]() -> const char* {
+        if (!logging)
+            return "logging_disabled";
+        if (!previous)
+            return "no_sample";
+        if (!previousQuota)
+            return "no_verified_quota";
+        if (previousQuota->reset)
+            return "quota_reset";
+        if (previousQuota->accountKey.empty())
+            return "account_unverified";
+        if (!previousQuota->carrier)
+            return "carrier_unverified";
+        if (!validUtc(previousQuota->resetUtc))
+            return "invalid_reset_time";
+        return nullptr;
+    }();
+    if (decision)
+        *decision = {quotaError, quotaError ? "no_quota_baseline" : nullptr};
+    if (quotaError)
         return {};
     const auto& p = *previous;
     const auto& c = p.counters;
     const auto& q = *previousQuota;
-    if (q.accountKey.empty() || !q.carrier || !validUtc(q.resetUtc))
-        return {};
-    const bool local = !p.interrupted && q.localBytes && c.valid && !c.guid.empty() && c.addressCreated &&
-                       q.accountKey == p.accountKey && !p.ip.empty() && p.sleepMs >= 0;
-    return TrafficCheckpoint{q.accountKey, p.ip, c.guid, q.resetUtc, q.period, local ? p.session : 0, q.carrier,
+    const auto adapterError = [&]() -> const char* {
+        if (p.interrupted)
+            return "network_discontinuity";
+        if (!q.localBytes)
+            return "incomplete_interval";
+        if (!c.valid)
+            return "counters_unavailable";
+        if (c.guid.empty())
+            return "adapter_unknown";
+        if (!c.addressCreated)
+            return "address_lifetime_unknown";
+        if (q.accountKey != p.accountKey)
+            return "account_changed";
+        if (p.ip.empty())
+            return "ip_unknown";
+        if (p.sleepMs < 0)
+            return "sleep_clock_unavailable";
+        if (!p.session)
+            return "session_unverified";
+        return nullptr;
+    }();
+    if (decision)
+        decision->adapterError = adapterError;
+    return TrafficCheckpoint{q.accountKey, p.ip, c.guid, q.resetUtc, q.period, adapterError ? 0 : p.session, q.carrier,
                              c.addressCreated, p.utc, sampledAt, q.elapsed, p.sleepMs, c.received, c.sent,
                              p.lastReceived, p.lastSent, q.localBytes.value_or(0), q.used, q.lastUsed, q.limit};
 }
 
-static bool sameQuota(const TrafficCheckpoint& p, const TrafficInput& in) {
+static const char* quotaRejection(const TrafficCheckpoint& p, const TrafficInput& in) {
     const auto& s = in.snap;
-    return !p.accountKey.empty() && p.accountKey == in.accountKey && s.trusted && s.reachable && s.authenticated &&
-           s.carrierRead && p.carrier && p.carrier == s.carrierId && validUtc(p.resetUtc) &&
-           p.resetUtc == s.resetUtc && p.period == s.period && p.limit == s.limit && p.used >= 0 &&
-           p.lastUsed >= p.used && s.used >= p.lastUsed;
+    if (p.accountKey.empty() || p.accountKey != in.accountKey)
+        return "account_changed";
+    if (!s.trusted)
+        return "untrusted_server";
+    if (!s.reachable)
+        return "server_unreachable";
+    if (!s.authenticated)
+        return "not_authenticated";
+    if (!s.carrierRead || !p.carrier)
+        return "carrier_unverified";
+    if (p.carrier != s.carrierId)
+        return "carrier_changed";
+    if (!validUtc(p.resetUtc))
+        return "invalid_reset_time";
+    if (p.resetUtc != s.resetUtc)
+        return "reset_time_changed";
+    if (p.period != s.period)
+        return "period_changed";
+    if (p.limit != s.limit)
+        return "limit_changed";
+    if (!(p.used >= 0 && p.lastUsed >= p.used))
+        return "invalid_saved_usage";
+    if (!(s.used >= p.lastUsed))
+        return "usage_decreased";
+    return nullptr;
 }
 
-static bool continuousAdapter(const TrafficCheckpoint& p, const TrafficInput& in, const std::string& ip) {
+static const char* adapterRejection(const TrafficCheckpoint& p, const TrafficInput& in, const std::string& ip) {
     const auto& s = in.snap;
     const auto& c = in.counters;
-    // Tick count includes sleep. Cross-check wall time, sleep bias and the IP creation timestamp.
-    if (p.elapsed < 0 || p.quotaElapsed < 0 || p.quotaElapsed > p.elapsed || p.utc <= 0 || in.utc < p.utc ||
-        in.elapsed < p.elapsed || std::abs((in.utc - p.utc) - (in.elapsed - p.elapsed)) > 2 ||
-        p.sleepMs < 0 || in.sleepMs < 0 || std::abs(in.sleepMs - p.sleepMs) > 1000)
-        return false;
-    return !in.discontinuity && s.ownerKnown && s.connected && !s.foreign && p.session && p.session == s.sessionId &&
-           c.valid && !ip.empty() && ip == p.ip &&
-           !p.guid.empty() && p.guid == c.guid && p.addressCreated && p.addressCreated == c.addressCreated &&
-           p.received <= p.lastReceived && p.lastReceived <= c.received && p.sent <= p.lastSent &&
-           p.lastSent <= c.sent && (p.pendingBytes <= p.received || p.pendingBytes - p.received <= p.sent);
+    if (in.resumed)
+        return "wake_detected";
+    if (p.elapsed < 0 || p.quotaElapsed < 0 || p.quotaElapsed > p.elapsed || p.utc <= 0)
+        return "invalid_saved_time";
+    if (in.utc < p.utc)
+        return "clock_moved_back";
+    if (in.elapsed < p.elapsed)
+        return "uptime_reset";
+    if (std::abs((in.utc - p.utc) - (in.elapsed - p.elapsed)) > 2)
+        return "uptime_mismatch";
+    if (p.sleepMs < 0 || in.sleepMs < 0)
+        return "sleep_clock_unavailable";
+    if (std::abs(in.sleepMs - p.sleepMs) > 1000)
+        return "sleep_clock_changed";
+    if (in.discontinuity)
+        return "network_discontinuity";
+    if (!s.ownerKnown)
+        return "owner_unknown";
+    if (!s.connected)
+        return "disconnected";
+    if (s.foreign)
+        return "foreign_session";
+    if (!p.session)
+        return "quota_only_checkpoint";
+    if (p.session != s.sessionId)
+        return "session_changed";
+    if (!c.valid)
+        return "counters_unavailable";
+    if (ip.empty() || ip != p.ip)
+        return "ip_changed";
+    if (p.guid.empty() || p.guid != c.guid)
+        return "adapter_changed";
+    if (!p.addressCreated || p.addressCreated != c.addressCreated)
+        return "address_lifetime_changed";
+    if (p.received > p.lastReceived || p.sent > p.lastSent)
+        return "invalid_saved_counters";
+    if (p.lastReceived > c.received)
+        return "received_counter_reset";
+    if (p.lastSent > c.sent)
+        return "sent_counter_reset";
+    if (p.pendingBytes > p.received && p.pendingBytes - p.received > p.sent)
+        return "invalid_pending_bytes";
+    return nullptr;
 }
 
 TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckpoint* resume) {
@@ -250,9 +342,15 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         return out;
 
     const auto& c = in.counters;
-    const bool restored = resume && !previousQuota && quota && sameQuota(*resume, in);
-    // A local-only sample taken while waiting for sign-in must not be counted again.
-    const bool restoreBoth = restored && !previous && !in.resumed && continuousAdapter(*resume, in, ip);
+    if (resume && in.freshQuota) {
+        auto& decision = out.restoration;
+        decision.quotaError = previousQuota ? "already_initialized" :
+                              !quota ? "invalid_volume_quota" : quotaRejection(*resume, in);
+        decision.adapterError = decision.quotaError ? "quota_rejected" :
+                                previous ? "local_sample_already_recorded" : adapterRejection(*resume, in, ip);
+    }
+    const bool restored = resume && in.freshQuota && !out.restoration.quotaError;
+    const bool restoreBoth = restored && !out.restoration.adapterError;
     if (restoreBoth) {
         const auto& p = *resume;
         auto counters = c;
