@@ -164,7 +164,7 @@ void Frame::bindProfileFields() {
         dirty = true;
         host->ChangeValue(W(draft.server));
         user->ChangeValue(W(draft.username));
-        if (draft.server != p.server || draft.username != p.username)
+        if (S(W(draft.username).Trim().Trim(false)) != p.username)
             pass->SetHint("");
         try {
             pass->ChangeValue(W(unprotect(draft.protectedPassword)));
@@ -247,9 +247,10 @@ void Frame::testServer(bool login) {
         refreshView();
         return;
     }
-    bool different = p.server != server || p.username != name;
+    const bool loginChanged = p.username != name;
+    const bool different = p.server != server || loginChanged;
     secret = S(pass->GetValue());
-    if (!different && secret.empty() && !demo) {
+    if (!loginChanged && secret.empty() && !demo) {
         try {
             secret = unprotect(p.encrypted);
         } catch (...) {
@@ -262,7 +263,7 @@ void Frame::testServer(bool login) {
         tell(T("Enter server, login and password", "Укажите сервер, логин и пароль"));
         return;
     }
-    if (different && !p.encrypted.empty() &&
+    if (loginChanged && !p.encrypted.empty() &&
         !ask(T("Replace the saved account and remove its password?",
                "Заменить сохранённый аккаунт и удалить его пароль?"))) {
         secret.clear();
@@ -276,16 +277,11 @@ void Frame::testServer(bool login) {
         secret.clear();
         return;
     }
-    if (different) {
-        p.encrypted.clear();
-        p.trusted.clear();
-        p.network.clear();
+    p.setAccount(server, name);
+    if (loginChanged)
         pass->SetHint("");
-    }
     checkingProfile = -1;
     startupCheck = false;
-    p.server = server;
-    p.username = name;
     // A failed or cancelled server check leaves the typed password in the form.
     dirty = !demo && p.draft.active;
     // Probing a known server with unchanged credentials must not persist a lockout.
@@ -526,7 +522,10 @@ void Frame::apply(Result result) {
                 if (!W(p.server).Lower().StartsWith("https://"))
                     msg += T("HTTP sends credentials without encryption. Use only a trusted network.\n",
                              "HTTP передаёт пароль без шифрования. Используйте только доверенную сеть.\n");
-                if (!ask(msg + T("Trust this server and sign in?", "Доверять этому серверу и войти?"))) {
+                const bool saved = !p.encrypted.empty() && pass->IsEmpty();
+                if (!ask(msg + (saved ? T("Trust this server and sign in with the saved password?",
+                                          "Доверять этому серверу и войти с сохранённым паролем?")
+                                      : T("Trust this server and sign in?", "Доверять этому серверу и войти?")))) {
                     secret.clear();
                     cancelSession();
                     refreshView();

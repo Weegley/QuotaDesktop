@@ -77,6 +77,17 @@ void testCheckpoint(const fs::path& dir) {
     check(read && read->received == point.received && read->used == point.used &&
               read->pendingBytes == point.pendingBytes, "checkpoint precision or midnight rollover");
     check(!takeTrafficCheckpoint(dir), "checkpoint replay");
+    {
+        TrafficWriter offline(dir);
+        auto start = row("2026-04-01T00:01:00Z");
+        start[1] = "Start";
+        offline.enqueue(std::move(start));
+        read.value().session = 0;
+        offline.finish(read);
+    }
+    auto retry = takeTrafficCheckpoint(dir);
+    check(retry && retry->sourceDay == "2026-03-31" && retry->used == point.used &&
+              !retry->session && !takeTrafficCheckpoint(dir), "offline restart lost or duplicated quota");
     save();
     std::ofstream(dir / "traffic-2026-03-31.csv", std::ios::app) << "changed";
     check(!takeTrafficCheckpoint(dir), "modified CSV accepted");
@@ -100,6 +111,81 @@ void testCheckpoint(const fs::path& dir) {
     clearTrafficLogs(dir);
     check(fs::is_empty(dir), "data reset left checkpoint");
 }
+void testBusyLog(const fs::path& dir) {
+    fs::create_directories(dir);
+    const auto path = dir / "traffic-2026-04-01.csv";
+    auto block = [&] {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_ALWAYS, 0, nullptr);
+        check(h != INVALID_HANDLE_VALUE, "failed to simulate spreadsheet");
+        return h;
+    };
+    TrafficCheckpoint point{};
+    point.used = 101.25;
+    {
+        auto reader = block();
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T01:01:01Z"));
+        writer.enqueue(row("2026-04-01T01:02:01Z"));
+        check(waitFor([&] { return writer.retrying(); }), "no retry on locked CSV");
+        std::this_thread::sleep_for(350ms);
+        check(writer.retrying() && !writer.takeError(), "transient lock poisoned checkpoint");
+        CloseHandle(reader);
+        check(waitFor([&] { return contents(path).find("01:02:01Z") != std::string::npos; }),
+              "queue did not drain after unlock");
+        writer.finish(point);
+        auto saved = takeTrafficCheckpoint(dir);
+        check(saved && saved->used == point.used, "checkpoint after retry");
+        auto data = contents(path);
+        auto first = data.find("01:01:01Z");
+        auto second = data.find("01:02:01Z");
+        check(first < second && second != std::string::npos && first == data.rfind("01:01:01Z") &&
+                  second == data.rfind("01:02:01Z"), "missing, reordered or duplicate CSV rows");
+    }
+    {
+        auto reader = block();
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T01:03:01Z"));
+        check(waitFor([&] { return writer.retrying(); }), "no retry before shutdown");
+        std::thread release([reader] { std::this_thread::sleep_for(250ms); CloseHandle(reader); });
+        writer.finish(point);
+        release.join();
+        check(takeTrafficCheckpoint(dir).has_value() && contents(path).find("01:03:01Z") != std::string::npos,
+              "unlock during shutdown");
+    }
+    {
+        // Allow opening and reading the CSV, but lock the first byte of the next row.
+        const auto before = contents(path);
+        HANDLE reader = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                    nullptr, OPEN_EXISTING, 0, nullptr);
+        OVERLAPPED range{};
+        range.Offset = DWORD(before.size());
+        check(reader != INVALID_HANDLE_VALUE &&
+                  LockFileEx(reader, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0, &range),
+              "failed to lock append range");
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-04-01T01:03:30Z"));
+        const bool retry = waitFor([&] { return writer.retrying(); });
+        UnlockFileEx(reader, 0, 1, 0, &range);
+        CloseHandle(reader);
+        writer.finish(point);
+        const auto after = contents(path);
+        const auto pos = after.find("01:03:30Z");
+        check(retry && after.starts_with(before) && pos != std::string::npos && pos == after.rfind("01:03:30Z")
+                  && takeTrafficCheckpoint(dir).has_value(), "retry after locked write");
+    }
+    {
+        auto reader = block();
+        TrafficWriter writer(dir);
+        for (int i = 0; i < 8; ++i)
+            writer.enqueue(row("2026-04-01T01:04:01Z"));
+        auto start = std::chrono::steady_clock::now();
+        writer.finish(point);
+        CloseHandle(reader);
+        check(std::chrono::steady_clock::now() - start < 4s && writer.takeError() && !takeTrafficCheckpoint(dir),
+              "locked shutdown exceeded shared deadline or saved invalid checkpoint");
+    }
+}
+
 void testLogs(const fs::path& dir) {
     const auto first = dir / "traffic-2026-03-31.csv";
     const auto next = dir / "traffic-2026-04-01.csv";
@@ -190,6 +276,7 @@ int main(int argc, char** argv) try {
     Fixture fixture;
     testLogs(fixture.root / "TrafficLogs");
     testCheckpoint(fixture.root / "restart");
+    testBusyLog(fixture.root / "busy");
     for (const auto& ip : {"", "invalid", "0.0.0.0", "127.0.0.1"}) {
         auto sample = quota::sampleTraffic(ip, {});
         check(!sample.valid && !sample.note.empty(), "unavailable or loopback interface accepted");

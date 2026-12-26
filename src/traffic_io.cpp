@@ -119,7 +119,7 @@ struct LogFile {
         char buffer[header.size()];
         DWORD count = 0;
         if (!ReadFile(handle, buffer, sizeof(buffer), &count, nullptr))
-            throw std::runtime_error("Cannot read traffic log header");
+            throw std::system_error(int(GetLastError()), std::system_category(), "Read traffic log header");
         return std::string_view(buffer, count) == header;
     }
 
@@ -130,10 +130,12 @@ struct LogFile {
         if (!end.QuadPart)
             line.insert(0, header);
         DWORD count = 0;
-        if (!WriteFile(handle, line.data(), DWORD(line.size()), &count, nullptr) || count != line.size()) {
-            // Roll back a partial row (for example, when the disk fills up).
-            if (SetFilePointerEx(handle, end, nullptr, FILE_BEGIN))
-                SetEndOfFile(handle);
+        const bool ok = WriteFile(handle, line.data(), DWORD(line.size()), &count, nullptr);
+        if (!ok || count != line.size()) {
+            const DWORD error = ok ? ERROR_WRITE_FAULT : GetLastError();
+            // A retry is safe only if the original file length was restored.
+            if (SetFilePointerEx(handle, end, nullptr, FILE_BEGIN) && SetEndOfFile(handle))
+                throw std::system_error(int(error), std::system_category(), "Write traffic log");
             throw std::runtime_error("Cannot write traffic log");
         }
     }
@@ -274,7 +276,9 @@ std::optional<TrafficCheckpoint> takeTrafficCheckpoint(const fs::path& directory
         const auto date = doc.at("day").get<std::string>();
         if (!doc.at("files").contains(date) || logEvidence(directory, date) != doc.at("files"))
             return {};
-        return doc.at("sample").get<TrafficCheckpoint>();
+        auto saved = doc.at("sample").get<TrafficCheckpoint>();
+        saved.sourceDay = date;
+        return saved;
     } catch (const nlohmann::json::exception&) {
         return {};
     }
@@ -303,16 +307,22 @@ void TrafficWriter::finish(const std::optional<TrafficCheckpoint>& checkpoint) {
         {
             std::lock_guard lock(mutex);
             stopping = true;
+            // One shared grace period for the whole queue, including Windows shutdown.
+            stopDeadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
         }
         wake.notify_one();
         worker.join();
     }
-    if (!checkpoint || writeFailed || failed || lastSampleFile.empty())
+    if (!checkpoint || writeFailed || failed || (lastSampleFile.empty() && checkpoint->sourceDay.empty()))
         return;
     requireDirectory(directory);
-    const auto date = lastSampleFile.filename().string().substr(8, 10);
+    const auto date = checkpoint->sourceDay.empty() ? lastSampleFile.filename().string().substr(8, 10)
+                                                     : checkpoint->sourceDay;
+    const auto files = logEvidence(directory, date);
+    if (!files.contains(date))
+        return;
     const nlohmann::json doc = {{"format", "QuotaDesktop.Traffic.1"}, {"sample", *checkpoint},
-                                {"day", date}, {"files", logEvidence(directory, date)}};
+                                {"day", date}, {"files", files}};
     const auto bytes = doc.dump();
     if (bytes.size() > maxCheckpoint)
         throw std::runtime_error("Traffic checkpoint too large");
@@ -355,6 +365,33 @@ void TrafficWriter::enqueue(TrafficRow row) {
     }
 }
 
+void TrafficWriter::append(const fs::path& file, const std::string& line) {
+    using namespace std::chrono;
+    auto delay = 100ms;
+    for (;;) {
+        requireDirectory(directory);
+        try {
+            LogFile(file, true).append(line);
+            return;
+        } catch (const std::system_error& e) {
+            if (e.code().category() != std::system_category() ||
+                (e.code().value() != ERROR_SHARING_VIOLATION && e.code().value() != ERROR_LOCK_VIOLATION))
+                throw;
+            // Keep this row ahead of later samples until the spreadsheet releases the file.
+            std::unique_lock lock(mutex);
+            const auto now = steady_clock::now();
+            if (stopping && now >= stopDeadline)
+                throw;
+            blocked = true;
+            if (stopping)
+                wake.wait_until(lock, std::min(stopDeadline, now + 100ms));
+            else
+                wake.wait_for(lock, delay, [this] { return stopping; });
+            delay = std::min(delay * 2, 2000ms);
+        }
+    }
+}
+
 void TrafficWriter::run() {
     std::optional<std::chrono::sys_days> lastCleanup;
     for (;;) {
@@ -374,9 +411,9 @@ void TrafficWriter::run() {
             if (!day)
                 throw std::runtime_error("Invalid traffic timestamp");
             fs::create_directories(directory);
-            requireDirectory(directory);
             const auto file = directory / (L"traffic-" + date + L".csv");
-            LogFile(file, true).append(csv(row));
+            append(file, csv(row));
+            blocked = false;
             if (row[1] == "Sample")
                 lastSampleFile = file;
             if (day != lastCleanup) {
@@ -384,6 +421,7 @@ void TrafficWriter::run() {
                 cleanup(directory, *day - std::chrono::days(30));
             }
         } catch (...) {
+            blocked = false;
             failed = writeFailed = true;
         }
     }

@@ -182,6 +182,12 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         // The test profile is login-blocked. Supply the two verified snapshots without network access.
         require(frame->profile().loginBlocked() && !frame->job.valid());
         auto& s = frame->state;
+        if (restarted && !compact) {
+            // Windows has launched the client, but the Wi-Fi adapter is still unavailable.
+            Result unavailable;
+            frame->trafficUpdate(&unavailable);
+            require(frame->restartSample && !frame->restartSample->session);
+        }
         s.trusted = s.reachable = s.authenticated = s.connected = s.ownerKnown = true;
         s.carrierRead = s.volumeEnabled = s.quotaRead = s.quotaKnown = true;
         s.sessionId = 33;
@@ -198,10 +204,27 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         r.trafficElapsed = Id(GetTickCount64() / 1000);
         if (restarted) {
             require(frame->restartSample.has_value());
-            r.counters.received += 2618038;
+            if (compact)
+                r.counters.received += 2618038;
+            else {
+                r.counters.received = 2728116;
+                r.counters.sent = 2761378;
+                ++r.counters.addressCreated;
+                ++s.sessionId;
+            }
+        } else if (!compact) {
+            r.trafficElapsed += 90000; // previous Windows boot
+            r.trafficUtc -= 115;
         }
         frame->trafficUpdate(&r);
         require(!frame->restartSample && frame->traffic.checkpoint().has_value());
+        if (restarted && !compact) {
+            r.trafficElapsed += 60;
+            r.trafficUtc += 60;
+            r.counters.received += 7558611;
+            s.used += 11.2;
+            frame->trafficUpdate(&r);
+        }
     }
 
     void success() {
@@ -338,20 +361,17 @@ public:
         p.profiles = {Profile{}};
         p.active = 0;
         p.current().loggedOut = true;
-        if (compact) {
-            p.trafficLog = true;
-            p.current().trusted = "test-ship";
-            p.current().username = "test@example.invalid";
-            if (!restarted)
-                clearTrafficLogs(trafficLogDirectory());
-        }
+        p.trafficLog = true;
+        p.current().trusted = "test-ship";
+        p.current().username = "test@example.invalid";
+        if (!restarted)
+            clearTrafficLogs(trafficLogDirectory());
         if (!restarted && compact)
             p.availableVersion = "1.0.0.13";
         Register();
         registered = true;
         frame = new Frame(std::move(p), false, true, restarted);
-        if (compact)
-            recordUpgradeSample();
+        recordUpgradeSample();
         SetTopWindow(frame);
         frame->ShowWithoutActivating();
         trace("Frame initialized");

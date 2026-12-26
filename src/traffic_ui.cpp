@@ -126,12 +126,15 @@ void Frame::finishTraffic() {
     if (demo)
         return;
     try {
-        auto saved = prefs.trafficLog && !trafficInterrupted && own() && state.connected
-                         ? traffic.checkpoint()
-                         : std::nullopt;
-        if (saved && (saved->accountKey != trafficAccountKey() || saved->session != state.sessionId ||
-                      saved->carrier != state.carrierId || saved->guid != trafficAdapter))
-            saved.reset();
+        auto saved = prefs.trafficLog ? traffic.checkpoint() : std::nullopt;
+        if (prefs.trafficLog && !saved && restartSample) {
+            saved = restartSample;
+            saved->session = 0; // No fresh quota before another shutdown.
+        }
+        if (saved && (trafficInterrupted || !own() || !state.connected || saved->accountKey != trafficAccountKey() ||
+                      saved->session != state.sessionId || saved->carrier != state.carrierId ||
+                      saved->guid != trafficAdapter))
+            saved->session = 0;
         trafficUpdate(nullptr, true);
         if (trafficWriter)
             trafficWriter->finish(saved);
@@ -153,17 +156,18 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
         const auto list = prefs.whitelists.find(key);
         const bool verified = result && state.trusted && state.authenticated && state.reachable && !key.empty();
         const bool paired = verified && state.quotaKnown && state.quotaRead && result->trafficUtc;
-        if (!logging || (!starting && trafficInterrupted) || (result && result->resumed))
+        if (!logging || (restartSample && verified &&
+                         (key != restartSample->accountKey ||
+                          (state.carrierRead && state.carrierId != restartSample->carrier))))
             restartSample.reset();
-        if (restartSample && result &&
-            (!state.reachable || result->physicalAdapter != restartSample->guid || ip != restartSample->ip ||
-             (!key.empty() && key != restartSample->accountKey) ||
-             (state.carrierRead && state.carrierId != restartSample->carrier) ||
-             (state.ownerKnown && state.sessionId != restartSample->session)))
-            restartSample.reset();
+        // Waiting for Wi-Fi can invalidate local counters, never the server's cumulative usage.
+        if (restartSample && ((!starting && trafficInterrupted) ||
+            (result && (result->resumed || !state.reachable || result->physicalAdapter != restartSample->guid ||
+                        ip != restartSample->ip || (state.ownerKnown && state.sessionId != restartSample->session)))))
+            restartSample->session = 0;
         if (result) {
             // Initial adapter discovery is checked against the saved GUID by TrafficMonitor.
-            if (result->resumed || ip.empty() ||
+            if (ip.empty() ||
                 (result->physicalAdapter != trafficAdapter && !(restartSample && trafficAdapter.empty())))
                 trafficInterrupted = true;
             trafficAdapter = result->physicalAdapter;
@@ -194,9 +198,10 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                     input.computerNames.emplace(d.id, it->second.name);
             }
         }
+        input.resumed = result ? result->resumed : fallback && session && session->wake;
         if (logging && paired)
             input.counters = result->counters;
-        else if (logging && (fallback || result) && traffic.needsSample(input.elapsed)) {
+        else if (logging && (fallback || result) && (input.resumed || traffic.needsSample(input.elapsed))) {
             if (!trafficAdapter.empty())
                 input.counters = sampleTraffic(ip, trafficAdapter);
             else if (result)
@@ -208,8 +213,7 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 input.sleepMs = static_cast<Id>(*bias);
         }
         auto output = traffic.update(input, restartSample ? &*restartSample : nullptr);
-        if (restartSample && (paired || std::any_of(output.rows.begin(), output.rows.end(),
-                                                    [](const auto& row) { return row[1] == "Sample"; })))
+        if (paired)
             restartSample.reset();
         trafficInterrupted = false;
         alertDevices(output.alerts);
@@ -221,6 +225,11 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
         }
         if (trafficWriter && trafficWriter->takeError())
             trafficError();
+        else if (trafficWriter && trafficWriter->retrying() && Clock::now() >= trafficErrorAfter) {
+            trafficErrorAfter = Clock::now() + 5min;
+            record(2, T("Traffic CSV is locked. Retrying. Close the file before exiting.",
+                        "CSV расхода занят. Повторяю запись. Закройте файл до выхода из программы."));
+        }
     } catch (...) {
         trafficInterrupted = true;
         trafficError();

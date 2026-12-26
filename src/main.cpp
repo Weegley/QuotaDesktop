@@ -391,10 +391,13 @@ void Frame::selfTest() {
                         }
                     if (checks != 4)
                         return wxID_CANCEL;
+                    int field = 0;
                     for (auto child : tabs->GetPage(0)->GetChildren())
                         if (auto text = wxDynamicCast(child, wxTextCtrl)) {
-                            text->ChangeValue(step ? "LAN Copy" : "Renamed");
-                            break;
+                            if (++field == 1)
+                                text->ChangeValue(step ? "LAN Copy" : "Renamed");
+                            else if (step && field == 2)
+                                text->ChangeValue("192.0.2.1");
                         }
                     if (step)
                         for (auto child : tabs->GetPage(1)->GetChildren())
@@ -430,6 +433,8 @@ void Frame::selfTest() {
             profileDialog(ProfileAction::Copy);
             check(profile().name == "LAN Copy" && profile().adapter == "lan" && profile().trusted.empty() &&
                   prefs.profiles.size() == 2 && prefs.profiles.front().name == "Renamed");
+            check(profile().server == "192.0.2.1" && profile().encrypted == "mock" &&
+                  profile().network.empty());
             check(pass->IsEmpty() && user->GetValue() != "draft@example.org");
             check(!profile().flags.afterServer && prefs.profiles.front().flags.afterServer);
             check(profile().automation == Automation{} &&
@@ -839,8 +844,16 @@ public:
                 f->selfTest();
                 delete f;
                 code = 0;
-            } else
+            } else {
                 SetTopWindow(new Frame(std::move(p), demo, false, argc == 4 && args[1] == L"--quota-update-cleanup"));
+                // Don't let close-to-tray veto Windows shutdown or stop logging on a cancelled query.
+                Bind(wxEVT_QUERY_END_SESSION, [](wxCloseEvent&) {});
+                Bind(wxEVT_END_SESSION, [this](wxCloseEvent& event) {
+                    if (auto* window = GetTopWindow())
+                        window->Close(true);
+                    event.Skip();
+                });
+            }
         } catch (...) {
             if (!test)
                 wxMessageBox("Could not load Quota Desktop. Check %LOCALAPPDATA%\\QuotaDesktop\\settings.json.",

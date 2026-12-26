@@ -1,6 +1,7 @@
 #pragma once
 #include "traffic.h"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <filesystem>
@@ -20,14 +21,19 @@ public:
     void finish(const std::optional<TrafficCheckpoint>& checkpoint = {});
     bool takeError() { return failed.exchange(false); }
 
+    bool retrying() const { return blocked.load(); }
+
 private:
+    void append(const std::filesystem::path& file, const std::string& line);
     void run();
     std::filesystem::path directory;
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<TrafficRow> pending;
     std::atomic_bool failed = false, writeFailed = false;
+    std::atomic_bool blocked = false;
     bool stopping = false;
+    std::chrono::steady_clock::time_point stopDeadline{};
     std::filesystem::path lastSampleFile;
     std::thread worker;
 };

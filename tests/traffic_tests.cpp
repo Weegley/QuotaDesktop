@@ -287,24 +287,157 @@ void restarts() {
         CHECK(fresh[8].empty() && fresh[18].empty() && fresh[20].empty());
     };
     reject([](auto& p) { p.accountKey = "other"; });
-    reject([](auto& p) { ++p.session; });
     reject([](auto& p) { ++p.carrier; });
-    reject([](auto& p) { p.guid = "{B}"; });
-    reject([](auto& p) { ++p.addressCreated; });
-    reject([](auto& p) { p.ip = "192.0.2.3"; });
     reject([](auto& p) { ++p.limit; });
     reject([](auto& p) { p.period = "other"; });
     reject([](auto& p) { p.resetUtc.clear(); });
-    reject([](auto& p) { p.sleepMs += 10000; });
-    reject([](auto& p) { p.utc -= 100; });
-    reject([](auto& p) { p.elapsed += 1000; });
-    reject([](auto& p) { p.lastSent += 50; });
-    reject([](auto& p) { p.pendingBytes = UINT64_MAX; });
     reject([](auto& p) { ++p.lastUsed; });
+    auto quotaOnly = [&](auto change) {
+        auto old = *saved;
+        change(old);
+        f.monitor = {};
+        auto fresh = event(f.run(235, &old), "Sample");
+        CHECK(fresh[8] == "0.01" && fresh[18].empty() && fresh[20].empty() && fresh[21].empty());
+    };
+    quotaOnly([](auto& p) { ++p.session; });
+    quotaOnly([](auto& p) { p.guid = "{B}"; });
+    quotaOnly([](auto& p) { ++p.addressCreated; });
+    quotaOnly([](auto& p) { p.ip = "192.0.2.3"; });
+    quotaOnly([](auto& p) { p.sleepMs += 10000; });
+    quotaOnly([](auto& p) { p.utc -= 100; });
+    quotaOnly([](auto& p) { p.elapsed += 1000; });
+    quotaOnly([](auto& p) { p.lastSent += 50; });
+    quotaOnly([](auto& p) { p.pendingBytes = UINT64_MAX; });
+    f.in.resumed = true;
+    quotaOnly([](auto&) {});
+    f.in.resumed = false;
     f.in.discontinuity = true;
-    reject([](auto&) {});
+    quotaOnly([](auto&) {});
     f.run(240);
-    CHECK(!f.monitor.checkpoint());
+    auto offline = f.monitor.checkpoint();
+    CHECK(offline && !offline->session);
+}
+
+void reboot() {
+    Fixture f;
+    f.in.accountKey = "ship-account";
+    f.in.sleepMs = 500;
+    f.s.limit = 102400;
+    f.s.used = 22280.19;
+    f.run(90000);
+    auto saved = f.monitor.checkpoint();
+    CHECK(saved);
+    f.monitor = {};
+    auto after = [&](Id uptime) {
+        f.in.elapsed = uptime;
+        f.in.utc = saved->utc + 43 + uptime;
+        return f.monitor.update(f.in, &*saved);
+    };
+    f.in.freshQuota = f.in.freshDevices = f.s.reachable = f.s.authenticated = false;
+    f.in.accountKey.clear();
+    f.in.counters = {};
+    f.in.discontinuity = true;
+    CHECK(after(33).rows.size() == 1); // Start while Windows is still bringing up Wi-Fi
+    f.in.discontinuity = false;
+    f.in.freshQuota = f.in.freshDevices = f.s.reachable = f.s.authenticated = true;
+    f.in.accountKey = saved->accountKey;
+    f.in.sleepMs = 0;
+    f.in.counters = {"Wi-Fi", "{A}", "", 2728116, 2761378, true, 456};
+    f.s.used = 22283.51;
+    auto first = event(after(72), "Sample");
+    CHECK(first[8] == "3.32" && first[16].empty() && first[17].empty() && first[18].empty());
+    CHECK(first[19].empty() && first[20].empty() && first[21].empty());
+    CHECK(first[29].find("quota interval 115 s") != std::string::npos);
+    CHECK(after(73).rows.empty());
+    f.s.used = 22294.71;
+    f.in.counters.received += 7000000;
+    f.in.counters.sent += 558611;
+    auto second = event(after(132), "Sample");
+    CHECK(second[8] == "11.2" && second[18] == "7558611" && second[20] == "3.641389");
+    auto next = f.monitor.checkpoint();
+    CHECK(next && next->used == 22294.71 && next->pendingBytes == 0);
+    // Two local-only samples while waiting for login, then a different session on the same account.
+    f.monitor = {};
+    f.in.accountKey.clear();
+    f.in.freshQuota = f.in.freshDevices = f.s.authenticated = false;
+    f.in.counters.received = 100;
+    f.in.counters.sent = 0;
+    after(10);
+    CHECK(event(after(70), "Sample")[18].empty());
+    f.in.counters.sent = 1234;
+    CHECK(event(after(130), "Sample")[18] == "1234");
+    ++f.s.sessionId;
+    f.in.freshQuota = f.in.freshDevices = f.s.authenticated = true;
+    f.in.accountKey = saved->accountKey;
+    f.in.counters.sent += 55;
+    auto late = event(after(140), "Sample");
+    CHECK(late[8] == "14.52" && late[18] == "55" && late[20].empty());
+    f.s.used += 1;
+    f.in.counters.sent += 200;
+    auto normal = event(after(200), "Sample");
+    CHECK(normal[8] == "1" && normal[18] == "200" && normal[20] == "0.9998");
+}
+void sleepResume() {
+    Fixture f;
+    f.in.accountKey = "ship-account";
+    f.in.sleepMs = 0;
+    f.s.limit = 102400;
+    f.s.used = 23771.03;
+    f.in.counters = {"Wi-Fi", "{A}", "", 1207698, 149757, true, 456};
+    f.run(0);
+    // A fresh quota read after opening the lid precedes the next minute sample.
+    f.in.resumed = true;
+    f.in.sleepMs = 4000;
+    f.s.used = 23771.81;
+    f.in.counters.received += 100000;
+    CHECK(f.run(44).rows.empty());
+    f.in.resumed = false;
+    f.in.poll = f.in.freshQuota = f.in.freshDevices = false;
+    f.in.fallback = true;
+    f.in.counters.received = 3881764;
+    f.in.counters.sent = 3246380;
+    auto local = event(f.run(63), "Sample");
+    CHECK(local[8].empty() && local[20].empty() && local[29] == "no fresh volume quota");
+    CHECK(local[16] == "2674066" && local[17] == "3096623" && local[18] == "5770689" && local[21] == "63");
+    auto saved = f.monitor.checkpoint();
+    CHECK(saved && saved->session == pc.id && saved->pendingBytes == 5770689);
+    f.in.poll = f.in.freshQuota = f.in.freshDevices = true;
+    f.in.fallback = false;
+    f.s.used = 23777.51;
+    f.in.counters.received = 4407815;
+    f.in.counters.sent = 4366043;
+    auto next = event(f.run(104), "Sample");
+    CHECK(next[8] == "6.48" && next[18] == "1645714" && next[20] == "-0.936403" && next[21] == "41");
+    CHECK(next[29] == "quota interval 104 s" && std::stoull(local[18]) + std::stoull(next[18]) == 7416403);
+    saved = f.monitor.checkpoint();
+    CHECK(saved && saved->pendingBytes == 0);
+    CHECK(event(f.run(164), "Sample")[20] == "0");
+
+    // A reset or address change seen only at wake still invalidates the entire minute.
+    auto interrupted = [](auto change) {
+        Fixture g;
+        g.run(0);
+        auto before = g.in.counters;
+        g.in.resumed = true;
+        change(g.in);
+        CHECK(g.run(44).rows.empty());
+        g.in.resumed = false;
+        g.in.discontinuity = false;
+        g.in.ip = pc.ip;
+        g.in.counters = before;
+        ++g.in.counters.received;
+        auto gap = event(g.run(60), "Sample");
+        CHECK(gap[8] == "0" && gap[18].empty() && gap[20].empty());
+        CHECK(gap[29].find("network discontinuity") != std::string::npos);
+        CHECK(event(g.run(120), "Sample")[20] == "0");
+    };
+    interrupted([](auto& in) { in.counters = {}; });
+    interrupted([](auto& in) { ++in.counters.addressCreated; });
+    interrupted([](auto& in) { in.counters.guid = "{B}"; });
+    interrupted([](auto& in) { in.ip = "192.0.2.3"; });
+    interrupted([](auto& in) { --in.counters.received; });
+    interrupted([](auto& in) { --in.counters.sent; });
+    interrupted([](auto& in) { in.discontinuity = true; });
 }
 void quotaGaps() {
     Fixture f;
@@ -388,6 +521,8 @@ int main() {
         stale();
         quotaGaps();
         restarts();
+        reboot();
+        sleepResume();
         std::cout << "Traffic tests passed\n";
     } catch (const std::exception& e) {
         std::cerr << e.what() << '\n';

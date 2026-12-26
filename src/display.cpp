@@ -535,7 +535,6 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
     if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
         session->wake = true;
         forgetComputerNames();
-        trafficInterrupted = true;
         state.remaining = state.nextRenew = -1;
         state.ownerKnown = state.quotaKnown = false;
         tick = scan = Clock::now();

@@ -59,13 +59,18 @@ foreach ($mode in 'full log general', 'compact log') {
     $saved = Get-Content (Join-Path $dir 'fixture-settings.json') -Raw | ConvertFrom-Json
     if ($saved.resumeVersion -or $saved.resumeTab -ne -1 -or $saved.resumeSettings -ne -1) {throw 'State replay risk'}
     if (Get-ChildItem -LiteralPath $dir -Force | Where-Object Name -Match 'QuotaDesktop-update-|\.old$') {throw 'Incomplete cleanup'}
+    $files = Get-ChildItem -LiteralPath (Join-Path $dir 'TrafficLogs') -Filter 'traffic-*.csv' | Sort-Object Name
+    $samples = @($files | ForEach-Object { Import-Csv -LiteralPath $_.FullName -Delimiter ';' } |
+        Where-Object Event -eq 'Sample')
     if ($mode -eq 'compact log') {
-        $files = Get-ChildItem -LiteralPath (Join-Path $dir 'TrafficLogs') -Filter 'traffic-*.csv' | Sort-Object Name
-        $samples = @($files | ForEach-Object { Import-Csv -LiteralPath $_.FullName -Delimiter ';' } |
-            Where-Object Event -eq 'Sample')
         if ($samples.Count -ne 2 -or $samples[0].TotalDeltaBytes -or $samples[1].TotalDeltaBytes -ne '2618038' -or
             $samples[1].QuotaDeltaMB -ne '3' -or $samples[1].DifferenceMB -ne '0.381962' -or
             $samples[1].Notes -ne 'resumed after restart') { throw 'Traffic continuity failed during upgrade' }
+    } elseif ($samples.Count -ne 3 -or $samples[1].QuotaDeltaMB -ne '3' -or $samples[1].TotalDeltaBytes -or
+              $samples[1].DifferenceMB -or $samples[1].Notes -notlike 'quota resumed after restart*' -or
+              $samples[2].QuotaDeltaMB -ne '11.2' -or $samples[2].TotalDeltaBytes -ne '7558611' -or
+              $samples[2].DifferenceMB -ne '3.641389') {
+        throw 'Lost or duplicated traffic after simulated reboot'
     }
     Write-Host "PASS 1.0.0.10 -> 1.0.0.13 | 3 release sections | $mode | one-shot restore and cleanup"
 }

@@ -166,6 +166,19 @@ void appendLog(const fs::path& path, const std::string& line) {
     if (!(out << line << "\r\n"))
         throw std::runtime_error("Log unavailable");
 }
+void Profile::setAccount(const std::string& address, const std::string& login) {
+    // A saved password belongs to the login. Trust belongs to the verified endpoint.
+    if (!remember || username != login)
+        encrypted.clear();
+    if (server != address || username != login) {
+        trusted.clear();
+        network.clear();
+        loggedOut = true;
+    }
+    server = address;
+    username = login;
+}
+
 Profile copyProfile(const Profile& source, std::string name) {
     Profile copy = source;
     copy.name = std::move(name);
@@ -344,6 +357,26 @@ void settingsTests() {
     check(!v.current().paused && !v.current().pausedSession && v.current().automation.autoConnect);
     check(!v.current().loginBlocked() && v.current().automation.autoLogin);
     check(unprotect(v.current().encrypted) == "Test-не секрет");
+    {
+        auto alias = v;
+        auto& account = alias.current();
+        account.setAccount("192.0.2.1", "test");
+        check(account.encrypted == v.current().encrypted && account.trusted.empty() &&
+              account.network.empty() && account.loginBlocked());
+        saveSettings(alias, file);
+        auto restoredAlias = loadSettings(file);
+        auto& saved = restoredAlias.current();
+        check(saved.server == "192.0.2.1" && unprotect(saved.encrypted) == "Test-не секрет" &&
+              saved.loginBlocked() && saved.trusted.empty());
+        saved.setAccount("dualog.pc", "test");
+        check(saved.encrypted == v.current().encrypted);
+        saved.setAccount("dualog.pc", "other");
+        check(saved.encrypted.empty());
+        account.remember = false;
+        account.setAccount("dualog.pc", "test");
+        check(account.encrypted.empty());
+        saveSettings(v, file);
+    }
     auto savedProfile = json::parse(std::ifstream(file));
     check(!savedProfile["profiles"][0].contains("paused") && !savedProfile["profiles"][0].contains("pausedSession"));
     savedProfile["profiles"][0]["paused"] = true; // Older builds saved this flag.

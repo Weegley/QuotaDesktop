@@ -1,3 +1,19 @@
+## v1.0.18
+
+### What's new
+
+- Changing the server address keeps the saved password for the same login. Confirm the new address before signing in.
+- After sleep, the app counts local traffic when it can verify that the adapter counters are continuous.
+- If another application locks the traffic CSV, Quota Desktop queues readings and retries writing them in order.
+- Traffic logs now recover account usage across a Windows restart even when Wi-Fi reconnects late or adapter counters reset. The difference stays blank when the local interval is incomplete.
+
+### Что нового
+
+- При смене адреса сервера пароль сохраняется, если логин остался прежним. Перед входом нужно подтвердить новый адрес.
+- После сна программа учитывает расход ПК, если удалось подтвердить непрерывность счётчиков адаптера.
+- Если другая программа заблокировала CSV, Quota Desktop ставит замеры в очередь и повторяет запись по порядку.
+- Журнал восстанавливает расход аккаунта после перезагрузки Windows, даже если Wi-Fi подключился с задержкой или счётчики адаптера сбросились. При неполных данных о расходе ПК разница остаётся пустой.
+
 ## v1.0.18.17
 
 > [v1.0.18.17](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.17)

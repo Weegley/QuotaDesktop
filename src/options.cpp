@@ -414,21 +414,21 @@ void Frame::profileDialog(ProfileAction action) {
         }
         auto fresh = edit ? profile() : duplicate ? copyProfile(profile(), S(title)) : Profile{};
         auto selected = selectedId();
-        const bool identity = addressText != fresh.server || userText != fresh.username;
+        const bool loginChanged = userText != fresh.username;
+        const bool identity = addressText != fresh.server || loginChanged;
         const auto selectedSsid = names.at(wifi->GetSelection());
         const bool rebind = selected != fresh.adapter || selectedSsid != fresh.ssid;
         const bool newPassword = !password->IsEmpty();
-        if (identity && !fresh.encrypted.empty() && !newPassword && saveCredentials->GetValue()) {
-            if (!ask(T("The old password cannot be reused with a different login or server. Clear it?",
-                       "При смене сервера или логина прежний пароль не переносится. Очистить его?")))
+        if (loginChanged && !fresh.encrypted.empty() && !newPassword && saveCredentials->GetValue()) {
+            if (!ask(T("The old password cannot be reused with a different login. Clear it?",
+                       "При смене логина прежний пароль не переносится. Очистить его?")))
                 continue;
             if (!ready())
                 continue;
         }
         fresh.name = S(title);
         fresh.remember = saveCredentials->GetValue();
-        if (identity || !fresh.remember)
-            fresh.encrypted.clear();
+        fresh.setAccount(addressText, userText);
         if (fresh.remember && newPassword) {
             try {
                 fresh.encrypted = demo ? "mock" : protect(S(password->GetValue()));
@@ -437,8 +437,6 @@ void Frame::profileDialog(ProfileAction action) {
                 continue;
             }
         }
-        fresh.server = addressText;
-        fresh.username = userText;
         fresh.adapter = selected;
         fresh.ssid = selectedSsid;
         if (edit && (identity || newPassword) && (dirty || !pass->IsEmpty())) {

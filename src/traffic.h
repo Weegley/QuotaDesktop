@@ -13,12 +13,13 @@ struct TrafficCounters {
     bool valid = false;
     Id addressCreated = 0;
 };
-// A continuation is valid only for the same verified session and Windows counter lifetime.
+// A zero session disables adapter recovery without invalidating the account quota.
 struct TrafficCheckpoint {
     std::string accountKey, ip, guid, resetUtc, period;
     Id session, carrier, addressCreated, utc, elapsed, quotaElapsed, sleepMs;
     std::uint64_t received, sent, lastReceived, lastSent, pendingBytes;
     double used, lastUsed, limit;
+    std::string sourceDay{}; // Validated CSV day for a pending restart, outside the serialized sample.
 };
 struct TrafficInput {
     std::string key, account, ip;
@@ -32,6 +33,7 @@ struct TrafficInput {
     std::map<Id, std::string> computerNames;
     std::string accountKey;
     Id sleepMs = -1;
+    bool resumed = false; // Check the live adapter before the next scheduled sample.
 };
 struct TrafficOutput {
     std::vector<TrafficRow> rows;
@@ -53,8 +55,8 @@ private:
         bool interrupted = false;
     };
     struct QuotaSample {
-        Id elapsed;
-        std::string resetUtc, period;
+        Id elapsed, carrier;
+        std::string accountKey, resetUtc, period;
         double used, limit, lastUsed = used;
         bool reset = false;
         std::optional<std::uint64_t> localBytes = 0;

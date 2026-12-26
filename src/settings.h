@@ -22,6 +22,7 @@ struct Profile {
     // Runtime only. A fresh process follows the profile's Auto connect setting.
     bool paused = false, manualLogout = false;
     Id pausedSession = 0;
+    void setAccount(const std::string& address, const std::string& login);
     bool loginBlocked() const { return manualLogout || loggedOut; }
 };
 struct WindowCenter {
