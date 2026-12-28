@@ -1,15 +1,16 @@
 // Local, opt-in end-to-end test. Never linked into the portable application.
 #include "exclusion_dialog.h"
 #include <wx/modalhook.h>
+#include <source_location>
 
 namespace quota {
 namespace {
 void trace(const std::string& event) {
     std::ofstream("gui.log", std::ios::app) << QUOTA_VERSION << " " << event << '\n';
 }
-void require(bool ok) {
+void require(bool ok, std::source_location site = std::source_location::current()) {
     if (!ok) {
-        trace("Assertion failed");
+        trace("Assertion failed on line " + std::to_string(site.line()));
         ExitProcess(9);
     }
 }
@@ -349,10 +350,13 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             int Enter(wxDialog* dialog) override {
                 auto prompt = dynamic_cast<wxMessageDialog*>(dialog);
                 require(prompt != nullptr);
-                if (++calls == 1) {
-                    require(prompt->GetMessage().Contains("QuotaCollector.exe"));
+                ++calls;
+                if (prompt->GetMessage().Contains("QuotaCollector.exe")) {
+                    require(calls == 1 && prompt->GetMessage().Contains("Without installation"));
                     return answer;
                 }
+                if (prompt->GetMessage().Contains("Run it once"))
+                    return wxID_YES;
                 require(prompt->GetMessage().Contains("cancelled"));
                 return wxID_OK;
             }
@@ -363,12 +367,26 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             permission.answer = answer;
             permission.calls = 0;
             require(!frame->applyMonitoring(frame, "sync.exe", true, true));
-            require(permission.calls == (answer == wxID_CANCEL ? 1 : 2));
+            require(permission.calls == (answer == wxID_CANCEL ? 1 : answer == wxID_YES ? 2 : 3));
+            require(frame->testAttempts == (answer == wxID_NO ? 2 : 0));
             require(!frame->prefs.trafficLog && !frame->prefs.appLog && frame->prefs.appRules.empty());
             require(!frame->monitorBusy && frame->appAdapter.empty() && !frame->appWriter);
             frame->monitorTick();
             require(!frame->collector.drain().running && !frame->prefs.appLog);
         }
+        // No adapter yet: the choice must still be offered before trying to collect.
+        frame->profile().adapter.clear();
+        const auto savedNetwork = frame->profile().network;
+        frame->profile().network.clear();
+        const auto savedAdapter = frame->trafficAdapter;
+        frame->trafficAdapter.clear();
+        permission.answer = wxID_CANCEL;
+        permission.calls = 0;
+        frame->testAttempts = 0;
+        require(!frame->applyMonitoring(frame, "", true, true));
+        require(permission.calls == 1 && !frame->testAttempts && !frame->prefs.appLog);
+        frame->profile().network = savedNetwork;
+        frame->trafficAdapter = savedAdapter;
         frame->profile().adapter.clear();
         permission.Unregister();
         auto& s = frame->state;
@@ -521,6 +539,43 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                 log.find("192.0.2.2=BRIDGE-PC") != std::string::npos &&
                 log.find(";NameResolved;") != std::string::npos &&
                 log.find("192.0.2.3=TEST-PC") != std::string::npos);
+        clearTrafficLogs("TrafficLogs");
+        fs::remove("TrafficLogs");
+
+        // Successful activation starts CSV logging. Keep this separate from the alerts-only test.
+        Preferences launchPrefs;
+        launchPrefs.language = 1;
+        launchPrefs.autoProfile = launchPrefs.notify = false;
+        launchPrefs.current().adapter = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        frame = new Frame(std::move(launchPrefs), false, true);
+        permission.Register();
+        const auto savedPrefs = frame->prefs;
+        auto checkLaunch = [&](TaskStatus task, DWORD directError, int prompts, int attempts,
+                               const wxString& method) {
+            frame->testTask = task;
+            frame->testDirectError = directError;
+            frame->testAdminError = ERROR_SUCCESS;
+            frame->testAttempts = permission.calls = 0;
+            permission.answer = frame->testInstallSuccess ? wxID_YES : wxID_NO;
+            require(frame->applyMonitoring(frame, "", true, true));
+            require(frame->appRunning && frame->appStatus == W("Running • ") + method);
+            require(frame->testAttempts == attempts && permission.calls == prompts);
+            require(frame->applyMonitoring(frame, "mail.exe", true, true));
+            require(frame->testAttempts == attempts && permission.calls == prompts);
+            require(frame->applyMonitoring(frame, "", false, true));
+            require(!frame->appRunning && frame->appStatus == "Off");
+            frame->prefs = savedPrefs;
+            saveSettings(frame->prefs, configPath());
+        };
+        checkLaunch(TaskStatus::Missing, ERROR_SUCCESS, 1, 1, "Built-in");
+        checkLaunch(TaskStatus::Missing, ERROR_ACCESS_DENIED, 2, 2, "Built-in (run as administrator)");
+        checkLaunch(TaskStatus::Disabled, ERROR_SUCCESS, 0, 1, "Built-in");
+        checkLaunch(TaskStatus::Enabled, ERROR_SUCCESS, 0, 0, "Task Scheduler");
+        frame->testInstallSuccess = true;
+        checkLaunch(TaskStatus::Missing, ERROR_SUCCESS, 1, 0, "Task Scheduler");
+        permission.Unregister();
+        delete frame;
+        frame = nullptr;
         clearTrafficLogs("TrafficLogs");
         fs::remove("TrafficLogs");
         fs::remove(configPath());

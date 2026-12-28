@@ -129,6 +129,10 @@ class Frame : public wxFrame {
     friend class UpgradeTestApp;
     wxString testDeviceAlert;
     int testNameRequests = 0;
+    TaskStatus testTask = TaskStatus::Missing;
+    unsigned long testDirectError = ERROR_ACCESS_DENIED, testAdminError = ERROR_CANCELLED;
+    int testAttempts = 0;
+    bool testInstallSuccess = false;
 #endif
     Preferences prefs;
     Profile& profile() { return prefs.current(); }
@@ -145,7 +149,7 @@ class Frame : public wxFrame {
     void monitorDialog();
     bool appsEnabled() const { return prefs.appLog && prefs.trafficLog; }
     void collectorSettings(wxWindow* parent);
-    int collectorConsent(wxWindow* parent, TaskMode action, bool allowOnce=false);
+    int collectorConsent(wxWindow* parent, TaskMode action, bool offerDirect=false);
     bool applyMonitoring(wxWindow* parent, const std::string& rules, bool enable, bool excludeLocal);
     bool collectorResult(wxWindow* parent, unsigned long error);
     void offerCollectorUpdate();
@@ -169,7 +173,7 @@ class Frame : public wxFrame {
     AppAccount appAccount;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;
-    bool appRunning=false,monitorBusy=false,scheduledCollector=false;
+    bool appRunning=false,monitorBusy=false,scheduledCollector=false, elevatedCollector=false;
     std::future<std::pair<unsigned long,MeteredState>> meterRead;
     MeteredState meterRequest;
     Clock::time_point nextMeterNetwork{};

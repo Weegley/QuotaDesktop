@@ -1,3 +1,15 @@
+## v1.1.25
+
+### What's new
+
+- When you enable application monitoring without an installed task, you can choose to install the collector, use the built-in collector or cancel. The choice also appears when UAC is off or the adapter is unavailable.
+- The Applications tab shows how the collector started. A one-time elevated launch requires confirmation.
+
+### Что нового
+
+- При включении мониторинга приложений без установленного задания можно установить сборщик, использовать встроенный или отменить включение. Выбор доступен и при отключённом UAC или недоступном адаптере.
+- На вкладке «Приложения» виден способ запуска сборщика. Разовый запуск от администратора требует подтверждения.
+
 ## v1.1.24.27
 
 > [v1.1.24.27](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.24.27)

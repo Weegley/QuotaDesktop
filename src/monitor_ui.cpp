@@ -185,7 +185,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
-                    scheduledCollector = false;
+                    scheduledCollector = elevatedCollector = false;
                     appRunning = false;
                     appError = 0;
                 }
@@ -198,19 +198,26 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     observeAppNetwork(utc, appAdapter, cachedLocalServiceTraffic);
             }
             if (!target.empty() && appAdapter.empty()) {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+                const bool scheduled = !elevate && testTask == TaskStatus::Enabled;
+#else
                 TaskStatus task = TaskStatus::Missing;
                 bool changed = false;
                 const bool scheduled =
                     !elevate && !collectorTaskStatus(task, &changed) && task == TaskStatus::Enabled;
+#endif
                 debugLog->add(scheduled ? "collector launch=task"
                               : elevate ? "collector launch=admin"
                                         : "collector launch=user");
                 scheduledCollector = scheduled;
+                elevatedCollector = elevate;
                 appTimeline.select(utc, own() && state.connected ? appAccount : AppAccount{});
                 appNetworks = {};
                 appSubnets = {};
                 observeAppNetwork(utc, target, cachedLocalServiceTraffic);
+#ifndef QUOTA_GUI_UPGRADE_TEST
                 collector.start(target, elevate, scheduled, scheduled && !changed);
+#endif
                 appAdapter = target;
             }
         }
@@ -225,6 +232,9 @@ void Frame::monitorApps(bool stop, bool elevate) {
             return;
         }
         auto batch = collector.drain();
+#ifdef QUOTA_GUI_UPGRADE_TEST
+        batch.running = true;
+#endif
         appRunning = batch.running;
         if (batch.error && batch.error != ERROR_CANCELLED && batch.error != appError) {
             record(2, T("Application monitoring: ", "Мониторинг приложений: ") + winError(batch.error));
@@ -241,6 +251,10 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     : batch.waiting             ? T("Waiting for an adapter", "Ожидание адаптера")
                     : appRunning                ? T("Running", "Идёт сбор")
                                                 : T("Starting…", "Запуск…");
+        if (appRunning && !appError)
+            appStatus += scheduledCollector ? T(" • Task Scheduler", " • Планировщик заданий")
+                         : elevatedCollector ? T(" • Built-in (run as administrator)", " • Встроенный (от администратора)")
+                                             : T(" • Built-in", " • Встроенный");
         if (appRunning) {
             const auto missing =
                 appDns.poll(appFilters, target, own() && state.connected ? appAccount.key : std::string{});
@@ -315,30 +329,30 @@ AppBatch waitForCollector(wxWindow* parent, AppCollector& collector, const wxStr
 }
 #endif
 } // namespace
-int Frame::collectorConsent(wxWindow* parent, TaskMode action, bool allowOnce) {
+int Frame::collectorConsent(wxWindow* parent, TaskMode action, bool offerDirect) {
     wxString text, verb;
     switch (action) {
     case TaskMode::Install:
         verb = T("Install", "Установить");
         text = T(
-            "Only per-application usage needs this collector. Windows will ask for administrator permission.\n\n"
+            "Only per-application usage needs this collector. Installation may prompt for administrator rights.\n\n"
             "Install copies QuotaCollector.exe to Program Files and creates an on-demand task for your Windows "
             "account. "
             "It starts the collector with elevated rights while monitoring is on. Quota Desktop keeps its "
-            "normal permissions.\n\n"
+            "current permissions.\n\n"
             "Local history keeps app names, byte totals and the verified Dualog account name and ID for 31 days. "
             "Packet contents are never stored. "
             "You can disable or remove the task in General settings.",
-            "Сборщик нужен только для расхода по приложениям. Windows запросит права администратора.\n\n"
+            "Сборщик нужен для расхода по приложениям. При установке Windows может запросить права администратора.\n\n"
             "При установке QuotaCollector.exe будет скопирован в Program Files. В планировщике появится задание "
             "для вашей учётной записи Windows. Оно запускает сборщик с повышенными правами по запросу "
-            "программы. Сама Quota Desktop продолжит работать с обычными правами.\n\n"
+            "программы. Сама Quota Desktop продолжит работать с прежними правами.\n\n"
             "На ПК 31 день хранятся имена программ, объёмы трафика, имя и идентификатор подтверждённого аккаунта "
             "Dualog. Содержимое пакетов не записывается. "
             "Отключить или удалить задание можно в общих настройках.");
-        if (allowOnce)
-            text += T("\n\nRun once starts only the collector as administrator without installing anything.",
-                      "\n\n«Запустить разово» повышает права только для этого запуска сборщика без установки.");
+        if (offerDirect)
+            text += T("\n\nWithout installation uses the built-in collector. If needed, you can approve a one-time elevated launch.",
+                      "\n\n«Без установки» запускает встроенный сборщик. Если прав недостаточно, можно разрешить разовый запуск от администратора.");
         break;
     case TaskMode::Enable:
         verb = T("Enable", "Включить");
@@ -371,9 +385,9 @@ int Frame::collectorConsent(wxWindow* parent, TaskMode action, bool allowOnce) {
         break;
     }
     wxMessageDialog prompt(parent, text, T("Traffic collector", "Сборщик трафика"),
-                           (allowOnce ? wxYES_NO : wxOK) | wxCANCEL | wxCANCEL_DEFAULT | wxICON_WARNING);
-    if (allowOnce)
-        prompt.SetYesNoCancelLabels(verb, T("Run once", "Запустить разово"), wxID_CANCEL);
+                           (offerDirect ? wxYES_NO : wxOK) | wxCANCEL | wxCANCEL_DEFAULT | wxICON_WARNING);
+    if (offerDirect)
+        prompt.SetYesNoCancelLabels(verb, T("Without installation", "Без установки"), T("Cancel", "Отмена"));
     else
         prompt.SetOKCancelLabels(verb, wxID_CANCEL);
     auto choice = prompt.ShowModal();
@@ -411,64 +425,69 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
             frame.monitorBusy = false;
         }
     } guard{*this};
-    if (activate && !target.empty()) {
-        monitorApps(true);
-        appNetworks = {};
-        appSubnets = {};
-        observeAppNetwork(std::time(nullptr), target, excludeLocal);
-        appTimeline = {};
-        appTimeline.select(std::time(nullptr), own() && state.connected ? appAccount : AppAccount{});
+    bool elevated = false;
+    if (activate) {
         TaskStatus task = TaskStatus::Missing;
 #ifdef QUOTA_GUI_UPGRADE_TEST
-        // A fixture must never start a system trace or elevate.
+        task = testTask;
         const DWORD statusError = ERROR_SUCCESS;
-        auto attempt = [](bool elevated) {
+        auto attempt = [&](bool admin) {
+            ++testAttempts;
             AppBatch batch;
-            batch.error = elevated ? ERROR_CANCELLED : ERROR_ACCESS_DENIED;
+            batch.error = admin ? testAdminError : testDirectError;
+            batch.running = !batch.error;
             return batch;
         };
-        auto install = [] { return DWORD(ERROR_CANCELLED); };
+        auto install = [&] {
+            if (!testInstallSuccess)
+                return DWORD(ERROR_CANCELLED);
+            testTask = TaskStatus::Enabled;
+            return DWORD(ERROR_SUCCESS);
+        };
 #else
         const auto statusError = collectorTaskStatus(task);
-        auto attempt = [&](bool elevated) {
-            collector.start(target, elevated);
+        auto attempt = [&](bool admin) {
+            collector.start(target, admin);
             return waitForCollector(
                 parent, collector,
-                elevated ? T("Starting collector…", "Запуск сборщика…")
-                         : T("Checking collection permissions…", "Проверка доступа к сбору трафика…"));
+                admin ? T("Starting collector…", "Запуск сборщика…")
+                      : T("Checking collection permissions…", "Проверка доступа к сбору трафика…"));
         };
         auto install = [&] { return changeCollectorTask(TaskMode::Install, parent->GetHandle()); };
 #endif
-        if (statusError || task != TaskStatus::Enabled) {
+        // Offer installation before probing ETW, even with a full token or no adapter yet.
+        if (!statusError && allowCollectorAction(TaskMode::Install, task, activate, false)) {
+            const int choice = collectorConsent(parent, TaskMode::Install, true);
+            if (choice == wxID_OK) {
+                if (!collectorResult(parent, install()))
+                    return false;
+                installed = true;
+            } else if (choice != wxID_NO)
+                return false;
+        }
+        if (!installed && !target.empty() && (statusError || task != TaskStatus::Enabled)) {
+            monitorApps(true);
+            appNetworks = {};
+            appSubnets = {};
+            observeAppNetwork(std::time(nullptr), target, excludeLocal);
+            appTimeline = {};
+            appTimeline.select(std::time(nullptr), own() && state.connected ? appAccount : AppAccount{});
             guard.pending = true;
             initial = attempt(false);
             if (needsElevation(initial.error)) {
                 collector.stop();
-                const bool canInstall =
-                    !statusError && allowCollectorAction(TaskMode::Install, task, activate, false);
-                int choice = canInstall ? collectorConsent(parent, TaskMode::Install, true) : wxID_NO;
-                if (choice == wxID_OK) {
-                    if (!collectorResult(parent, install()))
-                        return false;
-                    guard.pending = false;
-                    installed = true;
-                } else if (choice == wxID_NO) {
-                    if (!canInstall &&
-                        wxMessageBox(T("Run the traffic collector once as administrator? Windows will request "
-                                       "permission. Nothing will be installed.",
-                                       "Запустить сборщик разово с правами администратора? Windows запросит "
-                                       "разрешение. Установки не будет."),
-                                     "Quota Desktop", wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, parent) != wxYES)
-                        return false;
-                    initial = attempt(true);
-                } else
+                wxMessageDialog confirm(parent,
+                    T("The collector needs administrator rights. Run it once as administrator without installing it?",
+                      "Сборщику нужны права администратора. Запустить его разово от администратора без установки?"),
+                    T("Traffic collector", "Сборщик трафика"), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING);
+                if (confirm.ShowModal() != wxID_YES)
                     return false;
+                elevated = true;
+                initial = attempt(true);
             }
-            if (guard.pending) {
-                if (!collectorResult(parent, initial.error))
-                    return false;
-                adopt = true;
-            }
+            if (!collectorResult(parent, initial.error))
+                return false;
+            adopt = true;
         }
     }
     auto saveFailure = [&] {
@@ -500,6 +519,8 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
         appAdapter = target;
         appError = 0;
         scheduledCollector = false;
+        elevatedCollector = elevated;
+        debugLog->add(elevated ? "collector launch=admin" : "collector launch=user");
         cachedRules = rules;
         appFilters = monitoringExclusions(rules, excludeLocal);
         cachedLocalServiceTraffic = excludeLocal;
