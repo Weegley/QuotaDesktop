@@ -11,6 +11,7 @@
 #include "metered.h"
 #include "platform.h"
 #include <memory>
+#include <algorithm>
 #include <string_view>
 #include <utility>
 
@@ -170,7 +171,68 @@ DWORD queryMetered(const std::string& adapter, MeteredState& state) {
     }
 }
 
-DWORD metered_detail::update(const MeteredState& original, bool enable, const Read& read, const Write& write) {
+std::wstring metered_detail::wifiCostArguments(const MeteredState& target, const std::wstring& alias) {
+    if (!writable(target))
+        return {};
+    auto safe = [](const std::wstring& name) {
+        return !name.empty() && name.size() < 256 && name.front() != L' ' && name.back() != L' ' &&
+               name.find_first_of(L"\"\\*?") == name.npos &&
+               std::none_of(name.begin(), name.end(), [](wchar_t c) { return c < 32; });
+    };
+    const auto profile = std::wstring(winrt::to_hstring(target.profile));
+    if (!safe(profile) || !safe(alias))
+        return {};
+    const auto cost = target.source == WCM_CONNECTION_COST_SOURCE_DEFAULT ? L"default"
+                      : target.cost == WCM_CONNECTION_COST_FIXED          ? L"fixed"
+                      : target.cost == WCM_CONNECTION_COST_VARIABLE       ? L"variable"
+                                                                          : L"unrestricted";
+    return L"wlan set profileparameter name=\"" + profile + L"\" interface=\"" + alias + L"\" cost=" + cost;
+}
+
+static DWORD writeWifiCost(const MeteredState& target) {
+    GUID guid{};
+    MIB_IF_ROW2 row{};
+    if (!parseGuid(target.adapter, guid) || ConvertInterfaceGuidToLuid(&guid, &row.InterfaceLuid) ||
+        GetIfEntry2(&row) || row.InterfaceGuid != guid || row.OperStatus != IfOperStatusUp)
+        return ERROR_NOT_CONNECTED;
+    if (row.Type != IF_TYPE_IEEE80211 || !row.InterfaceAndOperStatusFlags.HardwareInterface)
+        return ERROR_RETRY;
+    NET_LUID verified{};
+    if (ConvertInterfaceAliasToLuid(row.Alias, &verified) != NO_ERROR || verified.Value != row.InterfaceLuid.Value)
+        return ERROR_NETWORK_UNREACHABLE;
+    auto args = metered_detail::wifiCostArguments(target, row.Alias);
+    if (args.empty())
+        return ERROR_INVALID_NAME;
+
+    // Use the Windows binary directly, with no shell or inherited handles.
+    wchar_t directory[MAX_PATH]{};
+    UINT n = GetSystemDirectoryW(directory, MAX_PATH);
+    if (!n || n >= MAX_PATH)
+        return ERROR_PATH_NOT_FOUND;
+    const auto image = std::wstring(directory) + L"\\netsh.exe";
+    auto command = L"\"" + image + L"\" " + args;
+    PROCESS_INFORMATION child{};
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    if (!CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr,
+                        directory, &startup, &child))
+        return GetLastError();
+    CloseHandle(child.hThread);
+    auto wait = WaitForSingleObject(child.hProcess, 3000);
+    DWORD error = ERROR_SUCCESS, code = 0;
+    if (wait != WAIT_OBJECT_0) {
+        error = wait == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+        TerminateProcess(child.hProcess, error);
+    } else if (!GetExitCodeProcess(child.hProcess, &code))
+        error = GetLastError();
+    else if (code)
+        error = ERROR_WRITE_FAULT;
+    CloseHandle(child.hProcess);
+    return error;
+}
+
+DWORD metered_detail::update(const MeteredState& original, bool enable, const Read& read, const Write& write,
+                             const Write& fallback) {
     MeteredState current;
     if (auto error = read(original.adapter, current))
         return error;
@@ -193,10 +255,23 @@ DWORD metered_detail::update(const MeteredState& original, bool enable, const Re
         return error;
     if (!sameMeteredNetwork(original, after))
         return ERROR_NETWORK_UNREACHABLE;
-    return (enable ? isMetered(after) : after == target) ? ERROR_SUCCESS : ERROR_RETRY;
+    auto applied = [&] { return enable ? isMetered(after) : after == target; };
+    if (applied())
+        return ERROR_SUCCESS;
+    // WCM can report success without changing the saved WLAN profile. Only retry
+    // an unchanged, writable binding. Never override a policy, denial or network change.
+    if (!fallback || after != current)
+        return ERROR_RETRY;
+    if (auto error = fallback(target))
+        return error;
+    if (auto error = read(original.adapter, after))
+        return error;
+    if (!sameMeteredNetwork(original, after))
+        return ERROR_NETWORK_UNREACHABLE;
+    return applied() ? ERROR_SUCCESS : ERROR_RETRY;
 }
 
 DWORD setMetered(const MeteredState& original, bool enable) {
-    return metered_detail::update(original, enable, queryMetered, writeCost);
+    return metered_detail::update(original, enable, queryMetered, writeCost, writeWifiCost);
 }
 } // namespace quota

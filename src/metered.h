@@ -22,6 +22,8 @@ unsigned long setMetered(const MeteredState& original, bool enable);
 namespace metered_detail {
 using Read = std::function<unsigned long(const std::string&, MeteredState&)>;
 using Write = std::function<unsigned long(const MeteredState&)>;
-unsigned long update(const MeteredState& original, bool enable, const Read& read, const Write& write);
+unsigned long update(const MeteredState& original, bool enable, const Read& read, const Write& write,
+                     const Write& fallback = {});
+std::wstring wifiCostArguments(const MeteredState& target, const std::wstring& alias);
 } // namespace metered_detail
 } // namespace quota

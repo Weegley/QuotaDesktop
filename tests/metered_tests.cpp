@@ -21,6 +21,7 @@ struct Fixture {
     MeteredState live = original;
     DWORD readError = 0, writeError = 0;
     int reads = 0, writes = 0;
+    metered_detail::Write fallback;
     bool ignoreWrite = false, switchNetwork = false;
 
     DWORD run(bool enable, const MeteredState& saved = original) {
@@ -40,7 +41,8 @@ struct Fixture {
                 if (switchNetwork)
                     live.network = "other";
                 return writeError;
-            });
+            },
+            fallback);
     }
 };
 
@@ -102,6 +104,43 @@ void tests() {
     f = {};
     f.ignoreWrite = true;
     check(f.run(true) == ERROR_RETRY && f.reads == 2, "verify effective cost");
+    int fallbacks = 0;
+    f.fallback = [&](const MeteredState& target) {
+        ++fallbacks;
+        f.live = target;
+        return ERROR_SUCCESS;
+    };
+    check(!f.run(true) && f.live == fixed && fallbacks == 1, "WCM accepted but ignored");
+    check(!f.run(false) && f.live == original && fallbacks == 2, "fallback restores exact default");
+    f.writeError = ERROR_ACCESS_DENIED;
+    check(f.run(true) == ERROR_ACCESS_DENIED && fallbacks == 2, "no fallback after denied write");
+    f.writeError = 0;
+    f.switchNetwork = true;
+    check(f.run(true) == ERROR_NETWORK_UNREACHABLE && fallbacks == 2, "no fallback after network change");
+    f.live = original;
+    f.switchNetwork = false;
+    f.fallback = [](const MeteredState&) { return ERROR_TIMEOUT; };
+    check(f.run(true) == ERROR_TIMEOUT, "fallback timeout");
+    f.fallback = [](const MeteredState&) { return ERROR_SUCCESS; };
+    check(f.run(true) == ERROR_RETRY, "verify fallback readback");
+    f.fallback = [&](const MeteredState&) {
+        f.live.network = "changed";
+        return ERROR_SUCCESS;
+    };
+    check(f.run(true) == ERROR_NETWORK_UNREACHABLE, "verify network after fallback");
+    auto bridge = fixed;
+    bridge.profile = "Bridge One";
+    using metered_detail::wifiCostArguments;
+    check(wifiCostArguments(bridge, L"Wi Fi") ==
+              L"wlan set profileparameter name=\"Bridge One\" interface=\"Wi Fi\" cost=fixed",
+          "bound arguments");
+    check(wifiCostArguments(original, L"WiFi").ends_with(L"cost=default"), "Windows default");
+    check(wifiCostArguments(variable, L"WiFi").ends_with(L"cost=variable"), "variable cost");
+    check(wifiCostArguments(fixed, L"*").empty() && wifiCostArguments(fixed, L"").empty(), "require interface");
+    for (auto name : {"*", "foo\" other", "name\\", "a\nb", "", "Name?"}) {
+        bridge.profile = name;
+        check(wifiCostArguments(bridge, L"WiFi").empty(), "unsafe WLAN name");
+    }
     f = {};
     f.switchNetwork = true;
     check(f.run(true) == ERROR_NETWORK_UNREACHABLE && f.writes == 1, "profile changed on readback");

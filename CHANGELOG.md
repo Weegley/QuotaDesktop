@@ -1,3 +1,13 @@
+## v1.1.21
+
+### What's new
+
+- Fixed automatic restoration of metered Wi-Fi when Windows reports success but leaves the connection unrestricted (Win32 1237). Quota Desktop retries on the same Wi-Fi profile and adapter and verifies the result.
+
+### Что нового
+
+- Исправлено восстановление лимитного Wi-Fi, когда Windows сообщала об успехе, но подключение оставалось безлимитным (Win32 1237). Программа повторяет попытку для того же профиля и адаптера, затем проверяет результат.
+
 ## v1.1.21.23
 
 > [v1.1.21.23](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.21.23)
