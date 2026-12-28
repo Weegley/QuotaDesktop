@@ -5,7 +5,9 @@
 #include <wx/dcbuffer.h>
 namespace quota {
 wxPanel* Frame::quotaBar(wxWindow* parent, int height) {
-    auto w = new wxPanel(parent, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, height)));
+    // The entire filled region changes with the width, even at a constant quota.
+    auto w = new wxPanel(parent, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(-1, height)),
+                         wxTAB_TRAVERSAL | wxNO_BORDER | wxFULL_REPAINT_ON_RESIZE);
     w->SetBackgroundStyle(wxBG_STYLE_PAINT);
     w->Bind(wxEVT_PAINT, [this, w](wxPaintEvent&) {
         wxAutoBufferedPaintDC dc(w);

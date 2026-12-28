@@ -85,35 +85,31 @@ inline wxArrayString currentNetworks(const std::string& adapter) {
     if (adapter.size() != 38 || FAILED(CLSIDFromString(W(adapter).wc_str(), &guid)) ||
         ConvertInterfaceGuidToLuid(&guid, &binding) != NO_ERROR)
         return {};
-    ULONG size = 16384;
-    std::vector<BYTE> storage;
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        storage.resize(size);
-        auto first = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(storage.data());
-        auto status = GetAdaptersAddresses(AF_UNSPEC,
-                                           GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
-                                               GAA_FLAG_SKIP_DNS_SERVER | GAA_FLAG_INCLUDE_PREFIX,
-                                           nullptr, first, &size);
-        if (status == ERROR_BUFFER_OVERFLOW)
+    MIB_IF_ROW2 iface{};
+    iface.InterfaceLuid = binding;
+    if (GetIfEntry2(&iface) || iface.OperStatus != IfOperStatusUp || iface.Type == IF_TYPE_SOFTWARE_LOOPBACK)
+        return {};
+    PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+    if (GetUnicastIpAddressTable(AF_UNSPEC, &table) != NO_ERROR)
+        return {};
+    std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> guard(table, FreeMibTable);
+    wxArrayString options;
+    for (ULONG i = 0; i < table->NumEntries; ++i) {
+        auto& row = table->Table[i];
+        if (row.InterfaceLuid.Value != binding.Value)
             continue;
-        if (status != NO_ERROR)
-            return {};
-        for (auto item = first; item; item = item->Next) {
-            if (item->Luid.Value != binding.Value || item->OperStatus != IfOperStatusUp ||
-                item->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
-                continue;
-            wxArrayString options;
-            for (auto entry = item->FirstUnicastAddress; entry; entry = entry->Next) {
-                auto cidr = assignedNetwork(*entry);
-                if (!cidr.empty() && options.Index(W(cidr)) == wxNOT_FOUND)
-                    options.Add(W(cidr));
-            }
-            options.Sort();
-            return options;
-        }
-        break;
+        IP_ADAPTER_UNICAST_ADDRESS entry{};
+        entry.Address = {reinterpret_cast<sockaddr*>(&row.Address), sizeof(row.Address)};
+        entry.OnLinkPrefixLength = row.OnLinkPrefixLength;
+        entry.DadState = row.DadState;
+        entry.ValidLifetime = row.ValidLifetime;
+        entry.PreferredLifetime = row.PreferredLifetime;
+        auto cidr = assignedNetwork(entry);
+        if (!cidr.empty() && options.Index(W(cidr)) == wxNOT_FOUND)
+            options.Add(W(cidr));
     }
-    return {};
+    options.Sort();
+    return options;
 }
 
 inline void previewSubnets(wxCheckListBox* subnets, const wxArrayString& networks) {

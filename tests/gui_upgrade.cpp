@@ -279,7 +279,7 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                     wxCheckBox* local = nullptr;
                     for (auto child : tabs->GetPage(1)->GetChildren())
                         if (auto field = wxDynamicCast(child, wxCheckBox);
-                            field && field->GetLabel() == "Exclude local network service traffic")
+                            field && field->GetLabel() == "Exclude local traffic")
                             local = field;
                     require(local && local->IsChecked());
                     local->SetValue(false);
@@ -645,6 +645,40 @@ public:
             args.emplace_back(argv[i]);
         if ((code = RunUpdateMode(args)))
             return true;
+        if (argc == 4 && args[1] == L"--check-subnet") {
+            const auto subnets = currentNetworks(S(wxString(args[2])));
+            code = subnets.Index(wxString(args[3])) == wxNOT_FOUND ? 1 : 0;
+            return true;
+        }
+        if (argc == 2 && args[1] == L"--check-gauge") {
+            Preferences p;
+            p.current().username = "demo@example.org";
+            frame = new Frame(std::move(p), true, true);
+            frame->Show();
+            for (int mode = 0; mode < 2; ++mode) {
+                auto bar = mode ? frame->smallGauge : frame->gauge;
+                const auto size = frame->GetSize();
+                for (int extra : {0, 420, 70, 0}) {
+                    frame->SetSize(size + wxSize(extra, 0));
+                    frame->Layout();
+                    wxYieldIfNeeded();
+                    bar->Update();
+                    const auto width = bar->GetClientSize().x;
+                    const auto filled = int(frame->fill * width + 0.5);
+                    require(filled > 0 && filled < width);
+                    wxClientDC dc(bar);
+                    wxColour pixel;
+                    for (int x = 0; x < width; ++x) {
+                        require(dc.GetPixel(x, bar->GetClientSize().y / 2, &pixel));
+                        require(pixel == (x < filled ? frame->fillColor : wxColour("#DDE5E9")));
+                    }
+                }
+                frame->toggle();
+            }
+            delete frame;
+            code = 0;
+            return true;
+        }
         if (argc == 2 && args[1] == L"--traffic") {
             testTraffic();
             code = 0;

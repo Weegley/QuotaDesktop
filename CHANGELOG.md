@@ -1,3 +1,17 @@
+## v1.1.24
+
+### What's new
+
+- **Exclude local traffic** automatically follows the monitored adapter’s IPv4 and IPv6 subnets. No manual rules are needed when you switch networks. The checkbox keeps its previous setting and still covers multicast and limited broadcast.
+- Fixed a gap in the quota bar when resizing the full or compact window.
+- Existing manual exclusions remain in effect. Only application totals change. Adapter counters and Dualog usage are unaffected.
+
+### Что нового
+
+- Флажок **Исключать локальный трафик** автоматически учитывает текущие подсети IPv4 и IPv6 выбранного адаптера. При смене сети добавлять правила вручную больше не нужно. Прежнее состояние флажка сохраняется. Он по-прежнему исключает multicast и ограниченное широковещание.
+- Исправлен разрыв полосы остатка квоты при изменении размера окна в полном и компактном режимах.
+- Ручные исключения продолжают действовать. Меняется только расход приложений. Показания адаптера и списания Dualog остаются прежними.
+
 ## v1.1.23.26
 
 > [v1.1.23.26](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.23.26)

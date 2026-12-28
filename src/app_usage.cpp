@@ -138,7 +138,8 @@ std::vector<Exclusion> monitoringExclusions(const std::string& lines, bool exclu
     auto rules = exclusions(lines);
     if (excludeLocalServiceTraffic) {
         // Keep built-ins outside the editable rule limit. AppMinute counts a matching flow only once.
-        static const auto local = exclusions("*@224.0.0.0/4\n*@ff00::/8\n*@255.255.255.255");
+        static const auto local =
+            exclusions("*@224.0.0.0/4\n*@ff00::/8\n*@255.255.255.255\n*@169.254.0.0/16\n*@fe80::/10");
         rules.insert(rules.end(), local.begin(), local.end());
     }
     return rules;
@@ -173,7 +174,8 @@ std::string utcTime(Id utc) {
         return {};
     return text;
 }
-void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, const AppTimeline& networks) {
+void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, const AppTimeline& networks,
+                    const SubnetTimeline& subnets) {
     lost += batch.lost;
     buffers += batch.lostBuffers;
     sampled |= batch.running || !batch.flows.empty() || lost || buffers;
@@ -186,6 +188,12 @@ void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, 
         auto& entry = apps[apps.size() >= 512 && !apps.contains(key) ? std::string{} : key];
         entry.rx += flow.received;
         entry.tx += flow.sent;
+        const auto& local = flow.secondUtc ? subnets.at(flow.secondUtc, 1) : subnets.at(flow.minuteUtc, 60);
+        if (std::any_of(local.ranges.begin(), local.ranges.end(),
+                        [&](const auto& range) { return range.matches(name, flow.remote); })) {
+            entry.excluded += flow.received + flow.sent;
+            continue;
+        }
         if (rules.empty())
             continue;
         // A single account minute can contain flows from both sides of a network switch.
@@ -198,7 +206,7 @@ void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, 
             entry.excluded += flow.received + flow.sent;
     }
 }
-void AppTimeline::select(Id utc, AppAccount account) {
+template <typename Value> void SampleTimeline<Value>::select(Id utc, Value account) {
     if (lastObservation && utc < *lastObservation)
         changes.clear();
     lastObservation = utc;
@@ -208,23 +216,26 @@ void AppTimeline::select(Id utc, AppAccount account) {
     while (changes.size() > 1 && std::next(changes.begin())->first < utc - 86400)
         changes.erase(changes.begin());
 }
-void AppTimeline::observe(Id utc, AppAccount value) {
+template <typename Value> void SampleTimeline<Value>::observe(Id utc, Value value) {
     // A polled change could have happened at any time since the previous sample.
     // Keep both boundary seconds ambiguous, including two observations in one second.
-    if (lastObservation && *lastObservation < utc && !changes.empty() && changes.rbegin()->second.key != value.key)
+    if (lastObservation && *lastObservation < utc && !changes.empty() && changes.rbegin()->second != value)
         select(*lastObservation, {});
     select(utc, std::move(value));
 }
-AppAccount AppTimeline::at(Id start, Id span) const {
-    // A bucket covering a switch cannot be safely divided between accounts.
+template <typename Value> const Value& SampleTimeline<Value>::at(Id start, Id span) const {
+    // A bucket covering a switch cannot be safely attributed to either side.
+    static const Value unknown{};
     auto it = changes.lower_bound(start);
     if (it == changes.begin() || (it != changes.end() && it->first - start < span))
-        return {};
+        return unknown;
     return std::prev(it)->second;
 }
+template class SampleTimeline<AppAccount>;
+template class SampleTimeline<LocalSubnets>;
 // ETW buffers can arrive late, especially across sleep or a busy UI.
 void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
-                    const AppTimeline& timeline, const AppTimeline& networks) {
+                    const AppTimeline& timeline, const AppTimeline& networks, const SubnetTimeline& subnets) {
     std::map<AppMinutes::key_type, AppBatch> split;
     const auto current = now / 60 * 60;
     if (batch.running || batch.lost || batch.lostBuffers) {
@@ -241,7 +252,7 @@ void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclu
         auto& sample = samples[stamp];
         sample.utc = stamp.first;
         sample.account = stamp.second;
-        sample.add(part, rules, networks);
+        sample.add(part, rules, networks, subnets);
     }
 }
 TrafficRow AppMinute::encode(const std::string& adapter) const {

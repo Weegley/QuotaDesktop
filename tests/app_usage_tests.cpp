@@ -98,18 +98,46 @@ static void scopedExclusions() {
     assert(networks.at(7324, 1).key.empty() && networks.at(7351, 1).key == wifi);
 }
 
+static void localTraffic() {
+    SubnetTimeline subnets;
+    const LocalSubnets first{"same-guid", exclusions("*@10.12.24.0/21\n*@fd01:2:3:ab80::/57")};
+    const LocalSubnets second{"same-guid", exclusions("*@192.168.7.0/24")};
+    subnets.observe(598, first);
+    subnets.observe(620, first);
+    subnets.observe(625, second); // DHCP can change prefixes without a network GUID change.
+    subnets.observe(640, second);
+    subnets.observe(645, {}); // Lookup failed or the option was disabled.
+    AppBatch batch;
+    batch.flows = {
+        {"sync.exe", "", "192.168.7.9", 1, 0, 600, 630},      {"sync.exe", "", "10.12.31.99", 0, 2, 600, 610},
+        {"sync.exe", "", "fd01:2:3:abff::1", 4, 0, 600, 611}, {"sync.exe", "", "192.168.7.9", 8, 0, 600, 610},
+        {"sync.exe", "", "10.12.31.99", 16, 0, 600, 630},     {"sync.exe", "", "10.12.31.99", 32, 0, 600, 622},
+        {"sync.exe", "", "192.168.7.9", 64, 0, 600, 650},     {"sync.exe", "", "10.12.31.99", 128, 0, 600},
+        {"sync.exe", "", "10.12.32.1", 256, 0, 600, 612}};
+    AppMinutes samples;
+    accumulateApps(samples, batch, monitoringExclusions("*@fd01:2:3:abff::1", true), 700, {}, {}, subnets);
+    const auto& usage = samples.begin()->second.apps.at("sync.exe");
+    assert(usage.excluded == 7 && usage.counted() == 504);
+    AppMinute automatic;
+    automatic.add(batch, monitoringExclusions("", true), {}, subnets);
+    assert(automatic.apps.at("sync.exe").excluded == 7);
+    AppMinute disabled;
+    disabled.add(batch, monitoringExclusions("", false));
+    assert(disabled.apps.at("sync.exe").counted() == 511);
+}
 int main() {
+    localTraffic();
     scopedExclusions();
     {
         AppBatch batch;
-        for (auto ip : {"239.255.255.250", "224.0.0.251", "224.0.0.252", "ff02::c", "ff02::fb",
-                        "ff05::1:3", "255.255.255.255", "192.0.2.1", "2001:db8::1", "240.0.0.1"})
+        for (auto ip : {"239.255.255.250", "224.0.0.251", "224.0.0.252", "ff02::c", "ff02::fb", "ff05::1:3",
+                        "255.255.255.255", "169.254.12.34", "fe80::1", "192.0.2.1", "2001:db8::1", "240.0.0.1"})
             batch.flows.push_back({"client.exe", "", ip, 0, 10});
         AppMinute on, off;
         on.add(batch, monitoringExclusions("*@239.255.255.250", true));
         off.add(batch, monitoringExclusions("*@239.255.255.250", false));
-        assert(on.apps.at("client.exe").excluded == 70 && on.apps.at("client.exe").counted() == 30);
-        assert(off.apps.at("client.exe").excluded == 10 && off.apps.at("client.exe").counted() == 90);
+        assert(on.apps.at("client.exe").excluded == 90 && on.apps.at("client.exe").counted() == 30);
+        assert(off.apps.at("client.exe").excluded == 10 && off.apps.at("client.exe").counted() == 110);
     }
     auto rules = exclusions(" Outlook.exe@192.0.2.0/25\r\nUpdater.EXE\n*@2001:db8::/32\n");
     for (auto bad :

@@ -15,11 +15,15 @@ An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x6
 ![Compact mode](docs/screenshots/compact-en.png)
 
 <details>
-<summary>Devices, data usage, profiles and general settings</summary>
+<summary>Devices, data usage, monitoring, profiles and general settings</summary>
 
 ![My Devices](docs/screenshots/devices-en.png)
 
 ![Data usage](docs/screenshots/usage-en.png)
+
+![Application usage by hour and account](docs/screenshots/monitoring-en.png)
+
+![Automatic local traffic filtering and exclusions by account and network](docs/screenshots/exclusions-en.png)
 
 ![Profiles](docs/screenshots/more-en.png)
 
@@ -90,9 +94,11 @@ The updated collector shows dedicated `svchost.exe` services on separate rows. S
 
 Open **Data Usage → Monitoring → Applications** and click **Add exclusion**. Browse for an EXE, choose a running process or type its filename. Matching ignores case and folder paths.
 
-Monitoring stays enabled across profile changes. The **Exclude local network service traffic** checkbox is on by default, including after an upgrade. It excludes all IPv4 and IPv6 multicast (`224.0.0.0/4`, `ff00::/8`) and limited broadcast (`255.255.255.255`) from app totals for all accounts and networks. This covers SSDP, mDNS and LLMNR group addresses and also multicast video. Unicast replies and ordinary LAN transfers still count unless another rule matches. Adapter and Dualog totals stay unchanged. Turning off this filter cannot recover incoming packets that Windows did not attribute to the monitored adapter.
+**Exclude local traffic** is on by default. Quota Desktop detects the current IPv4 and IPv6 subnets of the monitored adapter for all accounts. When Wi-Fi, Ethernet or DHCP settings change, the filter follows the new subnets automatically. You do not need to add them by hand. Traffic to other private networks still counts unless a separate rule matches.
 
-The upper text box accepts one global rule per line. For example, enter both lines below to exclude traffic to either subnet on any account, over Wi-Fi or Ethernet.
+The same checkbox excludes link-local addresses, all multicast, including SSDP, mDNS, LLMNR and multicast video, and IPv4 limited broadcast. It affects application totals only. Adapter counters and Dualog usage stay unchanged. If the subnet is uncertain during a switch, traffic still counts unless another exclusion matches. Previously saved manual rules continue to apply even if you turn off the checkbox.
+
+Use the upper text box for additional fixed ranges, one per line. For example, these two rules apply on any account over Wi-Fi and Ethernet.
 
 ```text
 *@192.168.1.0/24

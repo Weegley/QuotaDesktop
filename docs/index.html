@@ -69,7 +69,7 @@
         <p class="download-note">Windows 10 22H2 / 11 · Portable · English and Russian</p>
       </div>
       <figure class="app-preview">
-        <a href="screenshots/internet-en.png"><img src="screenshots/internet-en.png" width="826" height="745" fetchpriority="high" alt="Quota Desktop showing the active provider, remaining data and time to renewal"></a>
+        <a href="screenshots/internet-en.png"><img src="screenshots/internet-en.png" width="830" height="747" fetchpriority="high" alt="Quota Desktop showing the active provider, remaining data and time to renewal"></a>
         <figcaption>The Internet tab in demo mode. Select the screenshot to enlarge it.</figcaption>
       </figure>
     </section>
@@ -100,15 +100,33 @@
       </div>
       <div class="features">
         <figure class="app-preview">
-          <a href="screenshots/devices-en.png"><img src="screenshots/devices-en.png" width="826" height="745" loading="lazy" alt="My Devices with This PC and AURORA-PC connected"></a>
+          <a href="screenshots/devices-en.png"><img src="screenshots/devices-en.png" width="830" height="747" loading="lazy" alt="My Devices with This PC and AURORA-PC connected"></a>
           <figcaption>My Devices shows the computer’s NetBIOS name when available. Here it’s AURORA-PC.</figcaption>
         </figure>
         <figure class="app-preview">
-          <a href="screenshots/settings-en.png"><img src="screenshots/settings-en.png" width="968" height="873" loading="lazy" alt="General settings with traffic logging and device alerts enabled"></a>
+          <a href="screenshots/settings-en.png"><img src="screenshots/settings-en.png" width="972" height="875" loading="lazy" alt="General settings with traffic logging and device alerts enabled"></a>
           <figcaption>Enable logging and alerts separately under More → General settings. Both are off by default.</figcaption>
         </figure>
       </div>
       <p class="screens">More screenshots · <a href="screenshots/usage-en.png">Data Usage</a> · <a href="screenshots/more-en.png">More</a> · <a href="screenshots/compact-en.png">Compact mode</a></p>
+    </section>
+    <section class="section" id="monitoring">
+      <h2>Track traffic on this PC</h2>
+      <p>Open <strong>Data Usage → Monitoring → Applications</strong>, enable collection and click <strong>Apply</strong>. This also turns on the traffic log. Monitoring stays on when you switch profiles.</p>
+      <div class="features">
+        <figure class="app-preview">
+          <a href="screenshots/monitoring-en.png"><img src="screenshots/monitoring-en.png" width="994" height="857" loading="lazy" alt="This PC usage chart and application table for a selected Dualog account"></a>
+          <figcaption>On This PC, click a day to see hourly usage in UTC. Click an hour to filter the table by application. Select an account or the whole PC.</figcaption>
+        </figure>
+        <figure class="app-preview">
+          <a href="screenshots/exclusions-en.png"><img src="screenshots/exclusions-en.png" width="994" height="857" loading="lazy" alt="Applications tab with the local traffic checkbox and restricted exclusions"></a>
+          <figcaption>On Applications, add an exclusion for an executable or specific destinations. You can limit a rule to selected accounts, a Windows network or both.</figcaption>
+        </figure>
+        <article><h3>Local traffic</h3><p><strong>Exclude local traffic</strong> is on by default for all accounts. It excludes traffic to and from the monitored adapter’s directly connected IPv4 and IPv6 subnets, plus link-local traffic, multicast and IPv4 limited broadcast. The subnet list updates automatically when you change networks. Only application totals change. Adapter counters and Dualog charges stay the same.</p></article>
+        <article><h3>Windows services</h3><p>Each service running in its own <code>svchost.exe</code> process gets a separate row. Shared hosts, unidentified services and older records appear under <strong>svchost.exe (unattributed)</strong>. An exclusion for <code>svchost.exe</code> covers every row in this group.</p></article>
+        <article><h3>Account and network rules</h3><p>For example, exclude Outlook for two work accounts on the office network. Its traffic still counts on your personal account or another network. The <strong>Current network</strong> destination picker saves fixed subnet ranges.</p></article>
+        <article><h3>Metered connection</h3><p>Check the Windows network name, enable automatic restoration of metered mode and click <strong>Apply</strong>. Quota Desktop checks the setting every 30 seconds and after wake or reconnection. Use <strong>Restore original</strong> on the same network to undo the change.</p></article>
+      </div>
     </section>
     <section class="section formats">
       <div><p class="eyebrow">Windows x64</p><h2>What you need</h2>
@@ -126,12 +144,12 @@
         <details><summary>Can I renew a session without Auto connect?</summary><p>Yes. Enable Keep session alive in the profile. Auto connect controls whether the app starts a new session. Renewal only needs an active session and available quota.</p></details>
         <details><summary>What happens when I disconnect?</summary><p>Disconnect pauses automatic connections until you reconnect on this PC or restart the app. Minimizing to the system tray keeps the app running.</p></details>
         <details><summary>Can renewal add data to my plan?</summary><p>No. Renewal extends the session timer. Your allowance and reset date come from the ship’s server. The app stops renewing when the quota is exhausted.</p></details>
-        <details><summary>Does monitoring work in the system tray?</summary><p>Yes. Alerts use the regular device checks. With traffic logging enabled, Quota Desktop also looks up NetBIOS names in the background and saves available names in a separate CSV column.</p></details>
+        <details><summary>Does monitoring work in the system tray?</summary><p>Yes. Application monitoring continues in the tray when enabled. Alerts use the regular device checks. With traffic logging enabled, Quota Desktop also looks up NetBIOS names in the background and saves available names in a separate CSV column.</p></details>
         <details><summary>Where is my password stored?</summary><p>If you save it, Windows protects it with DPAPI for your user account. HTTP sends credentials in clear text. Only sign in on a trusted network.</p></details>
       </div>
     </section>
     <section class="download-banner">
-      <div><h2>Download Quota Desktop</h2><p>One executable. No installer or administrator rights required.</p></div>
+      <div><h2>Download Quota Desktop</h2><p>Run the EXE directly. Optional application monitoring may require administrator approval.</p></div>
       <a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Download ZIP for x64 <span aria-hidden="true">↓</span></a>
     </section>
   </main>

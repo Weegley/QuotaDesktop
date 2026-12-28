@@ -144,6 +144,21 @@ void Frame::flushApps(Id before) {
         appMinutes.erase(appMinutes.begin());
     }
 }
+void Frame::observeAppNetwork(Id utc, const std::string& adapter, bool excludeLocal) {
+    auto network = monitoredNetwork(adapter);
+    LocalSubnets snapshot;
+    if (excludeLocal) {
+        snapshot.network = network;
+        for (const auto& subnet : currentNetworks(adapter))
+            snapshot.ranges.push_back(exclusions("*@" + S(subnet)).front());
+        if (network != monitoredNetwork(adapter)) {
+            network.clear();
+            snapshot = {};
+        }
+    }
+    appNetworks.observe(utc, {network, {}});
+    appSubnets.observe(utc, std::move(snapshot));
+}
 void Frame::monitorApps(bool stop, bool elevate) {
     if (demo)
         return;
@@ -151,11 +166,11 @@ void Frame::monitorApps(bool stop, bool elevate) {
         const auto target = (!stop && appsEnabled()) ? monitorAdapter() : std::string{};
         const auto utc = Id(std::time(nullptr));
         if (!appAdapter.empty())
-            appNetworks.observe(utc, {monitoredNetwork(appAdapter), {}});
+            observeAppNetwork(utc, appAdapter, cachedLocalServiceTraffic);
         if (appWriter && appWriter->takeError())
             trafficError();
-        const bool rulesChanged = cachedRules != prefs.appRules ||
-                                  cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic;
+        const bool rulesChanged =
+            cachedRules != prefs.appRules || cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic;
         if (appAdapter != target || elevate || rulesChanged) {
             if (!appAdapter.empty()) {
                 const bool restart = appAdapter != target || elevate;
@@ -166,7 +181,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     record(2, T("Collector stopped: ", "Сборщик остановлен: ") + winError(tail.error));
                     ++tail.lostBuffers;
                 }
-                accumulateApps(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks);
+                accumulateApps(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks, appSubnets);
                 flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
@@ -179,6 +194,8 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 appFilters = monitoringExclusions(prefs.appRules, prefs.excludeLocalServiceTraffic);
                 cachedLocalServiceTraffic = prefs.excludeLocalServiceTraffic;
                 cachedRules = prefs.appRules;
+                if (!appAdapter.empty())
+                    observeAppNetwork(utc, appAdapter, cachedLocalServiceTraffic);
             }
             if (!target.empty() && appAdapter.empty()) {
                 TaskStatus task = TaskStatus::Missing;
@@ -191,7 +208,8 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 scheduledCollector = scheduled;
                 appTimeline.select(utc, own() && state.connected ? appAccount : AppAccount{});
                 appNetworks = {};
-                appNetworks.observe(utc, {monitoredNetwork(target), {}});
+                appSubnets = {};
+                observeAppNetwork(utc, target, cachedLocalServiceTraffic);
                 collector.start(target, elevate, scheduled, scheduled && !changed);
                 appAdapter = target;
             }
@@ -231,7 +249,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     T(" • DNS names awaiting resolution ", " • Имена без IP-адреса ") + std::to_string(missing);
         }
         // A final batch can contain flows captured just before the adapter went down.
-        accumulateApps(appMinutes, std::move(batch), appFilters, utc, appTimeline, appNetworks);
+        accumulateApps(appMinutes, std::move(batch), appFilters, utc, appTimeline, appNetworks, appSubnets);
         if (!appRunning) {
             appDns.reset();
             for (auto& rule : appFilters)
@@ -396,7 +414,8 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
     if (activate && !target.empty()) {
         monitorApps(true);
         appNetworks = {};
-        appNetworks.observe(std::time(nullptr), {monitoredNetwork(target), {}});
+        appSubnets = {};
+        observeAppNetwork(std::time(nullptr), target, excludeLocal);
         appTimeline = {};
         appTimeline.select(std::time(nullptr), own() && state.connected ? appAccount : AppAccount{});
         TaskStatus task = TaskStatus::Missing;
@@ -486,9 +505,9 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
         cachedLocalServiceTraffic = excludeLocal;
         guard.pending = false;
         const auto now = std::time(nullptr);
-        appNetworks.observe(now, {monitoredNetwork(target), {}});
+        observeAppNetwork(now, target, excludeLocal);
         appDns.poll(appFilters, target, own() && state.connected ? appAccount.key : std::string{});
-        accumulateApps(appMinutes, std::move(initial), appFilters, now, appTimeline, appNetworks);
+        accumulateApps(appMinutes, std::move(initial), appFilters, now, appTimeline, appNetworks, appSubnets);
     } else if (appError)
         monitorApps(true);
     monitorApps();
@@ -680,7 +699,8 @@ void Frame::monitorDialog() {
     auto accounts = new wxChoice(usagePage, wxID_ANY);
     accounts->SetMinSize(FromDIP(wxSize(180, -1)));
     accountRow->Add(accounts, 1, wxLEFT, 6);
-    AppAccount activeAccount = appAccount;
+    const AppAccount demoAccount{profile().verifiedAccountKey, profile().username};
+    AppAccount activeAccount = demo ? demoAccount : appAccount;
     std::optional<std::string> accountFilter;
     if (!activeAccount.key.empty())
         accountFilter = activeAccount.key;
@@ -842,6 +862,38 @@ void Frame::monitorDialog() {
                 return;
             }
             summary.range = range;
+            // Offline demo uses only synthetic data and never reads the user's traffic history.
+            constexpr int mb[] = {2, 1,  3,  1,  2,  4,  12, 29, 18, 42, 15, 9,
+                                  8, 32, 47, 18, 13, 25, 34, 8,  11, 6,  5,  2};
+            const int hours = range.days ? range.days * 24 : range.count();
+            for (int i = 0; i < hours; ++i) {
+                const int hour = range.days ? i % 24 : range.first + i;
+                const int bar = range.days ? i / 24 : i;
+                const auto stamp = range.day + (range.days ? i : hour) * 3600;
+                const auto amount = uint64_t(mb[hour]) * (1 + (stamp / 86400 + 2) % 3);
+                summary.bars[bar] += amount * 1000000;
+                summary.known[bar] = true;
+                if (range.selected >= 0 && hour != range.selected)
+                    continue;
+                int index = 0;
+                for (const auto* name :
+                     {"browser.exe", "mail.exe", "teams.exe", "sync.exe", "quota desktop.exe"}) {
+                    const int share[] = {42, 24, 18, 12, 4};
+                    auto& bytes = summary.totals[name];
+                    auto counted = amount * 10000 * share[index++];
+                    auto excluded = index == 2 ? counted / 4 : 0;
+                    bytes.rx += counted * 9 / 10 + excluded;
+                    bytes.tx += counted / 10;
+                    bytes.excluded += excluded;
+                    if (counted / 5 > bytes.peak) {
+                        bytes.peak = counted / 5;
+                        bytes.peakUtc = stamp + index * 60;
+                    }
+                }
+                summary.adapterMB += amount * 1.06;
+                summary.quotaMB += amount * 1.12;
+            }
+            summary.adapterKnown = summary.quotaKnown = true;
         } catch (...) {
             summary.incomplete = true;
         }
@@ -981,13 +1033,13 @@ void Frame::monitorDialog() {
           "имена программ, объёмы трафика, имя и идентификатор подтверждённого аккаунта Dualog. Содержимое "
           "пакетов "
           "и адреса назначения не сохраняются."));
-    auto excludeLocal = check(apps, row(box),
-                              T("Exclude local network service traffic", "Исключать служебный внутрисетевой трафик"),
+    auto excludeLocal = check(apps, row(box), T("Exclude local traffic", "Исключать локальный трафик"),
                               prefs.excludeLocalServiceTraffic);
-    excludeLocal->SetToolTip(T("All accounts and networks. Excludes all multicast (including SSDP, mDNS, LLMNR "
-                               "and video) and limited broadcast.\n224.0.0.0/4, ff00::/8, 255.255.255.255",
-                               "Для всех аккаунтов и сетей. Исключает весь multicast (включая SSDP, mDNS, LLMNR "
-                               "и видео) и ограниченное широковещание.\n224.0.0.0/4, ff00::/8, 255.255.255.255"));
+    excludeLocal->SetToolTip(
+        T("Excludes the monitored adapter’s current IPv4 and IPv6 subnets, all multicast "
+          "(including video) and limited broadcast. Updates automatically when the network changes.",
+          "Исключает текущие подсети IPv4 и IPv6 выбранного адаптера, весь multicast "
+          "(включая видео) и ограниченное широковещание. Подсети обновляются автоматически."));
     auto exclusionRow = row(box);
     label(apps, exclusionRow,
           T("All accounts and networks • one rule per line",
@@ -1013,9 +1065,7 @@ void Frame::monitorDialog() {
         scoped->SetColumnWidth(2, width - ruleWidth - accountWidth);
         event.Skip();
     });
-    auto selectedRule = [scoped] {
-        return scoped->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
-    };
+    auto selectedRule = [scoped] { return scoped->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED); };
     box->Add(scoped, 1, wxEXPAND);
     std::vector<wxString> restricted;
     auto combined = [&] {
@@ -1134,7 +1184,7 @@ void Frame::monitorDialog() {
                 monitorBusy = false;
             }
         });
-    button(apps, row(box), T("Task Scheduler…", "Планировщик заданий…"), [&] {
+    button(apps, buttons, T("Task Scheduler…", "Планировщик заданий…"), [&] {
         collectorSettings(&dlg);
     })->Enable(!demo);
     note(apps, box,
@@ -1320,7 +1370,7 @@ void Frame::monitorDialog() {
     auto lastQuery = Clock::now();
     auto live = [&] {
         updateFooter();
-        if (activeAccount != appAccount) {
+        if (!demo && activeAccount != appAccount) {
             activeAccount = appAccount;
             accountFilter.reset();
             if (!activeAccount.key.empty())
@@ -1331,7 +1381,9 @@ void Frame::monitorDialog() {
             query();
             lastQuery = Clock::now();
         }
-        status->SetLabel(prefs.appLog ? appStatus : T("Off", "Выключено"));
+        status->SetLabel(demo           ? T("Demo data", "Демонстрационные данные")
+                         : prefs.appLog ? appStatus
+                                        : T("Off", "Выключено"));
         status->SetToolTip(status->GetLabel());
         admin->Enable(!demo && appsEnabled() && !appAdapter.empty() &&
                       (needsElevation(appError) || appError == ERROR_CANCELLED));

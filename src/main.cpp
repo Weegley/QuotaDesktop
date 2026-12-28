@@ -795,6 +795,7 @@ void Frame::selfTest() {
         check(devices->GetItemText(1) == T("Device", "Устройство"));
         const auto quotaTip = wxString::Format("%.2f MB / %.2f MB", state.limit - state.used, state.limit);
         check(gauge->GetToolTipText() == quotaTip && smallGauge->GetToolTipText() == quotaTip);
+        check(gauge->HasFlag(wxFULL_REPAINT_ON_RESIZE) && smallGauge->HasFlag(wxFULL_REPAINT_ON_RESIZE));
         check(sizeText(1536, 2) == wxString::Format("%.2f GB", 1.536));
         check(sizeText(1536) == wxString::Format("%.3f GB", 1.536));
         for (size_t i = 0; i < 5; i++) {
@@ -908,7 +909,8 @@ public:
             return true;
         }
         const bool test = argc == 2 && args[1] == L"--self-test";
-        const bool demo = test || (argc == 2 && args[1] == L"--demo");
+        const bool demo = test || (argc == 2 && (args[1] == L"--demo" || args[1] == L"--demo-en" ||
+                                                 args[1] == L"--demo-ru"));
         if (!demo && argc > 1 && args[1] != L"--quota-update-cleanup") {
             code = 2;
             return true;
@@ -933,6 +935,15 @@ public:
                 p.current().name = "Demo";
                 p.current().trusted = "demo";
                 p.current().encrypted = "mock";
+                if (!test) {
+                    p.language = args[1] == L"--demo-ru" ? 2 : args[1] == L"--demo-en" ? 1 : 0;
+                    p.trafficLog = p.notifyDevices = p.appLog = true;
+                    p.current().verifiedAccountKey = std::string(64, 'a');
+                    p.current().network = "demo|192.0.2.1|{11111111-1111-1111-1111-111111111111}|Aurora";
+                    p.appRules = "*@dualog.pc\nmail.exe@office.example.org|accounts=" +
+                                 p.current().verifiedAccountKey +
+                                 "|network={11111111-1111-1111-1111-111111111111}";
+                }
             }
             if (test) {
                 wxLogNull quiet;

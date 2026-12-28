@@ -164,6 +164,8 @@ class Frame : public wxFrame {
     AppCollector collector;
     AppMinutes appMinutes;
     AppTimeline appTimeline, appNetworks;
+    SubnetTimeline appSubnets;
+    void observeAppNetwork(Id utc, const std::string& adapter, bool excludeLocal);
     AppAccount appAccount;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;
