@@ -28,6 +28,28 @@ bool Session::consumeWake(std::optional<ULONGLONG> current) {
     return true;
 }
 
+Session::Notice Session::connectionNotice(const Snapshot& old, const Snapshot& current) {
+    if (!current.changed)
+        return Notice::None;
+    const bool wasConnected = old.connected && old.ownerKnown;
+    if (pendingLoss) {
+        const auto prior = pendingLoss;
+        pendingLoss = 0;
+        if (current.ownerKnown && current.connected)
+            return current.sessionId == prior ? Notice::None : Notice::Restored;
+        return Notice::Lost;
+    }
+    if (!wasConnected && current.connected && current.ownerKnown)
+        return old.sessionId ? Notice::Restored : Notice::Connected;
+    if (wasConnected && !current.ownerKnown && current.error && !current.loggedOut && old.sessionId) {
+        pendingLoss = old.sessionId;
+        return Notice::Pending;
+    }
+    if (wasConnected && (!current.connected || !current.ownerKnown))
+        return Notice::Lost;
+    return Notice::None;
+}
+
 std::string logTimestamp() {
     SYSTEMTIME t{};
     GetLocalTime(&t);
@@ -44,7 +66,7 @@ void DebugLog::add(std::string text) {
     lines.push_back(stamp + text);
 }
 Response DebugLog::request(Client& client, const std::string& method, const std::string& path,
-                           const std::string& body) {
+                           const std::string& body, const std::function<bool()>& cancelled) {
     // Only internal endpoint names. Strip queries, device addresses and session IDs.
     auto route = path.substr(0, path.find('?'));
     if (route.starts_with("/api/v1/"))
@@ -54,7 +76,9 @@ Response DebugLog::request(Client& client, const std::string& method, const std:
     auto label = method + " " + route;
     add(label + " start");
     const auto start = Clock::now();
-    auto reply = client.request(method, path, body);
+    auto reply = client.request(method, path, body, cancelled, [&](const std::string& diagnostic) {
+        add(label + " " + diagnostic);
+    });
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     add(label + " HTTP=" + std::to_string(reply.status) + " ms=" + std::to_string(ms) +
         (reply.status ? "" : " error=" + client.error()));
@@ -232,10 +256,13 @@ void Frame::testServer(bool login) {
         pending = Action::Probe;
         requestLogin = false;
         probeInfo = T("Checking server…", "Проверка сервера…");
-        job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru, log = debugLog] {
+        job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru, log = debugLog,
+                                              disableKeepAlive = p.disableKeepAlive] {
             Result out;
             const auto start = Clock::now();
-            auto probe = probeServer(server, adapter, lang);
+            auto probe = probeServer(server, adapter, lang, disableKeepAlive, [&](const std::string& event) {
+                log->add("Probe GET Ship " + event);
+            });
             log->add("Probe GET Ship ms=" + std::to_string(
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()) +
                 " reachable=" + std::to_string(probe.result.reachable));
@@ -348,6 +375,7 @@ void Frame::run(Action a, Device target, bool stop) {
     }
     pending = a;
     debugLog->add(std::string("action=") + actionName(a) + " start bound=" + std::to_string(!f.adapter.empty()) +
+                  " httpKeepAlive=" + std::to_string(!f.disableKeepAlive) +
                   " keepAlive=" + std::to_string(r.options.keepAlive) +
                   " autoConnect=" + std::to_string(r.options.autoConnect) +
                   " autoReconnect=" + std::to_string(r.options.autoReconnect) +
@@ -369,6 +397,8 @@ void Frame::run(Action a, Device target, bool stop) {
         if (f.keepWifi && resumeConnectedWifi(f.adapter, f.ssid, ctx->cancelled))
             ctx->wifiRetry = {};
         const auto start = Clock::now();
+        // Request flags can change without throwing away the authenticated WinHTTP session.
+        http.setDisableKeepAlive(f.disableKeepAlive);
         const bool prepared = http.prepare();
         log->add("network prepare ms=" + std::to_string(
                      std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()) +
@@ -399,7 +429,9 @@ void Frame::run(Action a, Device target, bool stop) {
         auto transport = [&](auto& method, auto& path, auto& body) {
             if (ctx->cancelled || ctx->wakePending(sleepTimeMs()))
                 return Response{};
-            auto reply = log->request(http, method, path, body);
+            auto reply = log->request(http, method, path, body, [&] {
+                return ctx->cancelled || ctx->wakePending(sleepTimeMs());
+            });
             // A read started before sleep cannot establish ownership after wake.
             // Keep POST results: the server may already have applied the action.
             if (method == "GET" && (ctx->cancelled || ctx->wakePending(sleepTimeMs())))
@@ -580,10 +612,13 @@ void Frame::apply(Result result) {
         name.Replace("\n", " ");
         record(0, T("Server channel changed: ", "Канал сервера изменился: ") + name);
     }
-    if (s.connected && s.ownerKnown && (!old.connected || !old.ownerKnown))
-        notify(old.sessionId ? 2 : 0, T("Connected", "Подключено"));
-    if (old.connected && old.ownerKnown && (!s.connected || !s.ownerKnown))
+    const auto notice = session->connectionNotice(old, s);
+    if (notice == Session::Notice::Connected || notice == Session::Notice::Restored)
+        notify(notice == Session::Notice::Restored ? 2 : 0, T("Connected", "Подключено"));
+    else if (notice == Session::Notice::Lost)
         notify(1, T("Connection lost", "Связь потеряна"));
+    else if (notice == Session::Notice::Pending)
+        debugLog->add("connection notification deferred until next check");
     if (!s.lastRenew.empty() && s.lastRenew != old.lastRenew)
         notify(3, T("Session renewed", "Сессия продлена"));
     if (s.error && s.message != old.message &&
@@ -657,9 +692,10 @@ void Frame::scanNetwork(bool initial) {
     // A separate, anonymous client validates both the route and installation.
     // No credentials, cookies or mutations cross profiles.
     profileCheck = std::async(std::launch::async, [candidate, server = f.server, adapter = f.adapter,
-                                                   ssid = f.ssid, network = f.network, ship = f.trusted, log = debugLog] {
+                                                   ssid = f.ssid, network = f.network, ship = f.trusted,
+                                                   disableKeepAlive = f.disableKeepAlive, log = debugLog] {
         try {
-            Client http(server, adapter, ssid);
+            Client http(server, adapter, ssid, disableKeepAlive);
             if (!http.prepare() || !http.identified() || http.networkId() != network)
                 return -1;
             Request probe;

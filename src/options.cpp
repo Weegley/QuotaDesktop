@@ -276,6 +276,12 @@ void Frame::profileDialog(ProfileAction action) {
     network->body->Add(reload, 0, wxBOTTOM, network->gap);
     auto* status = new wxStaticText(network, wxID_ANY, "");
     network->body->Add(status, 0, wxEXPAND | wxBOTTOM, network->gap);
+    auto* disableKeepAlive =
+        network->check(T("Disable HTTP Keep-Alive", "Отключить HTTP Keep-Alive"), initial.disableKeepAlive);
+    network->note(T("Open a new connection for each HTTP request if the server drops reused connections. "
+                    "This setting is independent of Keep session alive.",
+                    "Открывать новое соединение для каждого HTTP-запроса, если сервер разрывает соединения при "
+                    "повторном использовании. Эта настройка не зависит от параметра «Поддерживать сессию»."));
     std::vector<std::string> names;
     auto selectedId = [&]() -> const std::string& { return ids.at(adapter->GetSelection()); };
     auto wirelessAdapter = [&] {
@@ -451,6 +457,7 @@ void Frame::profileDialog(ProfileAction action) {
         if (!demo && keep->GetValue() && (!fresh.keepWifi || rebind))
             resumeWifi(selected, selectedSsid);
         fresh.keepWifi = keep->GetValue();
+        fresh.disableKeepAlive = disableKeepAlive->GetValue();
         fresh.automation = {autoLogin->GetValue(), autoConnect->GetValue(), keepAlive->GetValue(),
                             autoReconnect->GetValue()};
         fresh.flags.afterServer = afterServer->GetValue();

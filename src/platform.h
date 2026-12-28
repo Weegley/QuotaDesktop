@@ -2,6 +2,7 @@
 
 #include "core.h"
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -45,25 +46,32 @@ struct ProbeResult {
     Snapshot result;
     std::string local, remote;
 };
-ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian);
+ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian,
+                        bool disableKeepAlive = false,
+                        const std::function<void(const std::string&)>& diagnostic = {});
 
 // One instance per active profile on a single worker thread. prepare() must
 // succeed before invoking Core::run. A failed preparation blocks requests.
 class Client {
 public:
-    explicit Client(std::string server, std::string adapterId = {}, std::string ssid = {});
+    explicit Client(std::string server, std::string adapterId = {}, std::string ssid = {},
+                    bool disableKeepAlive = false);
     ~Client();
     Client(Client&&) noexcept;
     Client& operator=(Client&&) noexcept;
 
     bool prepare();
-    Response request(const std::string& method, const std::string& path, const std::string& body = {});
+    // Callbacks are synchronous. Diagnostics never contain credentials, URLs or response bodies.
+    Response request(const std::string& method, const std::string& path, const std::string& body = {},
+                     const std::function<bool()>& cancelled = {},
+                     const std::function<void(const std::string&)>& diagnostic = {});
     std::string localIp() const;
     std::string serverIp() const;
     std::string networkId() const;
     bool identified() const;
     std::string error() const;
     void clearCookies();
+    void setDisableKeepAlive(bool disable);
 
 private:
     struct Impl;

@@ -33,7 +33,7 @@ Screenshots show the offline demo with fictional data.
 
 Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a single executable. No installer or administrator privileges are required. To explore the interface offline, run `& ".\Quota Desktop.exe" --demo` in PowerShell. The demo runs separately and leaves your profile alone.
 
-1. Open **More** and create a profile. The default server is `dualog.pc`. Use **Test connection** to query the ship information without signing in.
+1. Open **More** and create a profile. The default server is `dualog.pc`. Use **Test connection** to query the ship information without signing in. If WinHTTP error 12030 recurs, try **Disable HTTP Keep-Alive** on the profile’s **Network** tab. Connections are reused by default. After a reset, the client retries a GET once on the same verified route and logs the result in DEBUG. The option does not disable session renewal.
 2. Verify the server and ship before entering your credentials. **HTTP sends passwords in clear text.** Only use it on a trusted network.
 3. **Login** signs you into the account. **Connect** starts an internet session. Automatic connection is off initially. The client leaves sessions owned by another account alone.
 4. **Disconnect** pauses automatic connections until you reconnect on this PC with the same account in the app or browser. Minimizing to the tray keeps the pause. Restarting the app restores the **Auto connect** setting from the profile. **Keep session alive** controls renewal independently. **Logout** stops automatic login until the app restarts. Auto login requires saved credentials. A rejected login still requires manual sign-in. Exiting from the tray stops monitoring and leaves the session running.

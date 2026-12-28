@@ -804,6 +804,15 @@ struct Client::Impl {
     std::string adapter, ssid, lastError;
     Route route;
     HttpHandle session, connection;
+    bool disableKeepAlive = false;
+
+    struct RequestError {
+        DWORD code = 0;
+        const char* phase = nullptr;
+        bool transfer = false;
+    };
+    Response requestOnce(const std::string& method, const std::string& path, const std::string& body,
+                         const std::function<bool()>& cancelled, RequestError& error);
 
     bool fail(std::string error) {
         lastError = std::move(error);
@@ -819,8 +828,8 @@ struct Client::Impl {
         return !route.local.empty() && current.lookup(adapter, ssid, route.index) && current.matches(route);
     }
 
-    bool open() {
-        if (connection)
+    bool openSession() {
+        if (session)
             return true;
         session.reset(WinHttpOpen(L"Quota Desktop", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0));
         DWORD attempts = 1;
@@ -833,15 +842,25 @@ struct Client::Impl {
             (!route.index || !WinHttpSetOption(session.get(), WINHTTP_OPTION_NETWORK_INTERFACE_AFFINITY,
                                                &route.index, sizeof(route.index))))
             return fail("Cannot bind WinHTTP to selected adapter");
+        return true;
+    }
+
+    bool open() {
+        if (connection)
+            return true;
+        if (!openSession())
+            return false;
         connection.reset(WinHttpConnect(session.get(), origin.host.c_str(), origin.port, 0));
         return connection || fail("WinHTTP connection failed");
     }
 };
 
-Client::Client(std::string server, std::string adapterId, std::string ssid) : impl(std::make_unique<Impl>()) {
+Client::Client(std::string server, std::string adapterId, std::string ssid, bool disableKeepAlive)
+    : impl(std::make_unique<Impl>()) {
     impl->origin.parse(std::move(server));
     impl->adapter = std::move(adapterId);
     impl->ssid = std::move(ssid);
+    impl->disableKeepAlive = disableKeepAlive;
 }
 Client::~Client() = default;
 Client::Client(Client&&) noexcept = default;
@@ -863,13 +882,17 @@ std::string Client::networkId() const {
 std::string Client::error() const {
     return impl->lastError;
 }
+void Client::setDisableKeepAlive(bool disable) {
+    impl->disableKeepAlive = disable;
+}
 void Client::clearCookies() {
     impl->connection.reset();
     impl->session.reset();
 }
 
-ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian) {
-    Client http(server, adapter);
+ProbeResult probeServer(const std::string& server, const std::string& adapter, bool russian, bool disableKeepAlive,
+                        const std::function<void(const std::string&)>& diagnostic) {
+    Client http(server, adapter, {}, disableKeepAlive);
     ProbeResult out;
     if (!http.prepare()) {
         out.result.error = true;
@@ -884,7 +907,7 @@ ProbeResult probeServer(const std::string& server, const std::string& adapter, b
     out.result = Core().run(request, [&](const auto& method, const auto& path, const auto& body) {
         if (method != "GET" || path != "/api/v1/Ship" || !body.empty())
             return Response{};
-        return http.request(method, path);
+        return http.request(method, path, {}, {}, diagnostic);
     });
     return out;
 }
@@ -920,7 +943,9 @@ bool Client::prepare() {
     return s.fail("No matching route to server on selected network");
 }
 
-Response Client::request(const std::string& method, const std::string& path, const std::string& body) {
+Response Client::request(const std::string& method, const std::string& path, const std::string& body,
+                         const std::function<bool()>& cancelled,
+                         const std::function<void(const std::string&)>& diagnostic) {
     auto& s = *impl;
     if (s.route.local.empty())
         return {};
@@ -932,60 +957,100 @@ Response Client::request(const std::string& method, const std::string& path, con
         s.lastError = "Invalid API request";
         return {};
     }
-    if (!s.open())
+    for (unsigned attempt = 0;; ++attempt) {
+        Impl::RequestError error;
+        auto result = s.requestOnce(method, path, body, cancelled, error);
+        if (attempt && diagnostic)
+            diagnostic("winhttp retry_result=" + std::to_string(result.status));
+        if (!error.phase)
+            return result;
+
+        const bool transient = error.transfer &&
+                               (error.code == ERROR_WINHTTP_CONNECTION_ERROR || error.code == ERROR_WINHTTP_TIMEOUT ||
+                                error.code == ERROR_WINHTTP_CANNOT_CONNECT);
+        const bool retain = transient && s.routeValid();
+        // The session owns cookies and adapter affinity. Only retire the broken
+        // connection while the pinned endpoint and the entire route still match.
+        auto message = "WinHTTP error " + std::to_string(error.code);
+        if (retain) {
+            s.lastError = std::move(message);
+            s.connection.reset();
+        } else
+            s.fail(std::move(message));
+
+        const bool retry = retain && !attempt && error.code == ERROR_WINHTTP_CONNECTION_ERROR &&
+                           method == "GET" && body.empty() && !(cancelled && cancelled());
+        if (diagnostic)
+            diagnostic(std::string("winhttp phase=") + error.phase + " error=" + std::to_string(error.code) +
+                       " retry=" + (retry ? "1" : "0") + " cookies=" + (retain ? "retained" : "cleared"));
+        if (!retry)
+            return {};
+    }
+}
+
+Response Client::Impl::requestOnce(const std::string& method, const std::string& path, const std::string& body,
+                                   const std::function<bool()>& cancelled, RequestError& error) {
+    if (!open())
         return {};
     const std::wstring resource(path.begin(), path.end());
-    HttpHandle request(WinHttpOpenRequest(s.connection.get(), method == "GET" ? L"GET" : L"POST", resource.c_str(),
-                                          nullptr, nullptr, nullptr, s.origin.tls ? WINHTTP_FLAG_SECURE : 0));
-    auto failed = [&](std::string error) {
+    HttpHandle request(WinHttpOpenRequest(connection.get(), method == "GET" ? L"GET" : L"POST", resource.c_str(),
+                                          nullptr, nullptr, nullptr, origin.tls ? WINHTTP_FLAG_SECURE : 0));
+    auto failed = [&](std::string message) {
         request.reset();
-        s.fail(std::move(error));
+        fail(std::move(message));
         return Response{};
     };
-    auto httpError = [&]() {
-        DWORD error = GetLastError();
-        return failed("WinHTTP error " + std::to_string(error));
+    auto httpError = [&](const char* phase, bool transfer = false) {
+        error = {GetLastError(), phase, transfer};
+        return Response{};
     };
     if (!request)
-        return httpError();
+        return httpError("open");
     DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
+    if (disableKeepAlive)
+        disable |= WINHTTP_DISABLE_KEEP_ALIVE;
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
-        return httpError();
+        return httpError("configure");
 
     // Pin DNS resolution without changing the Host header, TLS SNI or certificate
     // checks. A fresh WinHTTP session also means a fresh, private cookie jar.
-    std::wstring ip(s.route.remote.begin(), s.route.remote.end());
-    if (ip != s.origin.host && !WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, ip.data(),
-                                                 DWORD(ip.size() * sizeof(wchar_t))))
-        return httpError();
-    if (!s.routeValid())
+    std::wstring ip(route.remote.begin(), route.remote.end());
+    if (ip != origin.host && !WinHttpSetOption(request.get(), WINHTTP_OPTION_RESOLUTION_HOSTNAME, ip.data(),
+                                               DWORD(ip.size() * sizeof(wchar_t))))
+        return httpError("pin");
+    if (!routeValid())
         return failed("Network changed before request");
+    if (cancelled && cancelled()) {
+        lastError = "Request cancelled";
+        return {};
+    }
     const wchar_t* headers = L"Accept: application/json\r\nContent-Type: application/json; charset=utf-8\r\n";
     auto size = DWORD(body.size());
     if (!WinHttpSendRequest(request.get(), headers, DWORD(-1), size ? const_cast<char*>(body.data()) : nullptr,
-                            size, size, 0) ||
-        !WinHttpReceiveResponse(request.get(), nullptr))
-        return httpError();
-    if (!checkEndpoint(request.get(), s.route) || !s.routeValid())
+                            size, size, 0))
+        return httpError("send", true);
+    if (!WinHttpReceiveResponse(request.get(), nullptr))
+        return httpError("receive", true);
+    if (!checkEndpoint(request.get(), route) || !routeValid())
         return failed("Connection does not match the selected network");
     DWORD status = 0;
     DWORD length = sizeof(status);
     if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr,
                              &status, &length, nullptr))
-        return httpError();
+        return httpError("headers");
     Response response{int(status), {}};
     char buffer[8192];
     for (;;) {
         DWORD read = 0;
         if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &read))
-            return httpError();
+            return httpError("read", status >= 200 && status < 300);
         if (!read)
             break;
         if (response.body.size() + read > 2 * 1024 * 1024)
             return failed("API response too large");
         response.body.append(buffer, read);
     }
-    s.lastError.clear();
+    lastError.clear();
     return response;
 }
 

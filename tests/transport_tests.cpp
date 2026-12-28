@@ -90,13 +90,13 @@ std::string readMessage(SOCKET socket) {
 
 class Loopback {
     Socket server{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
-    std::atomic<unsigned> received{}, mutations{};
+    std::atomic<unsigned> received{}, mutations{}, resets{};
     std::atomic_bool another{true};
     bool connected = false;
     std::string port;
     std::jthread worker;
 
-    void reply(SOCKET socket) {
+    void reply(SOCKET socket, bool reused = false) {
         DWORD timeout = 2500;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -106,6 +106,18 @@ class Loopback {
         ++received;
         if (input.starts_with("POST "))
             ++mutations;
+        if (resets) {
+            --resets;
+            // The request reached the server. Abort before any response, including for POST.
+            linger abortive{1, 0};
+            setsockopt(socket, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&abortive), sizeof(abortive));
+            return;
+        }
+        if (!reused && input.starts_with("GET /api/v1/KeepAlive ")) {
+            if (sendAll(socket, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nping"))
+                reply(socket, true);
+            return;
+        }
         const bool cookie = input.find("QuotaMock=isolated") != std::string::npos;
         std::string status = "200 OK";
         std::string headers;
@@ -166,6 +178,8 @@ class Loopback {
             headers = "Location: " + origin() + "/api/v1/Ship\r\n";
         } else if (input.starts_with("GET /api/v1/NoContent ")) {
             status = "204 No Content";
+        } else if (input.starts_with("GET /api/v1/CheckReuse ")) {
+            body = reused ? "reused" : "new";
         } else {
             status = "400 Bad Request";
         }
@@ -214,6 +228,7 @@ public:
     }
     unsigned count() const { return received.load(); }
     unsigned posts() const { return mutations.load(); }
+    void resetNext(unsigned count) { resets = count; }
     void freeLocalAddress() { another = false; }
 };
 
@@ -228,6 +243,59 @@ void expect(quota::Client& client, const std::string& resource, int code, const 
     auto response = client.request(data.empty() ? "GET" : "POST", "/api/v1/" + resource, data);
     require(response.status == code && response.body == result,
             resource + ": HTTP " + std::to_string(response.status) + ", " + client.error());
+}
+
+void exerciseRecovery(Loopback& server) {
+    for (bool disable : {false, true}) {
+        quota::Client client(server.origin(), {}, {}, disable);
+        prepare(client);
+        expect(client, "KeepAlive", 200, "ping");
+        expect(client, "CheckReuse", 200, disable ? "new" : "reused");
+        expect(client, "Authentication/Login", 200, "true", R"({"mock":true})");
+        const auto posts = server.posts();
+        client.setDisableKeepAlive(!disable);
+        expect(client, "KeepAlive", 200, "ping");
+        expect(client, "CheckReuse", 200, disable ? "reused" : "new");
+        expect(client, "Authentication/IsLoggedIn", 200, "true");
+        client.setDisableKeepAlive(disable);
+        std::string events;
+        auto log = [&](const std::string& line) { events += line + '\n'; };
+        auto before = server.count();
+        server.resetNext(1);
+        auto r = client.request("GET", "/api/v1/Authentication/IsLoggedIn", {}, {}, log);
+        require(r.status == 200 && r.body == "true" && server.count() == before + 2 && server.posts() == posts &&
+                    events.find("error=12030 retry=1 cookies=retained") != std::string::npos &&
+                    events.find("retry_result=200") != std::string::npos && client.error().empty(),
+                "GET retry or cookie retention failed: " + events + client.error());
+
+        before = server.count();
+        events.clear();
+        server.resetNext(2);
+        r = client.request("GET", "/api/v1/Ship", {}, {}, log);
+        require(!r.status && server.count() == before + 2 && client.error() == "WinHTTP error 12030" &&
+                    events.find("retry_result=0") != std::string::npos,
+                "GET exceeded retry budget or hid failure: " + events);
+        prepare(client);
+        expect(client, "Authentication/IsLoggedIn", 200, "true");
+
+        before = server.count();
+        events.clear();
+        server.resetNext(1);
+        r = client.request("POST", "/api/v1/Internet/Login/Renew?token=private", "secret", {}, log);
+        require(!r.status && server.count() == before + 1 && server.posts() == posts + 1 &&
+                    events.find("error=12030 retry=0") != std::string::npos &&
+                    events.find("private") == std::string::npos && events.find("secret") == std::string::npos,
+                "POST was replayed or diagnostics exposed request data");
+        prepare(client);
+        expect(client, "Authentication/IsLoggedIn", 200, "true");
+
+        before = server.count();
+        bool cancelled = false;
+        server.resetNext(1);
+        r = client.request("GET", "/api/v1/Ship", {}, [&] { return cancelled; },
+                           [&](const std::string&) { cancelled = true; });
+        require(!r.status && cancelled && server.count() == before + 1, "retry after cancellation");
+    }
 }
 
 void wifiEvent(const std::string& id, DWORD code, DWORD reason, std::string_view ssid = {}) {
@@ -376,11 +444,23 @@ void exercise() {
     activeSsids = {L"Other"};
     require(wifi.request("POST", "/api/v1/Authentication/Login", "{}").status == 0 && server.count() == before,
             "changed SSID must block request");
+    activeSsids = {L"DemoNet"};
+    prepare(wifi);
+    expect(wifi, "Authentication/Login", 200, "true", R"({"mock":true})");
+    before = server.count();
+    server.resetNext(1);
+    auto changed = wifi.request("GET", "/api/v1/Ship", {}, {},
+                                [&](const std::string&) { activeSsids = {L"Other"}; });
+    require(!changed.status && server.count() == before + 1, "changed SSID must block retry");
+    activeSsids = {L"DemoNet"};
+    prepare(wifi);
+    expect(wifi, "Authentication/IsLoggedIn", 200, "false");
     activeSsids = {L"Сеть"};
     quota::Client utf8Wifi(server.origin(), loopback, "Сеть");
     prepare(utf8Wifi);
     expect(utf8Wifi, "NoContent", 204, "");
     expectedAdapter.clear();
+    exerciseRecovery(server);
 
     // Real WinHTTP and cookie storage, synthetic portal and credentials.
     quota::Core core;
@@ -412,6 +492,14 @@ void exercise() {
     auto online = attempt(Action::Connect);
     require(online.connected && online.sessionId == 90000000001299 && server.posts() == start + 2,
             "loopback connect");
+    // Reproduce the affected workstation: the next poll loses its first GET Ship.
+    req.options.autoLogin = true;
+    req.options.remember = true;
+    server.resetNext(1);
+    auto recovered = attempt(Action::Refresh);
+    require(!recovered.error && recovered.authenticated && recovered.ownerKnown && recovered.connected &&
+                recovered.sessionId == online.sessionId && server.posts() == start + 2,
+            "GET Ship recovery must preserve the account and internet session without another login");
     req.deviceId = online.sessionId;
     require(!attempt(Action::Renew).error && server.posts() == start + 3, "loopback renewal");
     auto paused = attempt(Action::Disconnect);

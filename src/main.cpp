@@ -285,6 +285,26 @@ void Frame::selfTest() {
     }
     {
         Session sleeping(profile());
+        using Notice = Session::Notice;
+        Snapshot active, failed, disconnected;
+        active.connected = active.ownerKnown = true;
+        active.sessionId = 123;
+        failed.error = true;
+        failed.sessionId = active.sessionId;
+        disconnected.ownerKnown = true;
+        check(sleeping.connectionNotice(disconnected, active) == Notice::Connected);
+        check(sleeping.connectionNotice(active, failed) == Notice::Pending);
+        failed.changed = false;
+        check(sleeping.connectionNotice(failed, failed) == Notice::None);
+        failed.changed = true;
+        check(sleeping.connectionNotice(failed, active) == Notice::None);
+        check(sleeping.connectionNotice(active, failed) == Notice::Pending);
+        check(sleeping.connectionNotice(failed, failed) == Notice::Lost);
+        check(sleeping.connectionNotice(failed, failed) == Notice::None);
+        check(sleeping.connectionNotice(failed, active) == Notice::Restored);
+        check(sleeping.connectionNotice(active, disconnected) == Notice::Lost);
+        failed.loggedOut = true;
+        check(sleeping.connectionNotice(active, failed) == Notice::Lost);
         check(!sleeping.consumeWake(100));
         check(!sleeping.consumeWake(110));
         check(sleeping.wakePending(3675110));

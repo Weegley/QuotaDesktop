@@ -1,3 +1,17 @@
+## v1.0.18
+
+### What's new
+
+- After WinHTTP error 12030, Quota Desktop retries a GET request once if the network route still matches. Temporary connection errors can now be handled without signing in again. POST requests are never replayed by the app.
+- If a network error prevents session verification, the app waits for the next check before reporting a lost connection. DEBUG logs show the failure stage and retry result.
+- Each profile now has a **Disable HTTP Keep-Alive** option under **Network**. It is off by default and can be changed without signing out or disabling session renewal.
+
+### Что нового
+
+- При ошибке WinHTTP 12030 Quota Desktop один раз повторяет GET, если сетевой маршрут не изменился. При временных сбоях программа сохраняет авторизацию. POST-запросы программа не повторяет.
+- Если из-за сетевой ошибки не удалось проверить сессию, программа ждёт следующей проверки перед уведомлением о потере связи. В DEBUG видны этап сбоя и результат повторного запроса.
+- На вкладке «Сеть» каждого профиля появилась настройка «Отключить HTTP Keep-Alive». По умолчанию она выключена. Менять её можно без выхода из аккаунта и отключения продления сессии.
+
 ## v1.0.18.19
 
 > [v1.0.18.19](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.19)

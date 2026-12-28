@@ -17,7 +17,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionSettings, afterServer, af
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginDraft, active, server, username, protectedPassword)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flags, warning, name, server, username,
                                                 encrypted, trusted, network, adapter, ssid, remember, keepWifi,
-                                                loggedOut)
+                                                loggedOut, disableKeepAlive)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
@@ -279,6 +279,7 @@ void settingsTests() {
           legacy.current().flags.renewBefore == 5 && legacy.current().flags.pollSeconds == 5 &&
           legacy.current().warning == 42 && legacy.current().remember && legacy.current().username == "saved" &&
           legacy.current().encrypted == "retain");
+    check(!legacy.current().disableKeepAlive);
     check(!legacy.hideUpdateDialog && legacy.availableVersion.empty());
     legacy.hideUpdateDialog = true;
     legacy.availableVersion = "1.2.3.4";
@@ -344,6 +345,7 @@ void settingsTests() {
     p.current().ssid = "Сеть";
     p.current().trusted = "mock ship";
     p.current().network = "mock network";
+    p.current().disableKeepAlive = true;
     p.current().automation.autoConnect = true;
     p.current().automation.autoLogin = true;
     p.current().manualLogout = true;
@@ -353,6 +355,7 @@ void settingsTests() {
     p.current().encrypted = protect("Test-не секрет");
     saveSettings(p, file);
     auto v = loadSettings(file);
+    check(v.current().disableKeepAlive);
     check(v.center.valid && v.center.x == -700 && v.center.y == 145);
     check(!v.current().paused && !v.current().pausedSession && v.current().automation.autoConnect);
     check(!v.current().loginBlocked() && v.current().automation.autoLogin);
@@ -394,6 +397,7 @@ void settingsTests() {
     v.current().adapter = wifi.id;
     v.current().keepWifi = true;
     auto wired = copyProfile(v.current(), "LAN");
+    check(wired.disableKeepAlive);
     check(wired.encrypted == v.current().encrypted && wired.trusted.empty() && wired.network.empty() &&
           !wired.paused && !wired.pausedSession && !wired.loggedOut && wired.keepWifi && wired.remember);
     wired.adapter = lan.id;

@@ -80,7 +80,7 @@ struct DebugLog {
     std::deque<std::string> lines;
     void add(std::string text);
     Response request(Client& client, const std::string& method, const std::string& path,
-                     const std::string& body = {});
+                     const std::string& body = {}, const std::function<bool()>& cancelled = {});
 };
 std::optional<ULONGLONG> sleepTimeMs();
 struct Session {
@@ -92,7 +92,11 @@ struct Session {
     Core core;
     Client http;
     Clock::time_point wifiRetry{};
-    explicit Session(const Profile& p) : http(p.server, p.adapter, p.ssid) {}
+    // Used only on the GUI thread, once per completed check.
+    enum class Notice { None, Connected, Restored, Pending, Lost };
+    Id pendingLoss = 0;
+    Notice connectionNotice(const Snapshot& old, const Snapshot& current);
+    explicit Session(const Profile& p) : http(p.server, p.adapter, p.ssid, p.disableKeepAlive) {}
 };
 struct Result {
     std::shared_ptr<Session> source;

@@ -245,6 +245,7 @@ void Frame::removeData(bool all) {
     clean.profiles = prefs.profiles;
     for (auto& f : clean.profiles) {
         f.keepWifi = false;
+        f.disableKeepAlive = false;
         f.automation = {};
         f.flags = {};
         f.warning = Profile{}.warning;
