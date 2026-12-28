@@ -8,6 +8,7 @@
 #include <wx/scrolwin.h>
 #include "settings.h"
 #include "app_usage.h"
+#include "collector_task.h"
 #include "platform.h"
 #include "update.h"
 #include <future>
@@ -142,20 +143,27 @@ class Frame : public wxFrame {
     void forgetComputerNames();
     TrafficMonitor traffic;
     void monitorDialog();
+    bool appsEnabled() const { return prefs.appLog && prefs.trafficLog; }
     void collectorSettings(wxWindow* parent);
+    int collectorConsent(wxWindow* parent, TaskMode action, bool allowOnce=false);
+    bool applyMonitoring(wxWindow* parent, const std::string& rules, bool enable);
+    bool collectorResult(wxWindow* parent, unsigned long error);
     void offerCollectorUpdate();
     void monitorTick();
     void monitorApps(bool stop=false, bool elevate=false);
     void flushApps(Id before);
-    void compareApps(const TrafficRow&);
+    void compareApps(const TrafficRow&, const AppAccount&);
     void meterCheck();
     std::string monitorAdapter() const;
     Clock::time_point nextMeter{}, nextApps{};
     wxString meterStatus, appStatus;
     std::string appAdapter, cachedRules;
     std::vector<Exclusion> appFilters;
+    DestinationDns appDns;
     AppCollector collector;
     AppMinutes appMinutes;
+    AppTimeline appTimeline;
+    AppAccount appAccount;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;
     bool appRunning=false,monitorBusy=false,scheduledCollector=false;

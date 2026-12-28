@@ -71,7 +71,7 @@ private:
     std::optional<QuotaSample> previousQuota;
     Id sampledAt = 0, carrier = 0;
     bool logging = false, notifyReady = false;
-    std::string key, account;
+    std::string key, account, verifiedKey;
     std::optional<std::set<std::string>> devices;
 };
 } // namespace quota

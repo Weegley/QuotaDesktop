@@ -1,5 +1,5 @@
 // Local, opt-in end-to-end test. Never linked into the portable application.
-#include "ui.h"
+#include "exclusion_dialog.h"
 #include <wx/modalhook.h>
 
 namespace quota {
@@ -49,6 +49,174 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         p.current().trusted = "ship";
         frame = new Frame(std::move(p), false, true);
         require(!frame->IsShown() && !frame->trafficWriter && !frame->job.valid());
+        {
+            wxTextCtrl draft(frame, wxID_ANY, "old.exe", wxDefaultPosition, wxDefaultSize, wxTE_MULTILINE);
+            struct AddRule final : wxModalDialogHook {
+                int warnings = 0, destinations = 0;
+                int Enter(wxDialog* dialog) override {
+                    if (auto prompt = dynamic_cast<wxMessageDialog*>(dialog)) {
+                        ++warnings;
+                        return wxID_OK;
+                    }
+                    if (dialog->GetTitle() == "Add destination") {
+                        dialog->CallAfter([dialog, this] {
+                            wxChoice* type = nullptr;
+                            wxTextCtrl *address = nullptr, *prefix = nullptr;
+                            for (auto child : dialog->GetChildren()) {
+                                if (auto choice = wxDynamicCast(child, wxChoice))
+                                    type = choice;
+                                if (auto input = wxDynamicCast(child, wxTextCtrl)) {
+                                    if (address)
+                                        prefix = input;
+                                    else
+                                        address = input;
+                                }
+                            }
+                            require(type && address && prefix);
+                            auto select = [&](int index) {
+                                type->SetSelection(index);
+                                wxCommandEvent event(wxEVT_CHOICE, type->GetId());
+                                event.SetEventObject(type);
+                                type->GetEventHandler()->ProcessEvent(event);
+                            };
+                            if (++destinations == 1) {
+                                address->SetValue("192.0.2.8");
+                                dialog->EndModal(wxID_CANCEL);
+                                return;
+                            }
+                            if (destinations == 2) {
+                                select(1);
+                                address->SetValue("192.0.2.0");
+                                require(prefix->GetValue() == "24");
+                                address->SetValue("2001:db8::");
+                                require(prefix->GetValue() == "64");
+                                prefix->SetValue("32");
+                            } else {
+                                select(2);
+                                address->SetValue("dualog.pc");
+                            }
+                            click(dialog->FindWindow(wxID_OK));
+                            require(warnings == 2);
+                        });
+                        return wxID_NONE;
+                    }
+                    require(dialog->GetTitle() == "Add exclusion");
+                    dialog->CallAfter([dialog, this] {
+                        wxTextCtrl *app = nullptr, *ips = nullptr;
+                        for (auto child : dialog->GetChildren()) {
+                            if (auto input = wxDynamicCast(child, wxTextCtrl)) {
+                                if (input->IsMultiLine())
+                                    ips = input;
+                                else
+                                    app = input;
+                            }
+                            if (auto box = wxDynamicCast(child, wxCheckBox);
+                                box && box->GetLabel() == "Only specified destinations") {
+                                box->SetValue(true);
+                                wxCommandEvent event(wxEVT_CHECKBOX, box->GetId());
+                                event.SetEventObject(box);
+                                box->GetEventHandler()->ProcessEvent(event);
+                            }
+                        }
+                        require(app && ips && ips->IsEnabled());
+                        app->SetValue("sync.exe");
+                        ips->SetValue("192.0.2.1@10.0.0.1");
+                        click(dialog->FindWindow(wxID_OK));
+                        require(warnings == 1);
+                        app->SetValue(wxString('a', 200) + ".exe");
+                        wxString addresses;
+                        for (int i = 1; i <= 50; ++i)
+                            addresses += wxString::Format("192.0.2.%d\n", i);
+                        ips->SetValue(addresses);
+                        click(dialog->FindWindow(wxID_OK));
+                        require(warnings == 2);
+                        app->SetValue("sync.exe");
+                        ips->SetValue("192.0.2.1");
+                        auto add = findButton(dialog, W("Add destination…"));
+                        click(add);
+                        require(ips->GetValue() == "192.0.2.1");
+                        click(add);
+                        click(add);
+                        require(ips->GetValue() == "192.0.2.1\n2001:db8::/32\ndualog.pc");
+                        click(dialog->FindWindow(wxID_OK));
+                        require(warnings == 2);
+                    });
+                    return wxID_NONE;
+                }
+            } wizard;
+            wizard.Register();
+            addExclusion(frame, &draft, false);
+            require(draft.GetValue() == "old.exe\nsync.exe@192.0.2.1\nsync.exe@2001:db8::/32\nsync.exe@dualog.pc");
+            require(wizard.warnings == 2 && frame->prefs.appRules.empty());
+            wizard.Unregister();
+        }
+        struct ChartTest final : wxModalDialogHook {
+            int Enter(wxDialog* dialog) override {
+                require(dialog->GetTitle() == "Monitoring");
+                dialog->CallAfter([dialog] {
+                    auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                    require(tabs);
+                    wxChoice* mode = nullptr;
+                    wxWindow* graph = nullptr;
+                    for (auto child : tabs->GetPage(0)->GetChildren()) {
+                        if (auto choice = wxDynamicCast(child, wxChoice);
+                            choice && choice->FindString("Hourly") != wxNOT_FOUND)
+                            mode = choice;
+                        if (wxDynamicCast(child, wxPanel) && child->HasFlag(wxFULL_REPAINT_ON_RESIZE))
+                            graph = child;
+                    }
+                    require(mode && graph);
+                    auto width = graph->GetClientSize().x;
+                    for (int delta : {215, -215}) {
+                        dialog->SetSize(dialog->GetSize() + wxSize(delta, 0));
+                        dialog->Layout();
+                        graph->Update();
+                        require(graph->GetClientSize().x == width + (delta > 0 ? delta : 0));
+                    }
+                    // Change range rapidly, then close with a pending read.
+                    for (int index : {1, 0, 1}) {
+                        mode->SetSelection(index);
+                        wxCommandEvent event(wxEVT_CHOICE, mode->GetId());
+                        event.SetEventObject(mode);
+                        mode->GetEventHandler()->ProcessEvent(event);
+                    }
+                    dialog->EndModal(wxID_CLOSE);
+                });
+                return wxID_NONE;
+            }
+        } chart;
+        chart.Register();
+        frame->monitorDialog();
+        chart.Unregister();
+        // Exercise the real activation/rollback path with denied ETW permission and simulated UAC refusal.
+        struct PermissionDialog final : wxModalDialogHook {
+            int answer = wxID_CANCEL;
+            int calls = 0;
+            int Enter(wxDialog* dialog) override {
+                auto prompt = dynamic_cast<wxMessageDialog*>(dialog);
+                require(prompt != nullptr);
+                if (++calls == 1) {
+                    require(prompt->GetMessage().Contains("QuotaCollector.exe"));
+                    return answer;
+                }
+                require(prompt->GetMessage().Contains("cancelled"));
+                return wxID_OK;
+            }
+        } permission;
+        permission.Register();
+        frame->profile().adapter = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        for (int answer : {wxID_CANCEL, wxID_YES, wxID_NO}) {
+            permission.answer = answer;
+            permission.calls = 0;
+            require(!frame->applyMonitoring(frame, "sync.exe", true));
+            require(permission.calls == (answer == wxID_CANCEL ? 1 : 2));
+            require(!frame->prefs.trafficLog && !frame->prefs.appLog && frame->prefs.appRules.empty());
+            require(!frame->monitorBusy && frame->appAdapter.empty() && !frame->appWriter);
+            frame->monitorTick();
+            require(!frame->collector.drain().running && !frame->prefs.appLog);
+        }
+        frame->profile().adapter.clear();
+        permission.Unregister();
         auto& s = frame->state;
         frame->ip = "192.0.2.1";
         s.trusted = s.reachable = s.authenticated = s.ownerKnown = true;
@@ -150,6 +318,35 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         frame->updateDeviceNames();
         frame->updateDeviceNames();
         require(frame->testNameRequests == 1 && frame->computerNames.at(4).name == "TEST-PC");
+        // Keep the same adapter and simulate profile changes without starting ETW or contacting Dualog.
+        frame->prefs.appLog = true;
+        frame->appAdapter = frame->profile().adapter = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
+        s.connected = true;
+        frame->trafficUpdate();
+        const auto first = frame->appAccount;
+        auto scope = [&] { return frame->appTimeline.at(std::time(nullptr) + 1, 1); };
+        require(!first.key.empty() && scope() == first);
+        auto alternate = frame->profile();
+        alternate.username = "other@example.invalid";
+        frame->prefs.profiles.push_back(alternate);
+        frame->prefs.active = 1;
+        s.authenticated = false;
+        frame->trafficUpdate();
+        require(frame->appAccount.key.empty() && scope().key.empty());
+        s.authenticated = true;
+        s.email = alternate.username;
+        frame->trafficUpdate();
+        require(scope().label == alternate.username && scope().key != first.key);
+        s.foreign = true;
+        frame->trafficUpdate();
+        require(scope().key.empty());
+        s.foreign = false;
+        frame->prefs.active = 0;
+        s.email = first.label;
+        frame->trafficUpdate();
+        require(scope() == first && frame->appAdapter == frame->profile().adapter);
+        frame->appAdapter.clear();
+        frame->prefs.appLog = false;
         frame->prefs.trafficLog = false;
         frame->trafficUpdate();
         s.devices.push_back({5, "192.0.2.4"});

@@ -30,10 +30,12 @@ Address address(const void* data, bool v6) {
 }
 } // namespace
 
-std::int64_t eventMinute(std::uint64_t fileTime) {
+static std::int64_t eventSecond(std::uint64_t fileTime) {
     constexpr std::uint64_t epoch = 116444736000000000ULL;
-    constexpr std::uint64_t ticksPerMinute = 60 * 10000000ULL;
-    return fileTime < epoch ? 0 : std::int64_t((fileTime - epoch) / ticksPerMinute) * 60;
+    return fileTime < epoch ? 0 : std::int64_t((fileTime - epoch) / 10000000ULL);
+}
+std::int64_t eventMinute(std::uint64_t fileTime) {
+    return eventSecond(fileTime) / 60 * 60;
 }
 
 Result decode(unsigned id, unsigned version, std::span<const std::uint8_t> data, Packet& out) {
@@ -193,7 +195,9 @@ std::string ipText(const Address& ip) {
 struct Message {
     std::uint64_t received{}, sent{}, lost{}, lostBuffers{};
     Address local{}, remote{};
-    std::int64_t minuteUtc{};
+    // Retain the pipe layout. Positive stamps are legacy UTC minutes, negative stamps
+    // encode precise UTC seconds. Older readers fall back to their current minute.
+    std::int64_t stamp{};
     std::uint8_t waiting{};
     char app[1024]{};
 };
@@ -202,7 +206,7 @@ constexpr DWORD headerSize = offsetof(Message, app);
 struct Key {
     DWORD pid;
     Address local, remote;
-    std::int64_t minuteUtc;
+    std::int64_t secondUtc;
     auto operator<=>(const Key&) const = default;
 };
 struct Counter {
@@ -272,7 +276,7 @@ struct Consumer {
             return;
         try {
             auto time = std::uint64_t(header.TimeStamp.QuadPart);
-            Key key{packet.pid, packet.source, packet.destination, eventMinute(time)};
+            Key key{packet.pid, packet.source, packet.destination, eventSecond(time)};
             if (self.counts.size() >= maxFlows && !self.counts.contains(key)) {
                 ++self.dropped;
                 return;
@@ -327,7 +331,7 @@ struct Reporter {
                 process = lookup(key.pid);
                 lastPid = key.pid;
             }
-            Message message{total.received, total.sent, 0, 0, key.local, key.remote, key.minuteUtc};
+            Message message{total.received, total.sent, 0, 0, key.local, key.remote, -key.secondUtc};
             // A reused PID must never charge an earlier event to the new image.
             DWORD length = process.created <= total.first ? DWORD(process.name.size()) : 0;
             std::memcpy(message.app, process.name.data(), length);
@@ -653,11 +657,14 @@ struct AppCollector::State {
                 batch.lost += message.lost;
                 batch.lostBuffers += message.lostBuffers;
                 if (message.received || message.sent) {
+                    if (message.stamp == INT64_MIN)
+                        return finish(ERROR_INVALID_DATA);
+                    const auto second = message.stamp < 0 ? -message.stamp : 0;
                     if (size == headerSize)
                         batch.unknown += message.received + message.sent;
                     batch.flows.push_back({std::string(message.app, size - headerSize), ipText(message.local),
                                            ipText(message.remote), message.received, message.sent,
-                                           message.minuteUtc});
+                                           second ? second / 60 * 60 : message.stamp, second});
                 }
             }
         }

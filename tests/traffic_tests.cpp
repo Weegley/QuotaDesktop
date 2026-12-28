@@ -47,6 +47,25 @@ TrafficRow event(const TrafficOutput& out, const std::string& name) {
     return *row;
 }
 void switches() {
+    {
+        Fixture f;
+        f.in.accountKey = "first";
+        f.run(0);
+        f.in.freshQuota = false;
+        f.in.accountKey.clear();
+        f.run(30);
+        f.in.accountKey = "second";
+        f.in.freshQuota = true;
+        f.s.used += 40;
+        f.in.counters.received += 4000000;
+        auto changed = f.run(60);
+        CHECK(event(changed, "AccountChanged")[2] == "Master");
+        CHECK(event(changed, "Sample")[8].empty() && event(changed, "Sample")[19].empty());
+        f.s.used += 1;
+        f.in.counters.received += 2000000;
+        auto next = event(f.run(120), "Sample");
+        CHECK(std::stod(next[8]) == 1 && std::stod(next[19]) == 2);
+    }
     for (int flags = 0; flags < 4; ++flags) {
         Fixture f;
         f.in.logging = (flags & 1) != 0;

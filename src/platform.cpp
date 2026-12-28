@@ -18,6 +18,7 @@
 #include <winrt/Windows.Networking.Connectivity.h>
 
 #include "platform.h"
+#include "app_usage.h"
 #include <algorithm>
 #include <charconv>
 #include <map>
@@ -605,6 +606,33 @@ struct DnsLookup {
     }
 };
 
+std::shared_ptr<DnsLookup> beginDns(const std::wstring& host, NET_IFINDEX selected, WORD type) {
+    auto lookup = std::make_shared<DnsLookup>();
+    if (!lookup->done)
+        return {};
+    lookup->host = host;
+    auto& query = lookup->request;
+    query.Version = DNS_QUERY_REQUEST_VERSION1;
+    query.QueryName = lookup->host.c_str();
+    query.QueryType = type;
+    query.InterfaceIndex = selected;
+    // Avoid another network's cached answer, suffixes and NetBIOS/LLMNR fallback.
+    query.QueryOptions =
+        DNS_QUERY_BYPASS_CACHE | DNS_QUERY_TREAT_AS_FQDN | DNS_QUERY_NO_NETBT | DNS_QUERY_NO_MULTICAST;
+    query.pQueryCompletionCallback = DnsLookup::complete;
+    lookup->result.Version = DNS_QUERY_RESULTS_VERSION1;
+    auto* owner = new std::shared_ptr<DnsLookup>(lookup);
+    query.pQueryContext = owner;
+    auto status = DnsQueryEx(&query, &lookup->result, &lookup->cancel);
+    if (status != DNS_REQUEST_PENDING) {
+        delete owner; // Synchronous completion has no callback.
+        if (status != ERROR_SUCCESS)
+            return {};
+        SetEvent(lookup->done);
+    }
+    return lookup;
+}
+
 std::vector<IN_ADDR> resolve(const std::wstring& host, NET_IFINDEX selected) {
     std::vector<IN_ADDR> ips;
     if (!selected) {
@@ -630,32 +658,12 @@ std::vector<IN_ADDR> resolve(const std::wstring& host, NET_IFINDEX selected) {
         return {ip};
     }
 
-    auto lookup = std::make_shared<DnsLookup>();
-    if (!lookup->done)
+    auto lookup = beginDns(host, selected, DNS_TYPE_A);
+    if (!lookup)
         return {};
-    lookup->host = host;
-    auto& query = lookup->request;
-    query.Version = DNS_QUERY_REQUEST_VERSION1;
-    query.QueryName = lookup->host.c_str();
-    query.QueryType = DNS_TYPE_A;
-    query.InterfaceIndex = selected;
-    // Avoid another network's cached answer, suffixes and NetBIOS/LLMNR fallback.
-    query.QueryOptions =
-        DNS_QUERY_BYPASS_CACHE | DNS_QUERY_TREAT_AS_FQDN | DNS_QUERY_NO_NETBT | DNS_QUERY_NO_MULTICAST;
-    query.pQueryCompletionCallback = DnsLookup::complete;
-    lookup->result.Version = DNS_QUERY_RESULTS_VERSION1;
-    auto* owner = new std::shared_ptr<DnsLookup>(lookup);
-    query.pQueryContext = owner;
-    auto status = DnsQueryEx(&query, &lookup->result, &lookup->cancel);
-    if (status == DNS_REQUEST_PENDING) {
-        if (WaitForSingleObject(lookup->done, 4000) != WAIT_OBJECT_0) {
-            DnsCancelQuery(&lookup->cancel);
-            return {};
-        }
-    } else {
-        delete owner; // Synchronous completion has no callback.
-        if (status != ERROR_SUCCESS)
-            return {};
+    if (WaitForSingleObject(lookup->done, 4000) != WAIT_OBJECT_0) {
+        DnsCancelQuery(&lookup->cancel);
+        return {};
     }
     if (lookup->result.QueryStatus != ERROR_SUCCESS)
         return {};
@@ -683,6 +691,122 @@ bool checkEndpoint(HINTERNET request, const Route& route) {
 }
 
 } // namespace
+
+// No waiting on the UI thread. A and AAAA expire independently, and each name is
+// queried only once per family even if several applications share the rule.
+struct DestinationDns::State {
+    Interface binding;
+    struct Entry {
+        std::shared_ptr<DnsLookup> query;
+        ULONGLONG due = 0, expires = 0, started = 0;
+        std::vector<std::string> addresses;
+
+        ~Entry() { cancel(); }
+        void cancel() {
+            if (query && WaitForSingleObject(query->done, 0) != WAIT_OBJECT_0)
+                DnsCancelQuery(&query->cancel);
+            query.reset();
+        }
+        void poll(ULONGLONG now, WORD type) {
+            if (now >= expires)
+                addresses.clear();
+            if (!query)
+                return;
+            // A completed query may have sat in the UI queue through sleep or a long modal prompt.
+            // A late poll must not give an old IP a fresh lifetime.
+            if (now - started >= 4000) {
+                cancel();
+                return;
+            }
+            if (WaitForSingleObject(query->done, 0) != WAIT_OBJECT_0)
+                return;
+            auto answer = std::move(query);
+            if (answer->result.QueryStatus != ERROR_SUCCESS)
+                return;
+            addresses.clear();
+            DWORD ttl = 300;
+            for (auto* r = answer->result.pQueryRecords; r; r = r->pNext) {
+                if (r->Flags.S.Section != DnsSectionAnswer)
+                    continue;
+                if (r->wType == DNS_TYPE_CNAME)
+                    ttl = std::min(ttl, r->dwTtl);
+                if (r->wType != type || addresses.size() >= 64)
+                    continue;
+                char ip[INET6_ADDRSTRLEN]{};
+                const bool v4 = type == DNS_TYPE_A;
+                const void* bytes = v4 ? static_cast<const void*>(&r->Data.A.IpAddress)
+                                       : static_cast<const void*>(&r->Data.AAAA.Ip6Address);
+                if (!InetNtopA(v4 ? AF_INET : AF_INET6, bytes, ip, sizeof(ip)))
+                    continue;
+                ttl = std::min(ttl, r->dwTtl);
+                if (std::find(addresses.begin(), addresses.end(), ip) == addresses.end())
+                    addresses.emplace_back(ip);
+            }
+            if (!addresses.empty()) {
+                expires = started + std::max<DWORD>(5, ttl) * 1000;
+                due = expires - 2000;
+            }
+        }
+    };
+    std::map<std::pair<std::string, WORD>, Entry> entries;
+};
+
+size_t DestinationDns::poll(std::vector<Exclusion>& rules, const std::string& adapter) {
+    std::set<std::string> names;
+    for (auto& rule : rules) {
+        rule.resolved.clear();
+        if (!rule.host.empty())
+            names.insert(rule.host);
+    }
+    Interface current;
+    if (names.empty() || !current.select(adapter, {})) {
+        reset();
+        return names.size();
+    }
+    constexpr WORD types[] = {DNS_TYPE_A, DNS_TYPE_AAAA};
+    if (!state || state->binding != current || state->entries.size() != names.size() * 2 ||
+        !std::all_of(names.begin(), names.end(), [&](const auto& name) {
+            return state->entries.contains({name, types[0]});
+        })) {
+        state = std::make_shared<State>();
+        state->binding = current;
+        for (auto& name : names)
+            for (auto type : types)
+                state->entries.try_emplace({name, type});
+    }
+    const auto now = GetTickCount64();
+    size_t active = 0;
+    std::vector<decltype(state->entries)::iterator> ready;
+    for (auto it = state->entries.begin(); it != state->entries.end(); ++it) {
+        auto& entry = it->second;
+        entry.poll(now, it->first.second);
+        if (entry.query)
+            ++active;
+        else if (now >= entry.due)
+            ready.push_back(it);
+    }
+    std::stable_sort(ready.begin(), ready.end(), [](auto a, auto b) { return a->second.due < b->second.due; });
+    for (auto it : ready) {
+        if (active++ >= 8)
+            break;
+        auto& [key, entry] = *it;
+        entry.due = now + 30000; // retry on error
+        entry.started = now;
+        entry.query = beginDns(std::wstring(key.first.begin(), key.first.end()), current.index, key.second);
+        entry.poll(now, key.second);
+    }
+    for (auto& rule : rules) {
+        if (rule.host.empty())
+            continue;
+        for (auto type : types) {
+            const auto& ips = state->entries.at({rule.host, type}).addresses;
+            rule.resolved.insert(rule.resolved.end(), ips.begin(), ips.end());
+        }
+        if (!rule.resolved.empty())
+            names.erase(rule.host);
+    }
+    return names.size();
+}
 
 std::string localComputerName() {
     wchar_t name[MAX_COMPUTERNAME_LENGTH + 1]{};

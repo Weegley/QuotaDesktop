@@ -174,6 +174,8 @@ int fixture(std::string_view arg, std::string_view mode) {
         return ERROR_SUCCESS;
     }
     wire[16] = wire[24] = 0;
+    constexpr auto second = -(testMinute + 23);
+    std::memcpy(wire.data() + 64, &second, sizeof(second));
     std::copy_n("test.exe", 8, wire.begin() + 73);
     assert(WriteFile(pipe, wire.data(), DWORD(wire.size()), &written, nullptr) && written == wire.size());
     CloseHandle(pipe);
@@ -201,6 +203,7 @@ void offlinePipe(bool scheduled) {
     batch = collector.drain();
     assert(!batch.running && !batch.error && batch.flows.size() == 1);
     assert(batch.flows.front().app == "test.exe" && !batch.unknown);
+    assert(batch.flows.front().minuteUtc == testMinute && batch.flows.front().secondUtc == testMinute + 23);
     assert(collector.drain().flows.empty());
     collector.start(idleGuid, false, scheduled);
     deadline = GetTickCount64() + 5000;

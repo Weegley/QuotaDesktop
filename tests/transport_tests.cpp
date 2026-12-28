@@ -4,6 +4,7 @@
 #include <objbase.h>
 #include <wlanapi.h>
 #include "platform.h"
+#include "app_usage.h"
 
 #include <algorithm>
 #include <atomic>
@@ -544,6 +545,30 @@ int main(int argc, char** argv) {
         require(hiddenAdapter(IF_TYPE_TUNNEL, "Tunnel", ""), "tunnel");
         require(!hiddenAdapter(IF_TYPE_IEEE80211, "WiFi", "Intel Wi-Fi 7"), "Wi-Fi");
         require(!hiddenAdapter(IF_TYPE_ETHERNET_CSMACD, "Ethernet", "Realtek PCIe"), "Ethernet");
+        {
+            quota::DestinationDns dns;
+            auto rules = quota::exclusions("sync.exe@dualog.pc\nother.exe@DUALOG.PC\n*@192.0.2.1");
+            rules[0].resolved = {"192.0.2.20"};
+            require(dns.poll(rules, "") == 1 && rules[0].resolved.empty() &&
+                    rules[2].matches("sync.exe", "192.0.2.1"), "unbound DNS must not use the default route");
+            if (argc == 4 && std::string_view(argv[1]) == "--check-destination") {
+                const std::string binding = argv[2];
+                const auto deadline = GetTickCount64() + 5000;
+                do {
+                    dns.poll(rules, binding);
+                    if (rules[0].matches("sync.exe", argv[3]))
+                        break;
+                    Sleep(50);
+                } while (GetTickCount64() < deadline);
+                require(rules[0].matches("sync.exe", argv[3]) && rules[1].matches("other.exe", argv[3]),
+                        "bound DNS answer mismatch");
+                require(!rules[0].matches("other.exe", argv[3]), "name is scoped to the executable");
+                require(dns.poll(rules, "invalid") == 1 && rules[0].resolved.empty() && rules[1].resolved.empty(),
+                        "stale address after adapter change");
+                std::cout << "Bound DNS matched both rules and cleared on adapter change\n";
+                return 0;
+            }
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--list-adapters") {
             for (const auto& adapter : quota::adapters())
                 std::cout << adapter.name << '\n';

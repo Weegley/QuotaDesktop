@@ -24,6 +24,20 @@ std::string lowerName(std::string app) {
     WideCharToMultiByte(CP_UTF8, 0, wide.data(), size, app.data(), int(app.size()), nullptr, nullptr);
     return app;
 }
+bool validDestinationHost(std::string_view host) {
+    if (host.empty() || host.size() > 253 || host.find('.') == host.npos ||
+        host.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-.") != host.npos)
+        return false;
+    while (true) {
+        const auto dot = host.find('.');
+        const auto part = host.substr(0, dot);
+        if (part.empty() || part.size() > 63 || part.front() == '-' || part.back() == '-')
+            return false;
+        if (dot == host.npos)
+            return part.find_first_not_of("0123456789") != part.npos;
+        host.remove_prefix(dot + 1);
+    }
+}
 } // namespace
 std::vector<Exclusion> exclusions(const std::string& lines) {
     std::vector<Exclusion> result;
@@ -47,8 +61,14 @@ std::vector<Exclusion> exclusions(const std::string& lines) {
             auto slash = line.find('/', at + 1);
             auto ip = line.substr(at + 1, slash - at - 1);
             rule.family = ip.find(':') == ip.npos ? AF_INET : AF_INET6;
-            if (InetPtonA(rule.family, ip.c_str(), rule.address.data()) != 1)
-                invalid();
+            if (InetPtonA(rule.family, ip.c_str(), rule.address.data()) != 1) {
+                rule.host = lowerName(ip);
+                if (slash != line.npos || !validDestinationHost(rule.host))
+                    invalid();
+                rule.family = 0;
+                result.push_back(std::move(rule));
+                continue;
+            }
             rule.bits = rule.family == AF_INET ? 32 : 128;
             if (slash != line.npos) {
                 int bits = 0;
@@ -67,6 +87,8 @@ std::vector<Exclusion> exclusions(const std::string& lines) {
 bool Exclusion::matches(const std::string& name, const std::string& remote) const {
     if (app != "*" && app != name)
         return false;
+    if (!host.empty())
+        return std::find(resolved.begin(), resolved.end(), remote) != resolved.end();
     if (!family)
         return true;
     std::array<unsigned char, 16> ip{};
@@ -98,21 +120,41 @@ void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules) 
             entry.excluded += flow.received + flow.sent;
     }
 }
+void AppTimeline::select(Id utc, AppAccount account) {
+    if (!changes.empty() && utc < changes.rbegin()->first)
+        changes.clear();
+    if (changes.empty() || changes.rbegin()->second != account)
+        changes[utc] = std::move(account);
+    // Retain a predecessor for late batches. Older events remain unassigned.
+    while (changes.size() > 1 && std::next(changes.begin())->first < utc - 86400)
+        changes.erase(changes.begin());
+}
+AppAccount AppTimeline::at(Id start, Id span) const {
+    // A bucket covering a switch cannot be safely divided between accounts.
+    auto it = changes.lower_bound(start);
+    if (it == changes.begin() || (it != changes.end() && it->first - start < span))
+        return {};
+    return std::prev(it)->second;
+}
 // ETW buffers can arrive late, especially across sleep or a busy UI.
-void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now) {
-    std::map<Id, AppBatch> split;
+void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
+                    const AppTimeline& timeline) {
+    std::map<AppMinutes::key_type, AppBatch> split;
     const auto current = now / 60 * 60;
     if (batch.running || batch.lost || batch.lostBuffers) {
-        auto& heartbeat = split[current];
+        auto& heartbeat = split[{current, timeline.at(now, 1)}];
         heartbeat.running = batch.running;
         heartbeat.lost = batch.lost;
         heartbeat.lostBuffers = batch.lostBuffers;
     }
-    for (auto& flow : batch.flows)
-        split[flow.minuteUtc > 0 ? flow.minuteUtc : current].flows.push_back(std::move(flow));
+    for (auto& flow : batch.flows) {
+        auto account = flow.secondUtc ? timeline.at(flow.secondUtc, 1) : timeline.at(flow.minuteUtc, 60);
+        split[{flow.minuteUtc > 0 ? flow.minuteUtc : current, account}].flows.push_back(std::move(flow));
+    }
     for (const auto& [stamp, part] : split) {
         auto& sample = samples[stamp];
-        sample.utc = stamp;
+        sample.utc = stamp.first;
+        sample.account = stamp.second;
         sample.add(part, rules);
     }
 }
@@ -120,36 +162,83 @@ TrafficRow AppMinute::encode(const std::string& adapter) const {
     json list = json::object();
     for (auto& [name, data] : apps)
         list[name] = {data.rx, data.tx, data.excluded};
-    return {
-        utcTime(utc),
-        json{{"minute", utc}, {"adapter", adapter}, {"lost", lost}, {"buffers", buffers}, {"apps", list}}.dump()};
+    return {utcTime(utc), json{{"account", account.key},
+                               {"label", account.label},
+                               {"minute", utc},
+                               {"adapter", adapter},
+                               {"lost", lost},
+                               {"buffers", buffers},
+                               {"apps", list}}
+                              .dump()};
 }
-TrafficRow appComparison(const TrafficRow& row) {
+// Dualog deltas cover the account, including its other devices. A Windows
+// counter interval crossing a session boundary belongs only in the PC total.
+std::vector<std::pair<TrafficRow, AppAccount>> splitComparison(const TrafficRow& row, const AppAccount& account,
+                                                               const AppTimeline& timeline, Id utc) {
+    if (row.size() < 22 || row[1] != "Sample")
+        return {};
+    if (row[19].empty() || account.key.empty())
+        return {{row, account}};
+    Id seconds = 0;
+    const auto& text = row[21];
+    auto end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, seconds);
+    if (result.ec == std::errc{} && result.ptr == end && seconds >= 0 && seconds < utc &&
+        timeline.at(utc - seconds, seconds + 1) == account)
+        return {{row, account}};
+    auto local = row;
+    local[8].clear();
+    if (row[8].empty())
+        return {{local, {}}};
+    auto server = row;
+    server[19].clear();
+    return {{local, {}}, {server, account}};
+}
+TrafficRow appComparison(const TrafficRow& row, const AppAccount& account) {
     // Mirror only actual deltas (traffic_io.cpp CSV schema). Missing samples stay missing.
     if (row.size() < 20 || row[1] != "Sample")
         return {};
-    return {row[0], json{{"sample", row[0]}, {"adapterMB", row[19]}, {"quotaMB", row[8]}}.dump()};
+    return {row[0], json{{"account", account.key},
+                         {"label", account.label},
+                         {"sample", row[0]},
+                         {"adapterMB", row[19]},
+                         {"quotaMB", row[8]}}
+                        .dump()};
 }
-AppDay readApps(const std::filesystem::path& dir, Id day, int hour) {
-    AppDay out;
+static void readDay(AppReport& out, const std::filesystem::path& dir, int index,
+                    const std::optional<std::string>& filter, std::stop_token stop) {
+    const auto& range = out.range;
+    auto day = range.day + index * 86400;
+    auto included = [&](int hour) {
+        return hour >= range.first && hour < range.end && (range.selected < 0 || hour == range.selected);
+    };
     // Restarts and rule changes can split a UTC minute into several records.
     std::map<std::string, std::map<Id, uint64_t>> peaks;
     auto date = utcTime(day).substr(0, 10);
     auto path = dir / ("app-use-" + date + ".jsonl");
     if (!std::filesystem::exists(path))
-        return out;
+        return;
     if (std::filesystem::file_size(path) > 64 * 1024 * 1024)
         throw std::runtime_error("App log too large");
     std::ifstream input(path, std::ios::binary);
     std::string line;
     if (!std::getline(input, line) || line + "\n" != appHeader)
         throw std::runtime_error("App header");
-    while (std::getline(input, line))
+    while (!stop.stop_requested() && std::getline(input, line))
         try {
             auto row = json::parse(line);
+            auto key = row.value("account", std::string{});
+            out.accounts[key] = row.value("label", std::string{});
+            if (filter && key != *filter)
+                continue;
             if (row.contains("sample")) {
                 auto stamp = row.at("sample").get<std::string>();
-                if (hour >= 0 && std::stoi(stamp.substr(11, 2)) != hour)
+                int hour = 0;
+                if (stamp.size() < 14 || stamp.substr(0, 10) != date || stamp[10] != 'T' || stamp[13] != ':' ||
+                    std::from_chars(stamp.data() + 11, stamp.data() + 13, hour).ptr != stamp.data() + 13 ||
+                    hour < 0 || hour >= 24)
+                    throw std::runtime_error("Sample date");
+                if (!included(hour))
                     continue;
                 auto add = [&](const char* field, double& total, bool& known) {
                     auto text = row.at(field).get<std::string>();
@@ -170,9 +259,13 @@ AppDay readApps(const std::filesystem::path& dir, Id day, int hour) {
             auto utc = row.at("minute").get<Id>();
             if (utc < 0 || utcTime(utc).substr(0, 10) != date)
                 throw std::runtime_error("Date");
-            int slot = int(utc / 3600 % 24);
+            const int hour = int(utc / 3600 % 24);
+            if (hour < range.first || hour >= range.end)
+                continue;
+            const int slot = range.days ? index : hour - range.first;
             out.known[slot] = true;
-            out.incomplete |= row.at("lost") != 0 || row.at("buffers") != 0;
+            if (included(hour))
+                out.incomplete |= row.at("lost") != 0 || row.at("buffers") != 0;
             for (auto& [name, v] : row.at("apps").items()) {
                 if (!v.is_array() || v.size() != 3 || !v[0].is_number_unsigned() || !v[1].is_number_unsigned() ||
                     !v[2].is_number_unsigned())
@@ -180,8 +273,8 @@ AppDay readApps(const std::filesystem::path& dir, Id day, int hour) {
                 AppBytes delta{v[0].get<uint64_t>(), v[1].get<uint64_t>(), v[2].get<uint64_t>()};
                 if (delta.rx > UINT64_MAX - delta.tx || delta.excluded > delta.rx + delta.tx)
                     throw std::runtime_error("Total");
-                out.hourly[slot] += delta.counted();
-                if (hour >= 0 && slot != hour)
+                out.bars[slot] += delta.counted();
+                if (!included(hour))
                     continue;
                 auto& a = out.totals[name];
                 a.rx += delta.rx;
@@ -199,6 +292,23 @@ AppDay readApps(const std::filesystem::path& dir, Id day, int hour) {
         }
     if (input.bad())
         out.incomplete = true;
+}
+AppReport readApps(const std::filesystem::path& dir, AppRange range, std::optional<std::string> filter,
+                   std::stop_token stop) {
+    if (range.day < 0 || range.day % 86400 || range.day > INT64_MAX - 31 * 86400 || range.days < 0 ||
+        range.days > 31 || range.first < 0 || range.end > 24 || range.first >= range.end ||
+        (range.selected != -1 && (range.selected < range.first || range.selected >= range.end)) ||
+        (range.days && (range.first || range.end != 24 || range.selected != -1)))
+        throw std::invalid_argument("App range");
+    AppReport out;
+    out.range = range;
+    for (int i = 0; i < std::max(1, range.days) && !stop.stop_requested(); ++i) {
+        try {
+            readDay(out, dir, i, filter, stop);
+        } catch (const std::exception&) {
+            out.incomplete = true;
+        }
+    }
     return out;
 }
 } // namespace quota

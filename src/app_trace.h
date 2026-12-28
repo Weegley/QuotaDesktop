@@ -12,6 +12,7 @@ struct AppFlow {
     std::string app, local, remote;
     std::uint64_t received = 0, sent = 0;
     std::int64_t minuteUtc = 0; // Unix seconds, derived from the ETW event, not the GUI timer.
+    std::int64_t secondUtc = 0; // Zero for older, minute-only collectors.
 };
 
 struct AppBatch {

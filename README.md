@@ -75,22 +75,34 @@ If Excel locks the CSV, the app retries writes and queues up to 64 records in me
 Open **Data Usage → Monitoring**. Both features are off by default.
 
 - **Metered connection**. Check the Windows network name, enable automatic restoration and click **Apply**. The active profile saves the original setting for this network. Quota Desktop checks on startup, wake, reconnection, network changes and every 30 seconds. The panel shows current status and the last restoration time in UTC. Notifications are optional. Clearing the checkbox stops enforcement. **Restore original** restores the saved setting on the same network. Restore it before changing the binding. Windows policies may prevent changes. On Ethernet, Windows may apply the cost to the entire adapter.
-- **Applications**. Enable monitoring and click **Apply**. This also enables the traffic log. If Windows denies access, click **Run collector as administrator**. You may need to grant permission again after a restart or adapter switch. Disabling traffic logging stops the collector. Disabling only application monitoring leaves CSV logging enabled.
-- **This PC**. Select a UTC day and click an hour in the chart. The table shows received, sent, excluded and counted MB, plus the highest one-minute usage and its UTC time. Reports include all profiles on this PC. Adapter and account deltas belong to the hour they were sampled and may span downtime. Dualog includes other devices on the account.
+- **Applications**. Enable monitoring and click **Apply**. This also enables the traffic log. When enabling collection, the app first tries ordinary permissions. If these are insufficient, choose to install the task, run once or cancel. Cancelling UAC preserves the previous settings. If the adapter appears later, use **Run collector as administrator** when needed. You may need to grant permission again after a restart or adapter switch. Disabling traffic logging stops the collector. Disabling only application monitoring leaves CSV logging enabled.
+- **This PC**. Choose **Hourly** for a UTC date and a time range, or **Daily** for up to 31 dates. Click a day to open it by hour. Click an hour to filter the table and click again to clear the selection. The table shows received, sent, excluded and counted MB, plus the highest one-minute usage and its UTC time. The report opens on the verified Dualog account. Select another account for that day or all accounts on this PC. Profiles for the same account on the same server share history. Older records and traffic without a confirmed session or spanning a switch appear under **Unassigned / older records**. Adapter and account deltas belong to the hour they were sampled and may span downtime. Dualog includes other devices on the account.
 
 **Task Scheduler** is available in general settings and on the Applications tab. To avoid repeated UAC prompts, click **Install** and confirm with your current Windows administrator account. Quota Desktop ships as a single EXE. Installing the optional task extracts a dedicated collector to a protected Program Files folder. The task runs on demand when monitoring is enabled. The collector exits with the client. No Windows password is stored.
 
-**Disable** returns to manual elevation. **Enable** resumes scheduled launches. **Remove** deletes the task and its installed collector while keeping your history. After a built-in update, the client offers to replace the collector if it changed. You can use **Update** later. Task changes and file replacement may require UAC. Updating preserves the enabled or disabled state.
+**Disable** returns to manual elevation. **Enable** resumes scheduled launches. **Remove** deletes the task and its installed collector while keeping your history. After a built-in update, the client offers to replace a changed collector only when application monitoring and the task are enabled. You can still disable or remove the task when monitoring is off. You can use **Update** later. Task changes and file replacement may require UAC. Updating preserves the enabled or disabled state.
 
-Enter one case-insensitive rule per line. Rules affect new samples for all profiles. Overlapping rules exclude a transfer only once.
+### Application traffic exclusions
 
-| Example | Excluded from the estimate |
-| --- | --- |
-| `outlook.exe` | All traffic from this executable |
-| `sync.exe@192.168.1.10` | Only sync.exe traffic to or from this host |
-| `*@192.168.1.0/24` | Any application communicating with this subnet |
+Open **Data Usage → Monitoring → Applications** and click **Add exclusion**. Browse for an EXE, choose a running process or type its filename. Matching ignores case and folder paths.
 
-IPv4 and IPv6 are supported. Exclusions leave adapter counters and Dualog billing unchanged. Files in `TrafficLogs\app-use-YYYY-MM-DD.jsonl` keep per-minute TCP and UDP totals for the active profile’s adapter for 31 UTC days. History includes executable names, volumes and adapter IDs. Packet contents and destination addresses are never written to these files. Processes with identical executable names are grouped. Protected or short-lived processes may appear as **Unknown**. Lost events make estimates incomplete.
+To exclude only some traffic, select **Only specified destinations** and click **Add destination**. Choose an IP address, a network with a prefix length, or a DNS name. IPv4 and IPv6 are supported. You can also enter several destinations manually, one per line. Click **Add**, then **Apply**.
+
+| Rule | Excluded | Still counted |
+| --- | --- | --- |
+| `outlook.exe` | All incoming and outgoing Outlook traffic | Other applications |
+| `outlook.exe@dualog.pc` | Only Outlook traffic to and from `dualog.pc` | Outlook traffic to other addresses and all other applications |
+| `*@dualog.pc` | All applications communicating with `dualog.pc` | Traffic to and from other addresses |
+| `sync.exe@192.168.1.10` | Only sync.exe traffic to and from this IP | All other traffic |
+| `*@192.168.1.0/24` | All applications communicating with this subnet | Traffic outside the subnet |
+
+Each row is a separate example. Rules apply together to new samples across all profiles. A single match is enough. If `outlook.exe` is already listed, adding `outlook.exe@dualog.pc` will not narrow it. Replace the broader rule to exclude only local mail traffic. Multiple matches exclude the same bytes only once.
+
+Quota Desktop saves DNS names and automatically refreshes their IP addresses using the monitored adapter’s DNS. The collector matches IP addresses, so other services sharing an IP also match. Until an address is known, traffic is counted normally.
+
+**Exclusions affect application statistics only.** The **Excluded** column shows the amount deducted. **Counted** and the chart show usage after exclusions. Adapter counters and Dualog billing remain unchanged.
+
+Files in `TrafficLogs\app-use-YYYY-MM-DD.jsonl` keep per-minute TCP and UDP totals for the active profile’s adapter for 31 UTC days. History includes executable names, volumes, adapter IDs and the verified account name and identifier. Packet contents and destination addresses are never written to these files. Processes with identical executable names are grouped. Protected or short-lived processes may appear as **Unknown**. Lost events make estimates incomplete.
 
 ## Updates and builds
 

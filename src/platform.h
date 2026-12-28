@@ -11,6 +11,15 @@ namespace quota {
 
 // All strings crossing this interface are UTF-8. An empty adapter id means
 // automatic routing. A non-empty id is the stable Windows interface GUID.
+struct Exclusion;
+class DestinationDns {
+    struct State;
+    std::shared_ptr<State> state;
+public:
+    // Returns the number of distinct names without a usable address.
+    size_t poll(std::vector<Exclusion>& rules, const std::string& adapter);
+    void reset() { state.reset(); }
+};
 struct Adapter {
     std::string id, name, ip, ssid;
     bool wifi = false, ethernet = false;

@@ -1,3 +1,17 @@
+## v1.1.21
+
+### What's new
+
+- Filter traffic by verified Dualog account, compare several days or select a range of UTC hours. The chart redraws correctly when resized and shows a scale on both sides.
+- Add exclusions by executable, running process, IP address, subnet or DNS name. The monitored adapter refreshes DNS addresses automatically.
+- The collector explains when it needs administrator permission. You can install the task, run once or cancel without changing your settings.
+
+### Что нового
+
+- В мониторинге можно выбрать аккаунт Dualog, сравнить несколько дней или указать диапазон часов UTC. График корректно меняет размер, шкала объёма видна с обеих сторон.
+- В мастере исключений можно выбрать EXE или запущенный процесс, указать IP-адрес, подсеть или DNS-имя. Адреса для имён обновляются автоматически через выбранный адаптер.
+- Перед запросом прав администратора программа объясняет, зачем они нужны сборщику. Можно установить задание, запустить сборщик разово или отменить действие без изменения настроек.
+
 ## v1.1.20.22
 
 > [v1.1.20.22](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.20.22)

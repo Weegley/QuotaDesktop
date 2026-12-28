@@ -235,7 +235,10 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         return out;
     }
 
-    const bool switched = key != in.key;
+    const bool switched = key != in.key ||
+                          (!verifiedKey.empty() && !in.accountKey.empty() && verifiedKey != in.accountKey);
+    if (switched || !in.accountKey.empty())
+        verifiedKey = in.accountKey;
     if (switched) {
         devices.reset();
         notifyReady = false;

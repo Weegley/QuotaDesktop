@@ -2,9 +2,12 @@
 #include "app_trace.h"
 #include "traffic_io.h"
 #include <array>
+#include <optional>
+#include <stop_token>
 namespace quota {
 struct Exclusion {
-    std::string app;
+    std::string app, host;
+    std::vector<std::string> resolved; // Runtime DNS answers for the monitored adapter only.
     std::array<unsigned char, 16> address{};
     int family = 0, bits = 0;
     bool matches(const std::string& name, const std::string& remote) const;
@@ -15,7 +18,19 @@ struct AppBytes {
     Id peakUtc = 0;
     uint64_t counted() const { return rx + tx - excluded; }
 };
+struct AppAccount {
+    std::string key, label;
+    auto operator<=>(const AppAccount&) const = default;
+};
+class AppTimeline {
+    std::map<Id, AppAccount> changes;
+
+public:
+    void select(Id utc, AppAccount account);
+    AppAccount at(Id start, Id span) const;
+};
 struct AppMinute {
+    AppAccount account;
     std::map<std::string, AppBytes> apps;
     uint64_t lost = 0, buffers = 0;
     Id utc = 0;
@@ -23,16 +38,29 @@ struct AppMinute {
     void add(const AppBatch&, const std::vector<Exclusion>&);
     TrafficRow encode(const std::string& adapter) const;
 };
-using AppMinutes = std::map<Id, AppMinute>;
-void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now);
-struct AppDay {
-    std::array<uint64_t, 24> hourly{};
-    std::array<bool, 24> known{};
+using AppMinutes = std::map<std::pair<Id, AppAccount>, AppMinute>;
+void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
+                    const AppTimeline& timeline = {});
+struct AppRange {
+    Id day = 0;              // UTC midnight
+    int days = 0;            // zero for hourly bars
+    int first = 0, end = 24; // UTC hours, exclusive end
+    int selected = -1;       // detail for a single hour while keeping the graph
+    int count() const { return days ? days : end - first; }
+};
+struct AppReport {
+    AppRange range;
+    std::map<std::string, std::string> accounts;
+    std::array<uint64_t, 31> bars{};
+    std::array<bool, 31> known{};
     std::map<std::string, AppBytes> totals;
     double adapterMB = 0, quotaMB = 0;
     bool incomplete = false, adapterKnown = false, quotaKnown = false;
 };
 std::string utcTime(Id utc);
-TrafficRow appComparison(const TrafficRow& sample);
-AppDay readApps(const std::filesystem::path& dir, Id day, int hour = -1);
+std::vector<std::pair<TrafficRow, AppAccount>> splitComparison(const TrafficRow& row, const AppAccount& account,
+                                                               const AppTimeline& timeline, Id utc);
+TrafficRow appComparison(const TrafficRow& sample, const AppAccount& account = {});
+AppReport readApps(const std::filesystem::path& dir, AppRange range, std::optional<std::string> filter = {},
+                   std::stop_token stop = {});
 } // namespace quota

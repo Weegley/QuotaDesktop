@@ -404,6 +404,34 @@ void Frame::selfTest() {
         loadProfile();
         position();
         {
+            struct ConsentHook final : wxModalDialogHook {
+                int answer = wxID_CANCEL;
+                wxString message;
+                bool cancelDefault = false;
+                int Enter(wxDialog* dialog) override {
+                    if (auto prompt = dynamic_cast<wxMessageDialog*>(dialog)) {
+                        message = prompt->GetMessage();
+                        cancelDefault = (prompt->GetMessageDialogStyle() & wxCANCEL_DEFAULT) != 0;
+                    }
+                    return answer;
+                }
+            } consent;
+            consent.Register();
+            check(collectorConsent(this, TaskMode::Install, true)==wxID_CANCEL);
+            check(consent.cancelDefault && consent.message.Contains("QuotaCollector.exe") && consent.message.Contains("Program Files"));
+            consent.answer = wxID_NO;
+            check(collectorConsent(this, TaskMode::Install, true)==wxID_NO);
+            consent.answer = wxID_YES;
+            check(collectorConsent(this, TaskMode::Install, true)==wxID_OK);
+            consent.answer = wxID_CANCEL;
+            for (auto action : {TaskMode::Update,TaskMode::Enable,TaskMode::Disable,TaskMode::Remove})
+                check(collectorConsent(this,action)==wxID_CANCEL && consent.cancelDefault);
+            consent.answer = wxID_OK;
+            check(!collectorResult(this,ERROR_CANCELLED) && consent.message.Contains(T("cancelled","отменён")));
+            check(!collectorResult(this,ERROR_ACCESS_DENIED));
+            check(collectorResult(this,ERROR_SUCCESS));
+        }
+        {
             struct MonitorHook final : wxModalDialogHook {
                 bool valid = false;
                 int Enter(wxDialog* dialog) override {

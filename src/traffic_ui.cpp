@@ -177,12 +177,16 @@ void Frame::finishTraffic() {
 void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
     const bool logging = prefs.trafficLog && !stop;
     const bool alerts = prefs.notifyDevices && !stop;
-    if (demo || (!monitoring && !logging && !alerts))
+    if (demo)
         return;
     try {
+        const auto key = trafficAccountKey();
+        appAccount = !key.empty() && state.trusted && state.authenticated && !state.loggedOut
+                         ? AppAccount{key, verifiedAccount} : AppAccount{};
+        if (!monitoring && !logging && !alerts)
+            return;
         const bool starting = !monitoring;
         monitoring = logging || alerts;
-        const auto key = trafficAccountKey();
         static const Whitelist empty;
         const auto list = prefs.whitelists.find(key);
         const bool verified = result && state.trusted && state.authenticated && state.reachable && !key.empty();
@@ -223,6 +227,10 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 (result->physicalAdapter != trafficAdapter && !(restartSample && trafficAdapter.empty())))
                 trafficInterrupted = true;
             trafficAdapter = result->physicalAdapter;
+        }
+        if (appsEnabled()) {
+            const bool sameAdapter = appAdapter.empty() || appAdapter == monitorAdapter();
+            appTimeline.select(std::time(nullptr), sameAdapter && own() && state.connected ? appAccount : AppAccount{});
         }
         // Profile changes must be visible even before authentication. The whitelist
         // itself is always looked up by the separate verified account key above.
@@ -277,8 +285,11 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
             if (!trafficWriter)
                 trafficWriter = std::make_unique<TrafficWriter>(trafficLogDirectory());
             for (auto& row : output.rows) {
-                if (prefs.appLog && logging)
-                    compareApps(row);
+                if (prefs.appLog && logging && row[1] == "Sample") {
+                    const auto scope = key.empty() ? AppAccount{} : AppAccount{key, verifiedAccount};
+                    for (const auto& [part, owner] : splitComparison(row, scope, appTimeline, input.utc))
+                        compareApps(part, owner);
+                }
                 trafficWriter->enqueue(std::move(row));
             }
         }
