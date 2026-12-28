@@ -186,6 +186,8 @@ void Frame::prefsDialog(int page) {
     next.hideUpdateDialog = prefs.hideUpdateDialog;
     next.profiles = prefs.profiles;
     next.active = prefs.active;
+    if (!next.trafficLog)
+        next.appLog = false;
     prefs = std::move(next);
     lastTip.clear();
     if (rebuild) {
@@ -222,6 +224,7 @@ void Frame::removeData(bool all) {
         if (!demo)
             try {
                 trafficUpdate(nullptr, true);
+                monitorApps(true);
                 trafficWriter.reset();
                 clearTrafficLogs(trafficLogDirectory());
                 clearLogs(logPath());
@@ -244,6 +247,7 @@ void Frame::removeData(bool all) {
     clean.active = prefs.active;
     clean.profiles = prefs.profiles;
     for (auto& f : clean.profiles) {
+        f.autoMeter = false;
         f.keepWifi = false;
         f.disableKeepAlive = false;
         f.automation = {};

@@ -129,7 +129,7 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     record(0, T("Application started", "Приложение запущено"));
     if (!demo && prefs.startup && !setStartup(true))
         record(2, T("Startup registration failed", "Ошибка автозапуска"));
-    Bind(wxEVT_TIMER, [this](auto&) { poll(); });
+    Bind(wxEVT_TIMER, [this](auto&) { monitorTick(); poll(); });
     Bind(wxEVT_DPI_CHANGED, [this](wxDPIChangedEvent& e) {
         e.Skip();
         // Let wxWidgets rescale native fonts and child windows first.
@@ -179,6 +179,7 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
+    monitorApps(true);
     finishTraffic();
     flushDebug();
     if (helpButton)
@@ -399,6 +400,28 @@ void Frame::selfTest() {
         build();
         loadProfile();
         position();
+        {
+            struct MonitorHook final : wxModalDialogHook {
+                bool valid = false;
+                int Enter(wxDialog* dialog) override {
+                    auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                    if (!tabs || tabs->GetPageCount() != 3)
+                        return wxID_CANCEL;
+                    int checks = 0;
+                    for (int i : {1, 2}) {
+                        tabs->SetSelection(i);
+                        for (auto control : tabs->GetPage(i)->GetChildren())
+                            if (auto box = wxDynamicCast(control, wxCheckBox); box && !box->GetValue())
+                                ++checks;
+                    }
+                    valid = checks == 2;
+                    return wxID_CANCEL;
+                }
+            } monitor;
+            monitor.Register();
+            monitorDialog();
+            check(monitor.valid);
+        }
         {
             struct EditorHook final : wxModalDialogHook {
                 int step = 0;
@@ -828,6 +851,10 @@ public:
         std::vector<std::wstring> args;
         for (int i = 0; i < argc; i++)
             args.emplace_back(argv[i]);
+        if (argc == 3 && args[1] == L"--app-trace-helper") {
+            code = runAppTraceHelper(args[2]);
+            return true;
+        }
         if ((code = RunUpdateMode(args)))
             return true;
         // Explicit diagnostics only. Do not open a profile or start the installer.

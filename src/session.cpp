@@ -203,6 +203,9 @@ void Frame::bindProfileFields() {
         w->Enable();
 }
 void Frame::loadProfile(bool manual) {
+    nextMeter = nextApps = {};
+    meterStatus.clear();
+    meterError = 0;
     checkingProfile = -1;
     startupCheck = false;
     manualProfile = manual;
@@ -616,7 +619,9 @@ void Frame::apply(Result result) {
     if (notice == Session::Notice::Connected || notice == Session::Notice::Restored)
         notify(notice == Session::Notice::Restored ? 2 : 0, T("Connected", "Подключено"));
     else if (notice == Session::Notice::Lost)
-        notify(1, T("Connection lost", "Связь потеряна"));
+        notify(1, !s.ownerKnown && s.error && !s.loggedOut
+                      ? T("Could not verify the session with Dualog", "Не удалось проверить сессию в Dualog")
+                      : T("Connection lost", "Связь потеряна"));
     else if (notice == Session::Notice::Pending)
         debugLog->add("connection notification deferred until next check");
     if (!s.lastRenew.empty() && s.lastRenew != old.lastRenew)
@@ -638,6 +643,8 @@ void Frame::apply(Result result) {
         record(s.error ? 3 : 0, W(s.message));
     if (!result.reason.empty() && s.message != old.message)
         record(2, W(result.reason));
+    if (result.resumed || result.physicalAdapter != trafficAdapter || (!old.connected && s.connected))
+        nextMeter = nextApps = {};
     state = std::move(s);
     if (a != Action::Probe)
         trafficUpdate(&result);

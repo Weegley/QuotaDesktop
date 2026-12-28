@@ -1,0 +1,120 @@
+#include "metered.h"
+#include <windows.h>
+#include <wcmapi.h>
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace quota;
+
+void check(bool passed, const char* message) {
+    if (!passed)
+        throw std::runtime_error(message);
+}
+
+const MeteredState original{"adapter", "network", "profile", WCM_CONNECTION_COST_UNRESTRICTED,
+                            WCM_CONNECTION_COST_SOURCE_DEFAULT};
+const MeteredState fixed{"adapter", "network", "profile", WCM_CONNECTION_COST_FIXED,
+                         WCM_CONNECTION_COST_SOURCE_USER};
+
+struct Fixture {
+    MeteredState live = original;
+    DWORD readError = 0, writeError = 0;
+    int reads = 0, writes = 0;
+    bool ignoreWrite = false, switchNetwork = false;
+
+    DWORD run(bool enable, const MeteredState& saved = original) {
+        return metered_detail::update(
+            saved, enable,
+            [&](const std::string& adapter, MeteredState& current) {
+                check(adapter == saved.adapter, "wrong adapter queried");
+                ++reads;
+                current = live;
+                return readError;
+            },
+            [&](const MeteredState& target) {
+                check(sameMeteredNetwork(live, target), "wrong network changed");
+                ++writes;
+                if (!writeError && !ignoreWrite)
+                    live = target;
+                if (switchNetwork)
+                    live.network = "other";
+                return writeError;
+            });
+    }
+};
+
+void tests() {
+    MeteredState blank;
+    check(!sameMeteredNetwork(blank, blank) && !isMetered(blank), "unknown state");
+    auto invalid = original;
+    check(queryMetered("", invalid) == ERROR_INVALID_PARAMETER && invalid == blank, "no default adapter");
+    check(queryMetered("{00000000-0000-0000-0000-000000000000}", invalid) == ERROR_INVALID_PARAMETER,
+          "no global interface");
+
+    Fixture f;
+    check(!f.run(true) && f.live == fixed && f.reads == 2 && f.writes == 1, "enable and verify");
+    check(!f.run(true) && f.writes == 1, "do not rewrite metered networks");
+    f.live = original;
+    check(!f.run(true) && f.writes == 2 && f.live == fixed, "reapply after Windows reset");
+    check(!f.run(false) && f.live == original && f.writes == 3, "restore original default");
+    check(!f.run(false) && f.writes == 3, "idempotent restore");
+
+    f = {};
+    f.live.source = WCM_CONNECTION_COST_SOURCE_USER;
+    f.ignoreWrite = true;
+    check(f.run(false) == ERROR_RETRY && f.writes == 1, "source not restored");
+    f.ignoreWrite = false;
+    check(!f.run(false) && f.live == original && f.writes == 2, "restore source without cost change");
+
+    auto variable = fixed;
+    variable.cost = WCM_CONNECTION_COST_VARIABLE;
+    f = {};
+    f.live = variable;
+    check(!f.run(true, variable) && !f.run(false, variable) && !f.writes, "preserve variable cost");
+    f.live = original;
+    check(!f.run(true, variable) && f.live == variable, "reapply original variable cost");
+    f.live = fixed;
+    check(!f.run(false, variable) && f.live == variable, "restore exact metered cost");
+    f.live.cost |= WCM_CONNECTION_COST_ROAMING;
+    check(isMetered(f.live) && f.run(false) == ERROR_ACCESS_DENIED && f.writes == 2, "read-only cost flags");
+
+    for (auto member : {&MeteredState::adapter, &MeteredState::network, &MeteredState::profile}) {
+        f = {};
+        f.live.*member = "other";
+        check(f.run(true) == ERROR_NETWORK_UNREACHABLE && f.run(false) == ERROR_NETWORK_UNREACHABLE && !f.writes,
+              "do not touch different network");
+    }
+    for (auto source : {WCM_CONNECTION_COST_SOURCE_GP, WCM_CONNECTION_COST_SOURCE_OPERATOR}) {
+        f = {};
+        f.live.source = source;
+        check(f.run(true) == ERROR_ACCESS_DENIED && !f.writes, "respect managed networks");
+    }
+    f = {};
+    auto bad = original;
+    bad.cost = WCM_CONNECTION_COST_UNKNOWN;
+    check(f.run(true, bad) == ERROR_ACCESS_DENIED && !f.writes, "reject unknown original cost");
+    f.readError = ERROR_NOT_CONNECTED;
+    check(f.run(true) == ERROR_NOT_CONNECTED && !f.writes, "disconnected");
+    f = {};
+    f.writeError = ERROR_ACCESS_DENIED;
+    check(f.run(true) == ERROR_ACCESS_DENIED && f.writes == 1 && f.reads == 1, "propagate denied write");
+    f = {};
+    f.ignoreWrite = true;
+    check(f.run(true) == ERROR_RETRY && f.reads == 2, "verify effective cost");
+    f = {};
+    f.switchNetwork = true;
+    check(f.run(true) == ERROR_NETWORK_UNREACHABLE && f.writes == 1, "profile changed on readback");
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--query") {
+        quota::MeteredState current;
+        const auto error = quota::queryMetered(argv[2], current);
+        std::cout << "Status " << error << ", cost " << current.cost << ", source " << current.source << '\n';
+        return error ? 1 : 0;
+    }
+    tests();
+    return 0;
+}

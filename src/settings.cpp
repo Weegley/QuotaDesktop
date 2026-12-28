@@ -15,16 +15,17 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Automation, autoLogin, autoConne
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(SessionSettings, afterServer, afterReset, protectWallet, reserveMB,
                                                 renewBefore, pollSeconds)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginDraft, active, server, username, protectedPassword)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MeteredState, adapter, network, profile, cost, source)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flags, warning, name, server, username,
                                                 encrypted, trusted, network, adapter, ssid, remember, keepWifi,
-                                                loggedOut, disableKeepAlive)
+                                                loggedOut, disableKeepAlive, meterOriginal, autoMeter, meterNotify, meterRestored)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
                                                 thresholds, colors, hideUpdateDialog, availableVersion,
                                                 resumeVersion, resumeTab, resumeSettings, trafficLog, notifyDevices,
-                                                whitelists)
+                                                whitelists, appLog, appRules)
 
 fs::path configPath() {
 #ifdef QUOTA_GUI_UPGRADE_TEST
@@ -116,6 +117,8 @@ Preferences loadSettings(const fs::path& path) {
             f.username.clear();
             f.encrypted.clear();
         }
+        if (f.meterOriginal.adapter.empty() || f.meterOriginal.network.empty())
+            f.autoMeter = false;
         if (f.adapter.empty() || f.ssid.empty())
             f.keepWifi = false;
     }
@@ -183,6 +186,9 @@ Profile copyProfile(const Profile& source, std::string name) {
     Profile copy = source;
     copy.name = std::move(name);
     copy.draft = {};
+    copy.autoMeter = false;
+    copy.meterOriginal = {};
+    copy.meterRestored = 0;
     if (!copy.remember)
         copy.encrypted.clear();
     // Never transfer a session or authorize an unverified target network.
@@ -237,6 +243,18 @@ void settingsTests() {
         << R"({"toTray":true,"compact":true,"mini":{"x":-910,"y":20,"w":420,"h":250},"full":{"x":0,"y":10,"w":600,"h":500}})";
     auto migrated = loadSettings(file);
     check(migrated.center.valid && migrated.center.x == -700 && migrated.center.y == 145);
+    check(!migrated.appLog && !migrated.current().autoMeter);
+    auto watch = migrated;
+    watch.appLog = watch.trafficLog = watch.current().autoMeter = true;
+    watch.appRules = "outlook.exe@192.0.2.1";
+    watch.current().meterOriginal = {"guid","network","profile",1,2};
+    watch.current().meterRestored = 77;
+    saveSettings(watch,file);
+    auto loadedWatch = loadSettings(file);
+    check(loadedWatch.appLog && loadedWatch.appRules == watch.appRules && loadedWatch.current().autoMeter &&
+          loadedWatch.current().meterOriginal == watch.current().meterOriginal && loadedWatch.current().meterRestored == 77);
+    auto cloned = copyProfile(loadedWatch.current(),"copy");
+    check(!cloned.autoMeter && cloned.meterOriginal.adapter.empty() && !cloned.meterRestored);
     check(!migrated.trafficLog && !migrated.notifyDevices && migrated.whitelists.empty());
     std::ofstream(file) << R"({"whitelists":{"a":{"192.0.2.1":"Мостик","192.0.2.1/24":"bad",
         "2001:0db8::1":"","2001:db8::1":""},"b":{"192.0.2.1":"Captain's laptop"}}})";

@@ -276,8 +276,11 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
         if (!output.rows.empty()) {
             if (!trafficWriter)
                 trafficWriter = std::make_unique<TrafficWriter>(trafficLogDirectory());
-            for (auto& row : output.rows)
+            for (auto& row : output.rows) {
+                if (prefs.appLog && logging)
+                    compareApps(row);
                 trafficWriter->enqueue(std::move(row));
+            }
         }
         if (trafficWriter && trafficWriter->takeError())
             trafficError();

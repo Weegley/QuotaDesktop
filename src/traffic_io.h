@@ -12,9 +12,10 @@ namespace quota {
 // The source address and optional GUID must refer to the same server connection.
 TrafficCounters sampleTraffic(const std::string& localIp, const std::string& adapter);
 
+inline constexpr std::string_view appHeader = "{\"format\":\"QuotaDesktop.Apps.1\"}\n";
 class TrafficWriter {
 public:
-    explicit TrafficWriter(std::filesystem::path directory);
+    explicit TrafficWriter(std::filesystem::path directory, bool applications = false);
     ~TrafficWriter();
     void enqueue(TrafficRow row);
     // Drain the queue and persist a continuation only after all CSV writes succeeded.
@@ -29,6 +30,7 @@ private:
     bool append(const std::filesystem::path& file, const std::string& line);
     void run();
     std::filesystem::path directory;
+    bool applications;
     std::mutex mutex;
     std::condition_variable wake;
     std::deque<TrafficRow> pending;

@@ -177,6 +177,7 @@ void Frame::build() {
                  46);
     r = row(z);
     readStats = button(p, r, T("Refresh", "Обновить"), [this] { run(Action::Usage); });
+    button(p, r, T("Monitoring", "Мониторинг"), [this] { monitorDialog(); });
     dailyNote = label(p, r, " ", false, 1);
     button(p, r, T("Export CSV", "Экспорт CSV"), [this] { writeFile(true); });
     page(T("More", "Ещё"));
@@ -203,6 +204,10 @@ void Frame::build() {
         p, r, T("Delete", "Удалить"),
         [this] {
             if (!ready() || !ask(T("Delete profile ", "Удалить профиль ") + W(profile().name) + "?") || !ready())
+                return;
+            if (!profile().meterOriginal.adapter.empty() &&
+                !ask(T("Delete the saved original network cost too? Windows settings will stay as they are.",
+                       "Удалить и сохранённый исходный режим сети? Настройка Windows останется без изменений.")))
                 return;
             prefs.profiles.erase(prefs.profiles.begin() + prefs.active);
             if (prefs.profiles.empty())

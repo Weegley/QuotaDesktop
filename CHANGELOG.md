@@ -1,3 +1,17 @@
+## v1.0.19
+
+### What's new
+
+- Open **Data Usage → Monitoring** for an hourly chart, per-app traffic estimates, minute peaks and exclusions by executable, IP or subnet. Compare this PC with the shared Dualog quota.
+- Profiles can automatically restore a Windows metered connection and save its original setting. Both new features are off by default.
+- Notifications distinguish failed Dualog session checks from confirmed disconnections.
+
+### Что нового
+
+- В разделе **Расход → Мониторинг** появились почасовой график, оценка расхода по приложениям, минутные пики и исключения по имени программы, IP или подсети. Расход ПК можно сравнить со списаниями Dualog.
+- Для сетевого профиля можно включить автоматическое восстановление лимитного подключения Windows и вернуть исходный режим. Обе новые функции по умолчанию выключены.
+- Уведомления различают сбой проверки сессии Dualog и подтверждённое отключение.
+
 ## v1.0.18.20
 
 > [v1.0.18.20](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.18.20)

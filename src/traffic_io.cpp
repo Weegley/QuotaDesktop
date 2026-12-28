@@ -107,7 +107,7 @@ struct LogFile {
     LogFile(const LogFile&) = delete;
     LogFile& operator=(const LogFile&) = delete;
 
-    bool owned(bool allowEmpty) const {
+    bool owned(bool allowEmpty, std::string_view signature = header) const {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(handle, &info))
             throw std::runtime_error("Cannot inspect traffic log");
@@ -118,17 +118,17 @@ struct LogFile {
             return allowEmpty;
         char buffer[header.size()];
         DWORD count = 0;
-        if (!ReadFile(handle, buffer, sizeof(buffer), &count, nullptr))
+        if (!ReadFile(handle, buffer, DWORD(signature.size()), &count, nullptr))
             throw std::system_error(int(GetLastError()), std::system_category(), "Read traffic log header");
-        return std::string_view(buffer, count) == header;
+        return std::string_view(buffer, count) == signature;
     }
 
-    void append(std::string line) const {
+    void append(std::string line, std::string_view signature) const {
         LARGE_INTEGER end{};
-        if (!owned(true) || !SetFilePointerEx(handle, {}, &end, FILE_END))
+        if (!owned(true, signature) || !SetFilePointerEx(handle, {}, &end, FILE_END))
             throw std::runtime_error("Unexpected traffic log");
         if (!end.QuadPart)
-            line.insert(0, header);
+            line.insert(0, signature);
         DWORD count = 0;
         const bool ok = WriteFile(handle, line.data(), DWORD(line.size()), &count, nullptr);
         if (!ok || count != line.size()) {
@@ -146,7 +146,8 @@ void cleanup(const fs::path& directory, std::optional<sys_days> keepFrom) {
     std::exception_ptr failure;
     for (const auto& item : fs::directory_iterator(directory)) {
         const auto name = item.path().filename().wstring();
-        if (name.size() != 22 || !name.starts_with(L"traffic-") || !name.ends_with(L".csv"))
+        const bool apps = name.size() == 24 && name.starts_with(L"app-use-") && name.ends_with(L".jsonl");
+        if (!apps && (name.size() != 22 || !name.starts_with(L"traffic-") || !name.ends_with(L".csv")))
             continue;
         auto day = parseDay(std::wstring_view(name).substr(8, 10));
         if (!day || (keepFrom && *day >= *keepFrom))
@@ -157,7 +158,7 @@ void cleanup(const fs::path& directory, std::optional<sys_days> keepFrom) {
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
                 continue;
             LogFile file(item.path(), false);
-            if (!file.owned(false))
+            if (!file.owned(false, apps ? appHeader : header))
                 continue;
             FILE_DISPOSITION_INFO disposition{TRUE};
             if (!SetFileInformationByHandle(file.handle, FileDispositionInfo, &disposition, sizeof(disposition)))
@@ -324,7 +325,7 @@ void clearTrafficLogs(const fs::path& directory) {
     }
 }
 
-TrafficWriter::TrafficWriter(fs::path path) : directory(std::move(path)) {
+TrafficWriter::TrafficWriter(fs::path path, bool apps) : directory(std::move(path)), applications(apps) {
     try {
         worker = std::thread(&TrafficWriter::run, this);
     } catch (...) {
@@ -421,8 +422,9 @@ void TrafficWriter::enqueue(TrafficRow row) {
             fail("worker_unavailable");
             return;
         }
-        if (row.size() != columns || pending.size() >= 64) {
-            fail(row.size() != columns ? "invalid_row" : "queue_full");
+        const bool invalid = applications ? row.size() != 2 || row[1].find_first_of("\r\n") != std::string::npos : row.size() != columns;
+        if (invalid || pending.size() >= 64) {
+            fail(invalid ? "invalid_row" : "queue_full");
             return;
         }
         pending.push_back(std::move(row));
@@ -438,7 +440,7 @@ bool TrafficWriter::append(const fs::path& file, const std::string& line) {
     for (;;) {
         requireDirectory(directory);
         try {
-            LogFile(file, true).append(line);
+            LogFile(file, true).append(line, applications ? appHeader : header);
             return true;
         } catch (const std::system_error& e) {
             if (e.code().category() != std::system_category() ||
@@ -480,14 +482,14 @@ void TrafficWriter::run() {
                 throw std::runtime_error("Invalid traffic timestamp");
             failure = "csv_write_failed";
             fs::create_directories(directory);
-            const auto file = directory / (L"traffic-" + date + L".csv");
-            if (!append(file, csv(row))) {
+            const auto file = directory / (applications ? L"app-use-" + date + L".jsonl" : L"traffic-" + date + L".csv");
+            if (!append(file, applications ? row[1] + "\n" : csv(row))) {
                 blocked = false;
                 fail("csv_locked_at_shutdown");
                 continue;
             }
             blocked = false;
-            if (row[1] == "Sample")
+            if (!applications && row[1] == "Sample")
                 lastSampleFile = file;
             if (day != lastCleanup) {
                 lastCleanup = day;

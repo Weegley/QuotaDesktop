@@ -424,6 +424,8 @@ void Frame::profileDialog(ProfileAction action) {
         const bool identity = addressText != fresh.server || loginChanged;
         const auto selectedSsid = names.at(wifi->GetSelection());
         const bool rebind = selected != fresh.adapter || selectedSsid != fresh.ssid;
+        if (rebind)
+            fresh.autoMeter = false;
         const bool newPassword = !password->IsEmpty();
         if (loginChanged && !fresh.encrypted.empty() && !newPassword && saveCredentials->GetValue()) {
             if (!ask(T("The old password cannot be reused with a different login. Clear it?",

@@ -536,6 +536,8 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
         restore();
         return 0;
     }
+    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
+        nextMeter = nextApps = {};
     if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
         session->wake = true;
         forgetComputerNames();

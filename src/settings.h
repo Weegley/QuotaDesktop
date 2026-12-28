@@ -1,6 +1,7 @@
 #pragma once
 #include "core.h"
 #include "traffic.h"
+#include "metered.h"
 #include <array>
 #include <filesystem>
 #include <map>
@@ -13,6 +14,9 @@ struct LoginDraft {
     std::string server, username, protectedPassword;
 };
 struct Profile {
+    MeteredState meterOriginal;
+    bool autoMeter = false, meterNotify = true;
+    Id meterRestored = 0;
     LoginDraft draft;
     Automation automation;
     SessionSettings flags;
@@ -40,7 +44,8 @@ struct Preferences {
     bool compact = false, pin = false, startup = false, startHidden = false, minimizeToTray = true,
          closeToTray = false, logFile = false, notify = true;
     int notifications = 0x3f7;
-    bool trafficLog = false, notifyDevices = false;
+    bool trafficLog = false, notifyDevices = false, appLog = false;
+    std::string appRules;
     std::map<std::string, Whitelist> whitelists;
     std::int64_t checked = 0;
     WindowCenter center;

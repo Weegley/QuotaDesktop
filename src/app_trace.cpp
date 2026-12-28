@@ -1,0 +1,622 @@
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <evntrace.h>
+#include <evntcons.h>
+#include <iphlpapi.h>
+#include <objbase.h>
+#include <shellapi.h>
+
+#include "app_trace.h"
+#include <algorithm>
+#include <atomic>
+#include <compare>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <utility>
+
+namespace quota {
+namespace app_trace_detail {
+namespace {
+constexpr Address mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255};
+
+Address address(const void* data, bool v6) {
+    Address result = v6 ? Address{} : mapped;
+    std::memcpy(result.data() + (v6 ? 0 : 12), data, v6 ? 16 : 4);
+    return result;
+}
+} // namespace
+
+std::int64_t eventMinute(std::uint64_t fileTime) {
+    constexpr std::uint64_t epoch = 116444736000000000ULL;
+    constexpr std::uint64_t ticksPerMinute = 60 * 10000000ULL;
+    return fileTime < epoch ? 0 : std::int64_t((fileTime - epoch) / ticksPerMinute) * 60;
+}
+
+Result decode(unsigned id, unsigned version, std::span<const std::uint8_t> data, Packet& out) {
+    // The v0 manifest puts PID, size, daddr, saddr before ports, sequence and
+    // connection fields. EventHeader.ProcessId may be a kernel worker instead.
+    bool v6 = false;
+    switch (id) {
+    case 10:
+    case 11:
+    case 42:
+    case 43:
+        break;
+    case 26:
+    case 27:
+    case 58:
+    case 59:
+        v6 = true;
+        break;
+    default:
+        return Result::Ignored; // Exclude connection management and TCP retransmits.
+    }
+    if (version != 0 || data.size() < (v6 ? 40u : 16u))
+        return Result::Invalid;
+    std::memcpy(&out.pid, data.data(), 4);
+    std::memcpy(&out.bytes, data.data() + 4, 4);
+    out.destination = address(data.data() + 8, v6);
+    out.source = address(data.data() + (v6 ? 24 : 12), v6);
+    out.received = (id & 1) != 0;
+    return out.bytes ? Result::Data : Result::Ignored;
+}
+
+bool selectEndpoints(Packet& packet, std::span<const Address> selected, std::span<const Address> other) {
+    auto contains = [](auto range, const Address& ip) {
+        return std::find(range.begin(), range.end(), ip) != range.end();
+    };
+    // TCP receives can use socket order, UDP receives packet order. Normalize
+    // to local, remote. Reject host-local traffic and ambiguous interface matches.
+    bool source = contains(selected, packet.source), dest = contains(selected, packet.destination);
+    if (source == dest || (dest && !packet.received) || contains(other, packet.source) ||
+        contains(other, packet.destination))
+        return false;
+    if (dest)
+        std::swap(packet.source, packet.destination);
+    return true;
+}
+} // namespace app_trace_detail
+
+namespace {
+using namespace app_trace_detail;
+constexpr GUID networkProvider{0x7dd42a49, 0x5329, 0x4832, {0x8d, 0xfd, 0x43, 0xd9, 0x79, 0x15, 0x3a, 0x88}};
+constexpr std::size_t maxFlows = 4096;
+
+struct Handle {
+    HANDLE value = nullptr;
+    explicit Handle(HANDLE h = nullptr) : value(h) {}
+    Handle(const Handle&) = delete;
+    Handle& operator=(const Handle&) = delete;
+    ~Handle() { reset(); }
+    explicit operator bool() const { return value && value != INVALID_HANDLE_VALUE; }
+    void reset(HANDLE h = nullptr) {
+        if (*this)
+            CloseHandle(value);
+        value = h;
+    }
+};
+
+std::wstring guidText(const GUID& id) {
+    wchar_t text[39]{};
+    StringFromGUID2(id, text, 39);
+    return text;
+}
+
+bool validGuid(std::wstring_view text, GUID& id) {
+    return text.size() == 38 && text.front() == L'{' && text.back() == L'}' &&
+           SUCCEEDED(CLSIDFromString(std::wstring(text).c_str(), &id)) && guidText(id) == text;
+}
+
+std::wstring pipeName(std::wstring_view token) {
+    return LR"(\\.\pipe\QuotaDesktop.AppTrace.)" + std::wstring(token);
+}
+
+std::wstring imagePath(HANDLE process) {
+    std::wstring path(32768, L'\0');
+    DWORD size = DWORD(path.size());
+    if (!QueryFullProcessImageNameW(process, 0, path.data(), &size))
+        return {};
+    path.resize(size);
+    return path;
+}
+
+struct Process {
+    std::uint64_t created = 0;
+    std::string name;
+};
+
+Process lookup(DWORD pid) {
+    if (pid == 4)
+        return {0, "System"};
+    Handle process(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid));
+    FILETIME created{}, exit{}, kernel{}, user{};
+    if (!process || !GetProcessTimes(process.value, &created, &exit, &kernel, &user))
+        return {};
+    auto path = imagePath(process.value);
+    auto start = path.find_last_of(L'\\');
+    if (start == std::wstring::npos)
+        return {};
+    auto name = path.substr(start + 1);
+    char utf8[1024];
+    int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), int(name.size()), utf8,
+                                   sizeof(utf8), nullptr, nullptr);
+    return {(std::uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime, std::string(utf8, size)};
+}
+
+std::string ipText(const Address& ip) {
+    char text[INET6_ADDRSTRLEN]{};
+    bool v4 = std::equal(mapped.begin(), mapped.begin() + 12, ip.begin());
+    InetNtopA(v4 ? AF_INET : AF_INET6, ip.data() + (v4 ? 12 : 0), text, sizeof(text));
+    return text;
+}
+
+// One message per aggregated flow, with a variable-length UTF-8 basename.
+// A header alone with no bytes signals readiness or reports loss.
+struct Message {
+    std::uint64_t received{}, sent{}, lost{}, lostBuffers{};
+    Address local{}, remote{};
+    std::int64_t minuteUtc{};
+    std::uint8_t waiting{};
+    char app[1024]{};
+};
+constexpr DWORD headerSize = offsetof(Message, app);
+
+struct Key {
+    DWORD pid;
+    Address local, remote;
+    std::int64_t minuteUtc;
+    auto operator<=>(const Key&) const = default;
+};
+struct Counter {
+    std::uint64_t received{}, sent{}, events{}, first{};
+};
+
+struct Consumer {
+    std::mutex mutex;
+    std::vector<Address> selected, other;
+    std::map<Key, Counter> counts;
+    std::uint64_t dropped = 0;
+
+    // Only the controller reads online. Leave the last active addresses intact
+    // until ProcessTrace has drained its final buffers after disconnection.
+    bool online = false;
+    DWORD refresh(const GUID& id) {
+        online = false;
+        MIB_IF_ROW2 iface{};
+        auto error = ConvertInterfaceGuidToLuid(&id, &iface.InterfaceLuid);
+        if (!error)
+            error = GetIfEntry2(&iface);
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_NOT_FOUND)
+            return ERROR_SUCCESS;
+        if (error)
+            return error;
+        if (iface.InterfaceGuid != id || iface.OperStatus != IfOperStatusUp)
+            return ERROR_SUCCESS;
+        PMIB_UNICASTIPADDRESS_TABLE table = nullptr;
+        if ((error = GetUnicastIpAddressTable(AF_UNSPEC, &table)) != NO_ERROR)
+            return error;
+        std::unique_ptr<MIB_UNICASTIPADDRESS_TABLE, decltype(&FreeMibTable)> guard(table, FreeMibTable);
+        std::vector<Address> current, rest;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            auto& row = table->Table[i];
+            auto& list = row.InterfaceLuid.Value == iface.InterfaceLuid.Value ? current : rest;
+            if (row.Address.si_family == AF_INET)
+                list.push_back(address(&row.Address.Ipv4.sin_addr, false));
+            else if (row.Address.si_family == AF_INET6)
+                list.push_back(address(&row.Address.Ipv6.sin6_addr, true));
+        }
+        std::lock_guard lock(mutex);
+        if (current.empty())
+            return ERROR_SUCCESS;
+        online = true;
+        selected.swap(current);
+        other.swap(rest);
+        return ERROR_SUCCESS;
+    }
+
+    static void WINAPI event(EVENT_RECORD* record) noexcept {
+        auto& header = record->EventHeader;
+        if (header.ProviderId != networkProvider)
+            return;
+        auto& self = *static_cast<Consumer*>(record->UserContext);
+        auto& desc = header.EventDescriptor;
+        Packet packet;
+        auto result = decode(desc.Id, desc.Version,
+                             {static_cast<const BYTE*>(record->UserData), record->UserDataLength}, packet);
+        if (result == Result::Ignored)
+            return;
+        std::lock_guard lock(self.mutex);
+        if (result == Result::Invalid) {
+            ++self.dropped;
+            return;
+        }
+        if (!selectEndpoints(packet, self.selected, self.other))
+            return;
+        try {
+            auto time = std::uint64_t(header.TimeStamp.QuadPart);
+            Key key{packet.pid, packet.source, packet.destination, eventMinute(time)};
+            if (self.counts.size() >= maxFlows && !self.counts.contains(key)) {
+                ++self.dropped;
+                return;
+            }
+            auto& total = self.counts[key];
+            (packet.received ? total.received : total.sent) += packet.bytes;
+
+            if (!total.events++ || total.first > time)
+                total.first = time;
+        } catch (...) {
+            ++self.dropped;
+        }
+    }
+};
+
+struct Reporter {
+    HANDLE pipe;
+    ULONG previousLost = 0, previousBuffers = 0;
+    std::uint64_t lost = 0, buffers = 0;
+
+    bool send(Message& message, DWORD length, std::uint64_t events) {
+        message.lost = lost;
+        message.lostBuffers = buffers;
+        DWORD written = 0;
+        if (!WriteFile(pipe, &message, headerSize + length, &written, nullptr))
+            return false;
+        // PIPE_NOWAIT message writes are atomic. If the UI is busy and the
+        // pipe is full, carry the loss forward without stalling ProcessTrace.
+        if (!written) {
+            lost += events;
+            return true;
+        }
+        lost = buffers = 0;
+        return written == headerSize + length;
+    }
+
+    bool flush(Consumer& data, const EVENT_TRACE_PROPERTIES& stats) {
+        lost += ULONG(stats.EventsLost - previousLost);
+        buffers += ULONG(stats.RealTimeBuffersLost - previousBuffers);
+        previousLost = stats.EventsLost;
+        previousBuffers = stats.RealTimeBuffersLost;
+        std::map<Key, Counter> snapshot;
+        {
+            std::lock_guard lock(data.mutex);
+            snapshot.swap(data.counts);
+            lost += std::exchange(data.dropped, 0);
+        }
+        DWORD lastPid = 0;
+        Process process;
+        for (const auto& [key, total] : snapshot) {
+            if (key.pid != lastPid) {
+                process = lookup(key.pid);
+                lastPid = key.pid;
+            }
+            Message message{total.received, total.sent, 0, 0, key.local, key.remote, key.minuteUtc};
+            // A reused PID must never charge an earlier event to the new image.
+            DWORD length = process.created <= total.first ? DWORD(process.name.size()) : 0;
+            std::memcpy(message.app, process.name.data(), length);
+            if (!send(message, length, total.events))
+                return false;
+        }
+        Message status;
+        return (!snapshot.empty() && !lost && !buffers) || send(status, 0, 0);
+    }
+};
+
+struct Trace {
+    struct Properties {
+        EVENT_TRACE_PROPERTIES info{};
+        wchar_t names[1024]{};
+    } props;
+    TRACEHANDLE session = 0, reader = INVALID_PROCESSTRACE_HANDLE;
+    EVENT_TRACE_LOGFILEW source{};
+    std::wstring name;
+    std::thread worker;
+    std::atomic<DWORD> result{ERROR_IO_PENDING};
+
+    DWORD start(Consumer& consumer) {
+        GUID id{};
+        if (FAILED(CoCreateGuid(&id)))
+            return ERROR_GEN_FAILURE;
+        name = L"QuotaDesktop.AppTrace." + guidText(id);
+        auto& info = props.info;
+        info.Wnode.BufferSize = sizeof(props);
+        info.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
+        info.Wnode.ClientContext = 2; // UTC FILETIME, also used by GetProcessTimes.
+        info.LoggerNameOffset = offsetof(Properties, names);
+        info.LogFileMode = EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
+        info.FlushTimer = 1;
+        info.BufferSize = 64;
+        info.MinimumBuffers = 8;
+        info.MaximumBuffers = 64;
+        TRACEHANDLE created = 0;
+        if (DWORD error = StartTraceW(&created, name.c_str(), &info))
+            return error;
+        session = created;
+
+        source.LoggerName = name.data();
+        source.ProcessTraceMode = PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+        source.EventRecordCallback = Consumer::event;
+        source.Context = &consumer;
+        reader = OpenTraceW(&source);
+        if (reader == INVALID_PROCESSTRACE_HANDLE)
+            return GetLastError();
+        if (DWORD error = EnableTraceEx2(session, &networkProvider, EVENT_CONTROL_CODE_ENABLE_PROVIDER,
+                                         TRACE_LEVEL_INFORMATION, 0x30, 0, 2000, nullptr))
+            return error;
+        worker = std::thread([this] { result = ProcessTrace(&reader, 1, nullptr, nullptr); });
+        return ERROR_SUCCESS;
+    }
+
+    DWORD stop() {
+        DWORD error = ERROR_SUCCESS;
+        if (session) {
+            error = ControlTraceW(session, nullptr, &props.info, EVENT_TRACE_CONTROL_STOP);
+            session = 0;
+        }
+        // A normal stop lets ProcessTrace deliver the final buffers. If the
+        // session disappeared or could not be stopped, cancel the consumer.
+        if (error && reader != INVALID_PROCESSTRACE_HANDLE)
+            CloseTrace(reader);
+        if (worker.joinable())
+            worker.join();
+        if (!error && reader != INVALID_PROCESSTRACE_HANDLE)
+            CloseTrace(reader);
+        reader = INVALID_PROCESSTRACE_HANDLE;
+        return error;
+    }
+    ~Trace() { stop(); }
+};
+
+bool stopRequested(HANDLE parent, HANDLE pipe, DWORD timeout) {
+    DWORD available = 0;
+    return WaitForSingleObject(parent, timeout) != WAIT_TIMEOUT ||
+           !PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available;
+}
+
+DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter) {
+    Consumer consumer;
+    while (!stopRequested(parent, pipe, 0)) {
+        if (DWORD error = consumer.refresh(adapter))
+            return error;
+        Reporter reporter{pipe};
+        Message ready;
+        if (!consumer.online) {
+            // Do not hold a system trace session open while disconnected.
+            ready.waiting = 1;
+            if (!reporter.send(ready, 0, 0))
+                return ERROR_BROKEN_PIPE;
+            for (int i = 0; i < 10; ++i)
+                if (stopRequested(parent, pipe, 100))
+                    return ERROR_SUCCESS;
+            continue;
+        }
+        Trace trace;
+        if (DWORD error = trace.start(consumer))
+            return error;
+        if (!reporter.send(ready, 0, 0))
+            return ERROR_BROKEN_PIPE;
+        auto next = GetTickCount64() + 1000;
+        while (!stopRequested(parent, pipe, 100)) {
+            auto result = trace.result.load();
+            if (result != ERROR_IO_PENDING)
+                return result ? result : ERROR_OPERATION_ABORTED;
+            if (GetTickCount64() < next)
+                continue;
+            next = GetTickCount64() + 1000;
+            if (DWORD error = consumer.refresh(adapter))
+                return error;
+            if (!consumer.online)
+                break;
+            if (DWORD error = ControlTraceW(trace.session, nullptr, &trace.props.info, EVENT_TRACE_CONTROL_QUERY))
+                return error;
+            if (!reporter.flush(consumer, trace.props.info))
+                return ERROR_BROKEN_PIPE;
+        }
+        if (DWORD error = trace.stop())
+            return error;
+        if (!reporter.flush(consumer, trace.props.info))
+            return ERROR_BROKEN_PIPE;
+        if (reporter.lost || reporter.buffers)
+            return ERROR_BUFFER_OVERFLOW;
+        if (DWORD error = trace.result.load())
+            return error;
+    }
+    return ERROR_SUCCESS;
+}
+} // namespace
+
+int runAppTraceHelper(std::wstring_view argument) try {
+    // <parent PID>.<random GUID>.<adapter GUID>. No paths or commands supplied by the caller.
+    auto split = argument.find(L'.');
+    GUID token{}, adapter{};
+    if (!split || split > 10 || argument.size() != split + 78 || argument[split + 39] != L'.' ||
+        !validGuid(argument.substr(split + 1, 38), token) || !validGuid(argument.substr(split + 40), adapter))
+        return ERROR_INVALID_PARAMETER;
+    std::uint64_t pid = 0;
+    for (auto ch : argument.substr(0, split)) {
+        if (ch < L'0' || ch > L'9')
+            return ERROR_INVALID_PARAMETER;
+        pid = pid * 10 + (ch - L'0');
+    }
+    if (!pid || pid > MAXDWORD || pid == GetCurrentProcessId())
+        return ERROR_INVALID_PARAMETER;
+    Handle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, DWORD(pid)));
+    auto path = imagePath(GetCurrentProcess());
+    if (!parent || path.empty() || imagePath(parent.value) != path)
+        return ERROR_ACCESS_DENIED;
+    // Never allow the lower-integrity pipe server to impersonate an elevated helper.
+    Handle pipe(CreateFileW(pipeName(guidText(token)).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                            OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr));
+    ULONG server = 0;
+    if (!pipe || !GetNamedPipeServerProcessId(pipe.value, &server) || server != pid ||
+        WaitForSingleObject(parent.value, 0) != WAIT_TIMEOUT)
+        return ERROR_ACCESS_DENIED;
+    DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
+    if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr))
+        return int(GetLastError());
+    return int(collect(parent.value, pipe.value, adapter));
+} catch (...) {
+    return ERROR_GEN_FAILURE;
+}
+
+struct AppCollector::State {
+    Handle pipe, process;
+    ULONGLONG started = 0;
+    bool connected = false;
+    AppBatch batch;
+
+    DWORD launch(const std::wstring& adapter, bool elevate) {
+        GUID id{}, token{};
+        if (!validGuid(adapter, id))
+            return ERROR_INVALID_PARAMETER;
+        if (FAILED(CoCreateGuid(&token)))
+            return ERROR_GEN_FAILURE;
+        auto path = imagePath(GetCurrentProcess());
+        if (path.empty())
+            return ERROR_FILE_NOT_FOUND;
+        auto nonce = guidText(token);
+        pipe.reset(
+            CreateNamedPipeW(pipeName(nonce).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                             1, 64, 1024 * 1024, 0, nullptr));
+        if (!pipe)
+            return GetLastError();
+        auto args =
+            L"--app-trace-helper " + std::to_wstring(GetCurrentProcessId()) + L"." + nonce + L"." + adapter;
+        if (elevate) {
+            SHELLEXECUTEINFOW exec{sizeof(exec)};
+            exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+            exec.lpVerb = L"runas";
+            exec.lpFile = path.c_str();
+            exec.lpParameters = args.c_str();
+            exec.nShow = SW_HIDE;
+            if (!ShellExecuteExW(&exec))
+                return GetLastError();
+            process.reset(exec.hProcess);
+        } else {
+            auto command = L"\"" + path + L"\" " + args;
+            STARTUPINFOW startup{sizeof(startup)};
+            PROCESS_INFORMATION info{};
+            if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                                &startup, &info))
+                return GetLastError();
+            CloseHandle(info.hThread);
+            process.reset(info.hProcess);
+        }
+        started = GetTickCount64();
+        return process ? ERROR_SUCCESS : ERROR_INVALID_HANDLE;
+    }
+
+    void finish(DWORD error) {
+        batch.error = error;
+        batch.running = batch.waiting = false;
+        pipe.reset();
+        process.reset();
+    }
+
+    void poll(bool stopping) {
+        if (!process)
+            return;
+        bool exited = WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0;
+        if (!connected) {
+            ULONG client = 0;
+            if (GetNamedPipeClientProcessId(pipe.value, &client) && client) {
+                if (client != GetProcessId(process.value))
+                    return finish(ERROR_ACCESS_DENIED);
+                connected = true;
+            } else if (GetTickCount64() - started > 15000)
+                return finish(ERROR_TIMEOUT);
+        }
+        if (connected) {
+            for (std::size_t i = 0; i < 4 * maxFlows; ++i) {
+                Message message;
+                DWORD size = 0;
+                if (!ReadFile(pipe.value, &message, sizeof(message), &size, nullptr)) {
+                    auto error = GetLastError();
+                    if (error != ERROR_NO_DATA && error != ERROR_BROKEN_PIPE && error != ERROR_PIPE_NOT_CONNECTED)
+                        return finish(error);
+                    break;
+                }
+                if (size < headerSize || size > headerSize + sizeof(message.app))
+                    return finish(ERROR_INVALID_DATA);
+                batch.waiting = message.waiting != 0;
+                batch.running = !batch.waiting;
+                batch.lost += message.lost;
+                batch.lostBuffers += message.lostBuffers;
+                if (message.received || message.sent) {
+                    if (size == headerSize)
+                        batch.unknown += message.received + message.sent;
+                    batch.flows.push_back({std::string(message.app, size - headerSize), ipText(message.local),
+                                           ipText(message.remote), message.received, message.sent,
+                                           message.minuteUtc});
+                }
+            }
+        }
+        if (exited) {
+            DWORD remaining = 0;
+            if (connected && PeekNamedPipe(pipe.value, nullptr, 0, nullptr, &remaining, nullptr) && remaining)
+                return finish(ERROR_BUFFER_OVERFLOW);
+            DWORD code = 0;
+            if (!GetExitCodeProcess(process.value, &code))
+                return finish(GetLastError());
+            finish(code || stopping ? code : ERROR_OPERATION_ABORTED);
+        }
+    }
+
+    void stop() {
+        if (!process)
+            return;
+        poll(true);
+        if (!process)
+            return;
+        if (!connected) {
+            finish(ERROR_SUCCESS); // Prevent a pending child from opening the pipe.
+            return;
+        }
+        DWORD sent = 0;
+        WriteFile(pipe.value, "x", 1, &sent, nullptr);
+        auto deadline = GetTickCount64() + 2000;
+        while (process && GetTickCount64() < deadline) {
+            WaitForSingleObject(process.value, 25);
+            poll(true);
+        }
+        if (process)
+            poll(true); // Include any final messages racing the deadline.
+        if (process)
+            finish(ERROR_TIMEOUT); // Report incomplete shutdown and independently request cleanup.
+    }
+};
+
+AppCollector::AppCollector() : state(std::make_unique<State>()) {
+}
+AppCollector::~AppCollector() {
+    try {
+        stop();
+    } catch (...) {
+        // Handle destruction also signals the helper if the final batch could not be allocated.
+    }
+}
+
+void AppCollector::start(const std::string& adapterGuid, bool elevate) {
+    stop();
+    state = std::make_unique<State>();
+    if (DWORD error = state->launch(std::wstring(adapterGuid.begin(), adapterGuid.end()), elevate))
+        state->finish(error);
+}
+
+void AppCollector::stop() {
+    state->stop();
+}
+
+AppBatch AppCollector::drain() {
+    state->poll(false);
+    AppBatch result;
+    result.running = state->batch.running;
+    result.waiting = state->batch.waiting;
+    result.error = state->batch.error;
+    std::swap(result, state->batch);
+    return result;
+}
+} // namespace quota

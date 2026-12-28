@@ -70,6 +70,24 @@ If Excel locks the CSV, the app retries writes and queues up to 64 records in me
 
 `DifferenceMB` subtracts received and sent bytes on the verified physical adapter (1 MB = 1,000,000 bytes) from the change in reported account usage. The adapter includes local traffic and may carry shared traffic. The account may cover several devices, and quota updates can lag. A positive difference alone cannot identify another user and never triggers an alert. Dualog supplies session IDs and IPs, without a stable hardware identifier or per-device byte totals. A changed or reassigned IP can affect detection. The Windows connection and manual disconnect commands use IPv4.
 
+## Monitoring this PC
+
+Open **Data Usage → Monitoring**. Both features are off by default.
+
+- **Metered connection**. Check the Windows network name, enable automatic restoration and click **Apply**. The active profile saves the original setting for this network. Quota Desktop checks on startup, wake, reconnection, network changes and every 30 seconds. The panel shows current status and the last restoration time in UTC. Notifications are optional. Clearing the checkbox stops enforcement. **Restore original** restores the saved setting on the same network. Restore it before changing the binding. Windows policies may prevent changes. On Ethernet, Windows may apply the cost to the entire adapter.
+- **Applications**. Enable monitoring and click **Apply**. This also enables the traffic log. If Windows denies access, click **Run collector as administrator**. You may need to grant permission again after a restart or adapter switch. Disabling traffic logging stops the collector. Disabling only application monitoring leaves CSV logging enabled.
+- **This PC**. Select a UTC day and click an hour in the chart. The table shows received, sent, excluded and counted MB, plus the highest one-minute usage and its UTC time. Reports include all profiles on this PC. Adapter and account deltas belong to the hour they were sampled and may span downtime. Dualog includes other devices on the account.
+
+Enter one case-insensitive rule per line. Rules affect new samples for all profiles. Overlapping rules exclude a transfer only once.
+
+| Example | Excluded from the estimate |
+| --- | --- |
+| `outlook.exe` | All traffic from this executable |
+| `sync.exe@192.168.1.10` | Only sync.exe traffic to or from this host |
+| `*@192.168.1.0/24` | Any application communicating with this subnet |
+
+IPv4 and IPv6 are supported. Exclusions leave adapter counters and Dualog billing unchanged. Files in `TrafficLogs\app-use-YYYY-MM-DD.jsonl` keep per-minute TCP and UDP totals for the active profile’s adapter for 31 UTC days. History includes executable names, volumes and adapter IDs. Packet contents and destination addresses are never written to these files. Processes with identical executable names are grouped. Protected or short-lived processes may appear as **Unknown**. Lost events make estimates incomplete.
+
 ## Updates and builds
 
 Click **Check now** in **More → General settings**. The result is saved even if you cancel the settings dialog. If a newer version exists, **Update** opens the release notes. **Don't show again** keeps scheduled checks active and displays the version in the main window without a pop-up. Clear it in the update window to restore pop-ups. After updating, the app reopens the last tab and any General settings page used to start the update. Open **? → About** for the version, author and licenses. Choose **? → Release history** for releases on GitHub. F1 opens the same menu. Downloading requires confirmation. The update window shows the percentage and transferred size. Close it during the download to cancel, or choose **Restart in background** to let the app finish and restart. For versions older than 1.0.12, replace the executable manually once because the file name changed. Exit from the tray before replacing it.

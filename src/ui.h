@@ -7,7 +7,7 @@
 #include <wx/clipbrd.h>
 #include <wx/scrolwin.h>
 #include "settings.h"
-#include "traffic_io.h"
+#include "app_usage.h"
 #include "platform.h"
 #include "update.h"
 #include <future>
@@ -140,6 +140,26 @@ class Frame : public wxFrame {
     void updateDeviceNames();
     void forgetComputerNames();
     TrafficMonitor traffic;
+    void monitorDialog();
+    void monitorTick();
+    void monitorApps(bool stop=false, bool elevate=false);
+    void flushApps(Id before);
+    void compareApps(const TrafficRow&);
+    void meterCheck();
+    std::string monitorAdapter() const;
+    Clock::time_point nextMeter{}, nextApps{};
+    wxString meterStatus, appStatus;
+    std::string appAdapter, cachedRules;
+    std::vector<Exclusion> appFilters;
+    AppCollector collector;
+    AppMinutes appMinutes;
+    std::unique_ptr<TrafficWriter> appWriter;
+    unsigned long appError=0, meterError=0;
+    bool appRunning=false,monitorBusy=false;
+    std::future<std::pair<unsigned long,MeteredState>> meterRead;
+    MeteredState meterRequest;
+    Clock::time_point nextMeterNetwork{};
+    std::string meterNetwork;
     std::optional<TrafficCheckpoint> restartSample;
     void finishTraffic();
     std::unique_ptr<TrafficWriter> trafficWriter;
