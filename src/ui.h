@@ -146,7 +146,7 @@ class Frame : public wxFrame {
     bool appsEnabled() const { return prefs.appLog && prefs.trafficLog; }
     void collectorSettings(wxWindow* parent);
     int collectorConsent(wxWindow* parent, TaskMode action, bool allowOnce=false);
-    bool applyMonitoring(wxWindow* parent, const std::string& rules, bool enable);
+    bool applyMonitoring(wxWindow* parent, const std::string& rules, bool enable, bool excludeLocal);
     bool collectorResult(wxWindow* parent, unsigned long error);
     void offerCollectorUpdate();
     void monitorTick();
@@ -158,6 +158,7 @@ class Frame : public wxFrame {
     Clock::time_point nextMeter{}, nextApps{};
     wxString meterStatus, appStatus;
     std::string appAdapter, cachedRules;
+    bool cachedLocalServiceTraffic = false;
     std::vector<Exclusion> appFilters;
     DestinationDns appDns;
     AppCollector collector;

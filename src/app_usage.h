@@ -17,6 +17,7 @@ struct Exclusion {
     bool matches(const std::string& name, const std::string& remote) const;
 };
 std::vector<Exclusion> exclusions(const std::string& lines);
+std::vector<Exclusion> monitoringExclusions(const std::string& lines, bool excludeLocalServiceTraffic);
 struct AppBytes {
     uint64_t rx = 0, tx = 0, excluded = 0, peak = 0;
     Id peakUtc = 0;

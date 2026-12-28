@@ -276,6 +276,19 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                         if (auto input = wxDynamicCast(child, wxTextCtrl))
                             draft = input;
                     require(draft && draft->IsEmpty());
+                    wxCheckBox* local = nullptr;
+                    for (auto child : tabs->GetPage(1)->GetChildren())
+                        if (auto field = wxDynamicCast(child, wxCheckBox);
+                            field && field->GetLabel() == "Exclude local network service traffic")
+                            local = field;
+                    require(local && local->IsChecked());
+                    local->SetValue(false);
+                    wxCommandEvent changed(wxEVT_CHECKBOX, local->GetId());
+                    changed.SetEventObject(local);
+                    local->GetEventHandler()->ProcessEvent(changed);
+                    require(apply->IsEnabled());
+                    click(apply);
+                    require(!loadSettings(configPath()).excludeLocalServiceTraffic && !apply->IsEnabled());
                     click(findButton(tabs->GetPage(1), W("Add exclusion…")));
                     wxListCtrl* restricted = nullptr;
                     for (auto child : tabs->GetPage(1)->GetChildren())
@@ -349,7 +362,7 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         for (int answer : {wxID_CANCEL, wxID_YES, wxID_NO}) {
             permission.answer = answer;
             permission.calls = 0;
-            require(!frame->applyMonitoring(frame, "sync.exe", true));
+            require(!frame->applyMonitoring(frame, "sync.exe", true, true));
             require(permission.calls == (answer == wxID_CANCEL ? 1 : 2));
             require(!frame->prefs.trafficLog && !frame->prefs.appLog && frame->prefs.appRules.empty());
             require(!frame->monitorBusy && frame->appAdapter.empty() && !frame->appWriter);

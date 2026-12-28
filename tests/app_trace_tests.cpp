@@ -99,6 +99,11 @@ void networkEvents() {
 }
 
 void interfaces() {
+    constexpr Address group{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 255, 255, 239, 255, 255, 250};
+    Packet outgoing{local, group, 42, 84, false}, incoming{remote, group, 42, 84, true};
+    assert(selectEndpoints(outgoing, selected, {}) && outgoing.destination == group);
+    assert(!selectEndpoints(incoming, selected, {})); // No adapter-specific endpoint.
+
     Packet p{local, remote, 42, 84, false};
     Address another[]{remote}, duplicate[]{local};
     assert(!selectEndpoints(p, {}, {}));

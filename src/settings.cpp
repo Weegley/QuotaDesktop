@@ -26,7 +26,7 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, l
                                                 closeToTray, logFile, notify, notifications, checked, center,
                                                 thresholds, colors, hideUpdateDialog, availableVersion,
                                                 resumeVersion, resumeTab, resumeSettings, trafficLog, notifyDevices,
-                                                whitelists, appLog, appRules)
+                                                whitelists, appLog, appRules, excludeLocalServiceTraffic)
 
 fs::path configPath() {
 #ifdef QUOTA_GUI_UPGRADE_TEST
@@ -249,7 +249,9 @@ void settingsTests() {
     auto migrated = loadSettings(file);
     check(migrated.center.valid && migrated.center.x == -700 && migrated.center.y == 145);
     check(!migrated.appLog && !migrated.current().autoMeter);
+    check(migrated.excludeLocalServiceTraffic);
     auto watch = migrated;
+    watch.excludeLocalServiceTraffic = false;
     watch.appLog = watch.trafficLog = watch.current().autoMeter = true;
     watch.current().verifiedAccountKey = std::string(64, 'a');
     watch.appRules = "outlook.exe@192.0.2.1|accounts=" + watch.current().verifiedAccountKey;
@@ -257,6 +259,7 @@ void settingsTests() {
     watch.current().meterRestored = 77;
     saveSettings(watch,file);
     auto loadedWatch = loadSettings(file);
+    check(!loadedWatch.excludeLocalServiceTraffic);
     check(loadedWatch.appLog && loadedWatch.appRules == watch.appRules && loadedWatch.current().autoMeter &&
           loadedWatch.current().meterOriginal == watch.current().meterOriginal && loadedWatch.current().meterRestored == 77);
     check(loadedWatch.current().verifiedAccountKey == watch.current().verifiedAccountKey);

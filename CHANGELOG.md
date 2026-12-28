@@ -1,3 +1,13 @@
+## v1.1.23
+
+### What's new
+
+- Under Monitoring → Applications, a new checkbox excludes multicast and limited broadcast from application totals by default. This includes SSDP, mDNS, LLMNR and multicast video. Turn it off to count this traffic. Manual exclusions remain in effect.
+
+### Что нового
+
+- В разделе «Мониторинг → Приложения» появился флажок «Исключать служебный внутрисетевой трафик». По умолчанию расход приложений не включает multicast и ограниченное широковещание, в том числе групповые запросы SSDP, mDNS, LLMNR и multicast-видео. Флажок можно снять, сохранив ручные исключения.
+
 ## v1.1.22
 
 ### What's new

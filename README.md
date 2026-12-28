@@ -90,7 +90,9 @@ The updated collector shows dedicated `svchost.exe` services on separate rows. S
 
 Open **Data Usage → Monitoring → Applications** and click **Add exclusion**. Browse for an EXE, choose a running process or type its filename. Matching ignores case and folder paths.
 
-Monitoring stays enabled across profile changes. The upper text box accepts one global rule per line. For example, enter both lines below to exclude traffic to either subnet on any account, over Wi-Fi or Ethernet.
+Monitoring stays enabled across profile changes. The **Exclude local network service traffic** checkbox is on by default, including after an upgrade. It excludes all IPv4 and IPv6 multicast (`224.0.0.0/4`, `ff00::/8`) and limited broadcast (`255.255.255.255`) from app totals for all accounts and networks. This covers SSDP, mDNS and LLMNR group addresses and also multicast video. Unicast replies and ordinary LAN transfers still count unless another rule matches. Adapter and Dualog totals stay unchanged. Turning off this filter cannot recover incoming packets that Windows did not attribute to the monitored adapter.
+
+The upper text box accepts one global rule per line. For example, enter both lines below to exclude traffic to either subnet on any account, over Wi-Fi or Ethernet.
 
 ```text
 *@192.168.1.0/24

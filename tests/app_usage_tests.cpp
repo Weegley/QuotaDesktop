@@ -100,6 +100,17 @@ static void scopedExclusions() {
 
 int main() {
     scopedExclusions();
+    {
+        AppBatch batch;
+        for (auto ip : {"239.255.255.250", "224.0.0.251", "224.0.0.252", "ff02::c", "ff02::fb",
+                        "ff05::1:3", "255.255.255.255", "192.0.2.1", "2001:db8::1", "240.0.0.1"})
+            batch.flows.push_back({"client.exe", "", ip, 0, 10});
+        AppMinute on, off;
+        on.add(batch, monitoringExclusions("*@239.255.255.250", true));
+        off.add(batch, monitoringExclusions("*@239.255.255.250", false));
+        assert(on.apps.at("client.exe").excluded == 70 && on.apps.at("client.exe").counted() == 30);
+        assert(off.apps.at("client.exe").excluded == 10 && off.apps.at("client.exe").counted() == 90);
+    }
     auto rules = exclusions(" Outlook.exe@192.0.2.0/25\r\nUpdater.EXE\n*@2001:db8::/32\n");
     for (auto bad :
          {"*", "outlook", "x.exe@", "foo.exe@1.2.3.4/33", "foo.exe@1.2.3.4/0", "*@127.0.0.1/m", "c:\\x.exe"}) {

@@ -46,6 +46,7 @@ struct Preferences {
          closeToTray = false, logFile = false, notify = true;
     int notifications = 0x3f7;
     bool trafficLog = false, notifyDevices = false, appLog = false;
+    bool excludeLocalServiceTraffic = true;
     std::string appRules;
     std::map<std::string, Whitelist> whitelists;
     std::int64_t checked = 0;

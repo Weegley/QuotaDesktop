@@ -134,6 +134,15 @@ std::vector<Exclusion> exclusions(const std::string& lines) {
     }
     return result;
 }
+std::vector<Exclusion> monitoringExclusions(const std::string& lines, bool excludeLocalServiceTraffic) {
+    auto rules = exclusions(lines);
+    if (excludeLocalServiceTraffic) {
+        // Keep built-ins outside the editable rule limit. AppMinute counts a matching flow only once.
+        static const auto local = exclusions("*@224.0.0.0/4\n*@ff00::/8\n*@255.255.255.255");
+        rules.insert(rules.end(), local.begin(), local.end());
+    }
+    return rules;
+}
 bool Exclusion::applies(const std::string& accountKey, const std::string& networkKey) const {
     if (!network.empty() && _stricmp(network.c_str(), networkKey.c_str()))
         return false;

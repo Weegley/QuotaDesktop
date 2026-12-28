@@ -154,7 +154,9 @@ void Frame::monitorApps(bool stop, bool elevate) {
             appNetworks.observe(utc, {monitoredNetwork(appAdapter), {}});
         if (appWriter && appWriter->takeError())
             trafficError();
-        if (appAdapter != target || elevate || cachedRules != prefs.appRules) {
+        const bool rulesChanged = cachedRules != prefs.appRules ||
+                                  cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic;
+        if (appAdapter != target || elevate || rulesChanged) {
             if (!appAdapter.empty()) {
                 const bool restart = appAdapter != target || elevate;
                 if (restart)
@@ -173,8 +175,9 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     appError = 0;
                 }
             }
-            if (!target.empty() && cachedRules != prefs.appRules) {
-                appFilters = exclusions(prefs.appRules);
+            if (!target.empty() && rulesChanged) {
+                appFilters = monitoringExclusions(prefs.appRules, prefs.excludeLocalServiceTraffic);
+                cachedLocalServiceTraffic = prefs.excludeLocalServiceTraffic;
                 cachedRules = prefs.appRules;
             }
             if (!target.empty() && appAdapter.empty()) {
@@ -197,6 +200,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
             appDns.reset();
             appFilters.clear();
             cachedRules.clear();
+            cachedLocalServiceTraffic = false;
             if (stop || !prefs.appLog)
                 appWriter.reset();
             appStatus = prefs.appLog ? T("Waiting for an adapter", "Ожидание адаптера") : T("Off", "Выключено");
@@ -372,7 +376,7 @@ bool Frame::collectorResult(wxWindow* parent, DWORD error) {
                  wxOK | (error == ERROR_CANCELLED ? wxICON_INFORMATION : wxICON_WARNING), parent);
     return false;
 }
-bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool enable) {
+bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool enable, bool excludeLocal) {
     if (demo || closing || monitorBusy)
         return false;
     const bool activate = enable && !appsEnabled();
@@ -463,6 +467,7 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
     }
     auto next = prefs;
     next.appRules = rules;
+    next.excludeLocalServiceTraffic = excludeLocal;
     next.appLog = enable;
     next.trafficLog |= enable;
     try {
@@ -477,7 +482,8 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
         appError = 0;
         scheduledCollector = false;
         cachedRules = rules;
-        appFilters = exclusions(rules);
+        appFilters = monitoringExclusions(rules, excludeLocal);
+        cachedLocalServiceTraffic = excludeLocal;
         guard.pending = false;
         const auto now = std::time(nullptr);
         appNetworks.observe(now, {monitoredNetwork(target), {}});
@@ -975,6 +981,13 @@ void Frame::monitorDialog() {
           "имена программ, объёмы трафика, имя и идентификатор подтверждённого аккаунта Dualog. Содержимое "
           "пакетов "
           "и адреса назначения не сохраняются."));
+    auto excludeLocal = check(apps, row(box),
+                              T("Exclude local network service traffic", "Исключать служебный внутрисетевой трафик"),
+                              prefs.excludeLocalServiceTraffic);
+    excludeLocal->SetToolTip(T("All accounts and networks. Excludes all multicast (including SSDP, mDNS, LLMNR "
+                               "and video) and limited broadcast.\n224.0.0.0/4, ff00::/8, 255.255.255.255",
+                               "Для всех аккаунтов и сетей. Исключает весь multicast (включая SSDP, mDNS, LLMNR "
+                               "и видео) и ограниченное широковещание.\n224.0.0.0/4, ff00::/8, 255.255.255.255"));
     auto exclusionRow = row(box);
     label(apps, exclusionRow,
           T("All accounts and networks • one rule per line",
@@ -1099,7 +1112,7 @@ void Frame::monitorDialog() {
                          wxOK | wxICON_WARNING, &dlg);
             return;
         }
-        if (!applyMonitoring(&dlg, text, enable->GetValue()))
+        if (!applyMonitoring(&dlg, text, enable->GetValue(), excludeLocal->GetValue()))
             enable->SetValue(prefs.appLog);
         else
             savedRules = combined();
@@ -1243,7 +1256,10 @@ void Frame::monitorDialog() {
     monitorFooter->Add(close);
     dlg.SetEscapeId(wxID_CLOSE);
     const auto appTitle = tabs->GetPageText(1), costTitle = tabs->GetPageText(2);
-    auto appsChanged = [&] { return enable->GetValue() != prefs.appLog || combined() != savedRules; };
+    auto appsChanged = [&] {
+        return enable->GetValue() != prefs.appLog || combined() != savedRules ||
+               excludeLocal->GetValue() != prefs.excludeLocalServiceTraffic;
+    };
     auto costChanged = [&] {
         return active->GetValue() != profile().autoMeter || alerts->GetValue() != profile().meterNotify;
     };
@@ -1269,7 +1285,7 @@ void Frame::monitorDialog() {
         updateFooter();
         event.Skip();
     };
-    for (auto field : {enable, active, alerts})
+    for (auto field : {enable, excludeLocal, active, alerts})
         field->Bind(wxEVT_CHECKBOX, edited);
     addRule->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
         addSelected();
