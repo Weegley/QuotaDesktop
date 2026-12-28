@@ -30,7 +30,7 @@ public:
     AppCollector& operator=(const AppCollector&) = delete;
 
     // Called from one owner thread. Only an explicit elevated start can show UAC.
-    void start(const std::string& adapterGuid, bool elevate);
+    void start(const std::string& adapterGuid, bool elevate, bool scheduled = false);
     void stop();
     AppBatch drain();
 
@@ -40,6 +40,7 @@ private:
 };
 
 int runAppTraceHelper(std::wstring_view argument);
+int runScheduledCollector(std::wstring_view argument);
 
 // Platform-independent representation of Microsoft-Windows-Kernel-Network v0.
 namespace app_trace_detail {

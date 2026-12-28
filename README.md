@@ -78,6 +78,10 @@ Open **Data Usage → Monitoring**. Both features are off by default.
 - **Applications**. Enable monitoring and click **Apply**. This also enables the traffic log. If Windows denies access, click **Run collector as administrator**. You may need to grant permission again after a restart or adapter switch. Disabling traffic logging stops the collector. Disabling only application monitoring leaves CSV logging enabled.
 - **This PC**. Select a UTC day and click an hour in the chart. The table shows received, sent, excluded and counted MB, plus the highest one-minute usage and its UTC time. Reports include all profiles on this PC. Adapter and account deltas belong to the hour they were sampled and may span downtime. Dualog includes other devices on the account.
 
+**Task Scheduler** is available in general settings and on the Applications tab. To avoid repeated UAC prompts, click **Install** and confirm with your current Windows administrator account. Quota Desktop ships as a single EXE. Installing the optional task extracts a dedicated collector to a protected Program Files folder. The task runs on demand when monitoring is enabled. The collector exits with the client. No Windows password is stored.
+
+**Disable** returns to manual elevation. **Enable** resumes scheduled launches. **Remove** deletes the task and its installed collector while keeping your history. After a built-in update, the client offers to replace the collector if it changed. You can use **Update** later. Task changes and file replacement may require UAC. Updating preserves the enabled or disabled state.
+
 Enter one case-insensitive rule per line. Rules affect new samples for all profiles. Overlapping rules exclude a transfer only once.
 
 | Example | Excluded from the estimate |

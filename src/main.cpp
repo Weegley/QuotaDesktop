@@ -1,4 +1,5 @@
 #include "ui.h"
+#include "collector_task.h"
 #include <dwmapi.h>
 #include <cmath>
 #include <wx/snglinst.h>
@@ -97,6 +98,8 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     const auto tab = prefs.resumeTab;
     const auto settings = prefs.resumeSettings;
     const bool compact = prefs.compact;
+    if (!demo && !testing && afterUpdate && prefs.resumeVersion == QUOTA_VERSION)
+        CallAfter([this] { offerCollectorUpdate(); });
     prefs.resumeVersion.clear();
     prefs.resumeTab = prefs.resumeSettings = -1;
     build();
@@ -851,6 +854,10 @@ public:
         std::vector<std::wstring> args;
         for (int i = 0; i < argc; i++)
             args.emplace_back(argv[i]);
+        if (argc == 4 && args[1] == L"--collector-task") {
+            code = manageCollectorTask(args[2], args[3]);
+            return true;
+        }
         if (argc == 3 && args[1] == L"--app-trace-helper") {
             code = runAppTraceHelper(args[2]);
             return true;

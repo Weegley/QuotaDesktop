@@ -127,6 +127,8 @@ void Frame::prefsDialog(int page) {
         return;
     auto next = prefs;
     SettingsUpdates controls;
+    if (!demo)
+        controls.collectorSettings = [this](wxWindow* parent) { collectorSettings(parent); };
     controls.accountKey = trafficAccountKey();
     if (state.authenticated && state.ownerKnown && state.devicesKnown)
         controls.devices = state.devices;

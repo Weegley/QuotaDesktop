@@ -1,8 +1,57 @@
 #include "app_trace.h"
+#include "collector_task.h"
 #include <windows.h>
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+
+// These test definitions satisfy the collector's task API from the test object.
+// The real scheduler implementation in the static library is never invoked.
+namespace {
+enum class Launch { Normal, Pending, WrongPath, EarlyFailure, Refused, PathError };
+Launch launch = Launch::Normal;
+std::wstring pendingPipe;
+std::wstring fixturePath() {
+    std::wstring path(32768, L'\0');
+    DWORD size = DWORD(path.size());
+    assert(QueryFullProcessImageNameW(GetCurrentProcess(), 0, path.data(), &size));
+    path.resize(size);
+    return path;
+}
+} // namespace
+
+namespace quota {
+std::wstring collectorPath() {
+    if (launch == Launch::PathError)
+        throw ERROR_FILE_NOT_FOUND;
+    return fixturePath() + (launch == Launch::WrongPath ? L".different" : L"");
+}
+
+bool sameCollectorUser(void*) {
+    return false; // Never permit a real elevated collector in this test.
+}
+
+unsigned long runCollectorTask(const std::wstring& argument) {
+    assert(argument.starts_with(std::to_wstring(GetCurrentProcessId()) + L".{"));
+    assert(argument.find_first_of(L" /\\") == std::wstring::npos);
+    if (launch == Launch::Pending) {
+        pendingPipe = LR"(\\.\pipe\QuotaDesktop.AppTrace.)" + argument.substr(argument.find(L'.') + 1, 38);
+        return ERROR_SUCCESS;
+    }
+    if (launch == Launch::Refused)
+        return ERROR_SERVICE_DISABLED;
+    auto path = fixturePath();
+    auto command = L"\"" + path + (launch == Launch::EarlyFailure ? L"\" --fail " : L"\" --scheduled ") + argument;
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
+                        &info))
+        return GetLastError();
+    CloseHandle(info.hThread);
+    CloseHandle(info.hProcess);
+    return ERROR_SUCCESS;
+}
+} // namespace quota
 
 using namespace quota;
 using namespace quota::app_trace_detail;
@@ -77,7 +126,7 @@ constexpr auto testGuid = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
 constexpr auto idleGuid = "{01234567-89AB-CDEF-0123-456789ABCDE0}";
 // Exercise the production parent against a synthetic child. This test executable
 // never calls the ETW controller or requests elevation, even with a valid GUID.
-int fixture(std::string_view arg) {
+int fixture(std::string_view arg, std::string_view mode) {
     auto first = arg.find('.');
     if (first == std::string_view::npos || arg.size() != first + 78 ||
         (arg.substr(first + 40) != testGuid && arg.substr(first + 40) != idleGuid))
@@ -89,6 +138,14 @@ int fixture(std::string_view arg) {
         return int(GetLastError());
     ULONG server = 0;
     assert(GetNamedPipeServerProcessId(pipe, &server) && std::to_string(server) == arg.substr(0, first));
+    if (mode != "--app-trace-helper") {
+        char signal = 0;
+        DWORD read = 0;
+        if (!ReadFile(pipe, &signal, 1, &read, nullptr) || read != 1 || signal != 's')
+            return ERROR_ACCESS_DENIED;
+        if (mode == "--fail")
+            return ERROR_BAD_ENVIRONMENT; // Synthetic failure immediately after acknowledgement.
+    }
     // Fixed wire prefix: received, sent, lost, lost buffers, local and remote
     // addresses, UTC minute and an idle flag. The UTF-8 basename, when known, follows.
     std::array<std::uint8_t, 81> wire{21};
@@ -123,9 +180,9 @@ int fixture(std::string_view arg) {
     return ERROR_SUCCESS;
 }
 
-void offlinePipe() {
+void offlinePipe(bool scheduled) {
     AppCollector collector;
-    collector.start(testGuid, false);
+    collector.start(testGuid, false, scheduled);
     auto deadline = GetTickCount64() + 5000;
     auto batch = collector.drain();
     while (!batch.error && !batch.running && GetTickCount64() < deadline) {
@@ -145,7 +202,7 @@ void offlinePipe() {
     assert(!batch.running && !batch.error && batch.flows.size() == 1);
     assert(batch.flows.front().app == "test.exe" && !batch.unknown);
     assert(collector.drain().flows.empty());
-    collector.start(idleGuid, false);
+    collector.start(idleGuid, false, scheduled);
     deadline = GetTickCount64() + 5000;
     do {
         Sleep(10);
@@ -155,6 +212,46 @@ void offlinePipe() {
     assert(collector.drain().waiting);
     collector.stop();
     assert(!collector.drain().waiting);
+}
+
+void scheduledFailures() {
+    AppCollector collector;
+    for (auto mode : {Launch::EarlyFailure, Launch::WrongPath, Launch::Refused, Launch::PathError}) {
+        launch = mode;
+        collector.start(testGuid, false, true);
+        auto deadline = GetTickCount64() + 5000;
+        auto batch = collector.drain();
+        while (!batch.error && GetTickCount64() < deadline) {
+            Sleep(10);
+            batch = collector.drain();
+        }
+        DWORD expected = mode == Launch::EarlyFailure ? ERROR_BAD_ENVIRONMENT
+                         : mode == Launch::WrongPath  ? ERROR_ACCESS_DENIED
+                         : mode == Launch::Refused    ? ERROR_SERVICE_DISABLED
+                                                      : ERROR_GEN_FAILURE;
+        assert(batch.error == expected && !batch.running && batch.flows.empty());
+    }
+    launch = Launch::Pending;
+    collector.start(testGuid, false, true);
+    assert(!collector.drain().error);
+    collector.stop();
+    auto batch = collector.drain();
+    assert(!batch.error && !batch.running && !batch.waiting);
+    // A delayed launch from the cancelled request must not reach the next collector.
+    launch = Launch::Normal;
+    collector.start(testGuid, false, true);
+    HANDLE stale = CreateFileW(pendingPipe.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
+                               SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
+    assert(stale == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_NOT_FOUND);
+    auto deadline = GetTickCount64() + 5000;
+    do {
+        Sleep(10);
+        batch = collector.drain();
+    } while (!batch.error && !batch.running && GetTickCount64() < deadline);
+    assert(batch.running && !batch.error && batch.flows.size() == 1);
+    collector.stop();
+    batch = collector.drain();
+    assert(!batch.running && !batch.error && batch.flows.size() == 1 && batch.flows.front().app == "test.exe");
 }
 
 void lifecycle() {
@@ -167,9 +264,13 @@ void lifecycle() {
     collector.stop();
     assert(collector.drain().error == ERROR_INVALID_PARAMETER);
     assert(runAppTraceHelper(L"") == ERROR_INVALID_PARAMETER);
+    assert(runScheduledCollector(L"") == ERROR_INVALID_PARAMETER);
+    assert(runScheduledCollector(L"--install") == ERROR_INVALID_PARAMETER);
     assert(runAppTraceHelper(L"1.\\\\.\\pipe\\other") == ERROR_INVALID_PARAMETER);
     constexpr auto pair = L".{01234567-89AB-CDEF-0123-456789ABCDEF}.{01234567-89AB-CDEF-0123-456789ABCDEF}";
     assert(runAppTraceHelper(L"0" + std::wstring(pair)) == ERROR_INVALID_PARAMETER);
+    assert(runScheduledCollector(L"01" + std::wstring(pair)) == ERROR_INVALID_PARAMETER);
+    assert(runScheduledCollector(std::to_wstring(GetCurrentProcessId()) + pair) == ERROR_INVALID_PARAMETER);
     assert(runAppTraceHelper(L"4294967296" + std::wstring(pair)) == ERROR_INVALID_PARAMETER);
     assert(runAppTraceHelper(std::to_wstring(GetCurrentProcessId()) + pair) == ERROR_INVALID_PARAMETER);
     assert(runAppTraceHelper(L"1" + std::wstring(pair) + L"x") == ERROR_INVALID_PARAMETER);
@@ -177,11 +278,13 @@ void lifecycle() {
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc == 3 && std::string_view(argv[1]) == "--app-trace-helper")
-        return fixture(argv[2]);
+    if (argc == 3)
+        return fixture(argv[2], argv[1]);
     eventTimestamps();
     networkEvents();
     interfaces();
     lifecycle();
-    offlinePipe();
+    offlinePipe(false);
+    offlinePipe(true);
+    scheduledFailures();
 }

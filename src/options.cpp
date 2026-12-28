@@ -564,6 +564,10 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
     });
     general->note(t("Daily CSV files (UTC) are kept for 31 days in %LOCALAPPDATA%\\QuotaDesktop\\TrafficLogs.",
                     "Суточные CSV-файлы (UTC) хранятся 31 день в %LOCALAPPDATA%\\QuotaDesktop\\TrafficLogs."));
+    button(general, row(general->body),
+           t("Application collector • Task Scheduler…", "Сборщик трафика • Планировщик заданий…"),
+           [&] { if (update.collectorSettings) update.collectorSettings(&dialog); })
+        ->Enable(bool(update.collectorSettings));
     auto* deviceRow = row(general->body);
     auto* notifyDevices =
         check(general, deviceRow, t("Notify when new devices connect", "Уведомлять о подключении новых устройств"),

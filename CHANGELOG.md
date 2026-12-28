@@ -1,3 +1,15 @@
+## v1.1.20
+
+### What's new
+
+- Install the optional Task Scheduler task from general settings or **Data Usage → Monitoring → Applications**. After confirmation, Quota Desktop can start its traffic collector without a UAC prompt on each launch.
+- The portable EXE includes the collector. You can disable, enable, update or remove the task and collector from settings. After an app update, Quota Desktop offers to replace the collector only if it changed.
+
+### Что нового
+
+- В общих настройках и в разделе **Расход → Мониторинг → Приложения** можно установить задание планировщика Windows. После подтверждения сборщик трафика запускается без запроса UAC при каждом старте программы.
+- Сборщик встроен в единый EXE. В настройках можно отключить и включить задание, обновить сборщик или удалить его вместе с заданием. После обновления программы замена сборщика предлагается только при изменении его содержимого.
+
 ## v1.0.19.21
 
 > [v1.0.19.21](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.0.19.21)

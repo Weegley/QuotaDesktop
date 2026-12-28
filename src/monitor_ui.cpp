@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <iphlpapi.h>
 #include "ui.h"
+#include "collector_task.h"
 #include <objbase.h>
 #include <ctime>
 #include <wx/dcbuffer.h>
@@ -124,6 +125,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
+                    scheduledCollector = false;
                     appRunning = false;
                     appError = 0;
                 }
@@ -133,7 +135,13 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 cachedRules = prefs.appRules;
             }
             if (!target.empty() && appAdapter.empty()) {
-                collector.start(target, elevate);
+                TaskStatus task = TaskStatus::Missing;
+                const bool scheduled = !elevate && !collectorTaskStatus(task) && task == TaskStatus::Enabled;
+                debugLog->add(scheduled ? "collector launch=task"
+                              : elevate ? "collector launch=admin"
+                                        : "collector launch=user");
+                scheduledCollector = scheduled;
+                collector.start(target, elevate, scheduled);
                 appAdapter = target;
             }
         }
@@ -181,6 +189,119 @@ void Frame::monitorTick() {
     monitorBusy = false;
 }
 
+void Frame::offerCollectorUpdate() {
+    if (demo || closing || monitorBusy)
+        return;
+    TaskStatus status{};
+    bool changed = false;
+    if (auto error = collectorTaskStatus(status, &changed)) {
+        debugLog->add("collector update check error=" + std::to_string(error));
+        return;
+    }
+    if (!changed)
+        return;
+    monitorBusy = true;
+    if (wxMessageBox(T("Quota Desktop has a new traffic collector. Update the copy in Program Files now? "
+                       "You can also update it later in Task Scheduler settings.",
+                       "В Quota Desktop изменился сборщик трафика. Обновить его в Program Files сейчас? "
+                       "Это можно сделать позже в настройках планировщика."),
+                     "Quota Desktop", wxYES_NO | wxICON_QUESTION, this) == wxYES) {
+        if (scheduledCollector)
+            monitorApps(true);
+        const auto error = changeCollectorTask(TaskMode::Update, GetHandle());
+        if (error && error != ERROR_CANCELLED)
+            tell(winError(error));
+    }
+    monitorBusy = false;
+    nextApps = {};
+}
+void Frame::collectorSettings(wxWindow* parent) {
+    if (demo || closing || monitorBusy)
+        return;
+    wxDialog dlg(parent, wxID_ANY, T("Collector • Task Scheduler", "Сборщик • Планировщик заданий"));
+    auto rootSizer = new wxBoxSizer(wxVERTICAL);
+    auto body = new wxBoxSizer(wxVERTICAL);
+    rootSizer->Add(body, 1, wxALL | wxEXPAND, FromDIP(14));
+    auto notice = new wxStaticText(
+        &dlg, wxID_ANY,
+        T("This optional task runs the traffic collector with elevated privileges only while application "
+          "monitoring "
+          "is active. The collector is installed in Program Files for the current user. Quota Desktop itself runs "
+          "normally.",
+          "Задание запускает сборщик с повышенными правами только при включённом мониторинге приложений. "
+          "Сборщик устанавливается в Program Files для текущего пользователя. Quota Desktop работает с обычными "
+          "правами."));
+    notice->Wrap(FromDIP(425));
+    body->Add(notice, 0, wxBOTTOM, 10);
+    auto taskLabel = label(&dlg, row(body), " ", true, 1);
+    auto buttons = row(body);
+    auto hint = new wxStaticText(
+        &dlg, wxID_ANY,
+        T("Windows may ask for confirmation to change the task. Confirm using the same Windows administrator "
+          "account. "
+          "Changes take effect immediately. Disabling the task returns to manual elevation.",
+          "Windows может запросить подтверждение при изменении задания. Нужна текущая учётная запись Windows "
+          "с правами администратора. Изменения применяются сразу. При отключении задания повышение прав снова "
+          "выполняется вручную."));
+    hint->Wrap(FromDIP(425));
+    body->Add(hint, 0, wxTOP | wxBOTTOM, 10);
+    body->Add(dlg.CreateButtonSizer(wxCLOSE), 0, wxALIGN_RIGHT);
+    TaskStatus status = TaskStatus::Missing;
+    std::function<void()> refreshTask;
+    auto applyTask = [&](TaskMode action) {
+        if (monitorBusy || closing)
+            return;
+        if (action == TaskMode::Remove &&
+            wxMessageBox(T("Delete the task and its installed collector? History will be kept.",
+                           "Удалить задание и установленный сборщик? История сохранится."),
+                         dlg.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_QUESTION, &dlg) != wxYES)
+            return;
+        monitorBusy = true;
+        const bool release = scheduledCollector && (action == TaskMode::Remove || action == TaskMode::Update);
+        if (release)
+            monitorApps(true);
+        const auto result = changeCollectorTask(action, dlg.GetHandle());
+        if (!result && !release &&
+            (scheduledCollector || action == TaskMode::Install || action == TaskMode::Enable))
+            monitorApps(true);
+        monitorBusy = false;
+        if ((!result || release) && !closing && prefs.appLog)
+            monitorApps();
+        refreshTask();
+        if (result && result != ERROR_CANCELLED)
+            wxMessageBox(winError(result), dlg.GetTitle(), wxOK | wxICON_WARNING, &dlg);
+    };
+    auto installTask = button(&dlg, buttons, T("Install", "Установить"), [&] { applyTask(TaskMode::Install); }, 1);
+    auto toggle = button(
+        &dlg, buttons, T("Disable", "Отключить"),
+        [&] { applyTask(status == TaskStatus::Enabled ? TaskMode::Disable : TaskMode::Enable); }, 1);
+    auto removeTask = button(&dlg, buttons, T("Remove", "Удалить"), [&] { applyTask(TaskMode::Remove); }, 1);
+    auto updateTask = button(&dlg, buttons, T("Update", "Обновить"), [&] { applyTask(TaskMode::Update); }, 1);
+    refreshTask = [&] {
+        bool changed = false;
+        auto error = collectorTaskStatus(status, &changed);
+        updateTask->Enable(!error && changed);
+        taskLabel->SetLabel(
+            error                            ? winError(error)
+            : status == TaskStatus::Enabled  ? T("Task enabled", "Задание включено")
+            : status == TaskStatus::Disabled ? T("Task disabled", "Задание отключено")
+            : status == TaskStatus::Incomplete
+                ? T("Incomplete setup. Remove and reinstall.", "Неполная установка. Удалите и установите заново.")
+                : T("Task not installed", "Задание не установлено"));
+        if (changed)
+            taskLabel->SetLabel(taskLabel->GetLabel() + T(" • Update available", " • Доступно обновление"));
+        taskLabel->SetToolTip(taskLabel->GetLabel());
+        installTask->Enable(!error && status == TaskStatus::Missing);
+        toggle->Enable(!error && (status == TaskStatus::Enabled || status == TaskStatus::Disabled));
+        toggle->SetLabel(status == TaskStatus::Disabled ? T("Enable", "Включить") : T("Disable", "Отключить"));
+        removeTask->Enable(!error && status != TaskStatus::Missing);
+        dlg.Layout();
+    };
+    dlg.SetSizerAndFit(rootSizer);
+    dlg.CentreOnParent();
+    refreshTask();
+    dlg.ShowModal();
+}
 void Frame::monitorDialog() {
     wxDialog dlg(this, wxID_ANY, T("Monitoring", "Мониторинг"), wxDefaultPosition, wxDefaultSize,
                  wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
@@ -375,11 +496,14 @@ void Frame::monitorDialog() {
             }
         });
     applyApps->Enable(!demo);
+    button(apps, row(box), T("Task Scheduler…", "Планировщик заданий…"), [&] {
+        collectorSettings(&dlg);
+    })->Enable(!demo);
     note(apps, box,
-         T("If access is denied, use the button above after each restart. Quota Desktop itself stays unelevated. "
-           "Turning off the traffic log also stops this collector.",
-           "Если доступ запрещён, после каждого запуска разрешайте сбор кнопкой выше. Quota Desktop остаётся без "
-           "повышения прав. При отключении журнала трафика сбор остановится."));
+         T("For future launches without repeated prompts, install the collector in Task Scheduler. Turning off "
+           "traffic logging stops collection.",
+           "Чтобы не подтверждать запуск каждый раз, установите сборщик через планировщик. Отключение журнала "
+           "трафика останавливает сбор."));
     auto [net, body] = page(T("Metered connection", "Лимитное подключение"));
     label(net, row(body), T("Profile  ", "Профиль  ") + W(profile().name), true, 1);
     auto current = label(net, row(body), " ", false, 1);

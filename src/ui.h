@@ -107,6 +107,7 @@ struct Result {
     Id trafficUtc = 0, trafficElapsed = 0;
 };
 struct SettingsUpdates {
+    std::function<void(wxWindow*)> collectorSettings;
     std::string accountKey;
     std::vector<Device> devices;
     std::function<wxString(bool)> check;
@@ -141,6 +142,8 @@ class Frame : public wxFrame {
     void forgetComputerNames();
     TrafficMonitor traffic;
     void monitorDialog();
+    void collectorSettings(wxWindow* parent);
+    void offerCollectorUpdate();
     void monitorTick();
     void monitorApps(bool stop=false, bool elevate=false);
     void flushApps(Id before);
@@ -155,7 +158,7 @@ class Frame : public wxFrame {
     AppMinutes appMinutes;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;
-    bool appRunning=false,monitorBusy=false;
+    bool appRunning=false,monitorBusy=false,scheduledCollector=false;
     std::future<std::pair<unsigned long,MeteredState>> meterRead;
     MeteredState meterRequest;
     Clock::time_point nextMeterNetwork{};

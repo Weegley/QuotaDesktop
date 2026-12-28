@@ -8,6 +8,7 @@
 #include <shellapi.h>
 
 #include "app_trace.h"
+#include "collector_task.h"
 #include <algorithm>
 #include <atomic>
 #include <compare>
@@ -112,6 +113,40 @@ bool validGuid(std::wstring_view text, GUID& id) {
 
 std::wstring pipeName(std::wstring_view token) {
     return LR"(\\.\pipe\QuotaDesktop.AppTrace.)" + std::wstring(token);
+}
+
+DWORD createChannel(Handle& pipe, const std::wstring& nonce, bool manualElevation) {
+    // The default pipe DACL grants read access more broadly. Restrict both
+    // endpoints to this user. Only an explicit runas may use a different admin.
+    Handle token;
+    alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE]{};
+    DWORD size = sizeof(user);
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value) ||
+        !GetTokenInformation(token.value, TokenUser, user, size, &size))
+        return GetLastError();
+    alignas(ACL) BYTE storage[sizeof(ACL) + 2 * (sizeof(ACCESS_ALLOWED_ACE) + SECURITY_MAX_SID_SIZE)]{};
+    auto acl = reinterpret_cast<ACL*>(storage);
+    if (!InitializeAcl(acl, sizeof(storage), ACL_REVISION) ||
+        !AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, reinterpret_cast<TOKEN_USER*>(user)->User.Sid))
+        return GetLastError();
+    if (manualElevation) {
+        alignas(SID) BYTE admins[SECURITY_MAX_SID_SIZE]{};
+        size = sizeof(admins);
+        if (!CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, admins, &size) ||
+            !AddAccessAllowedAce(acl, ACL_REVISION, GENERIC_ALL, admins))
+            return GetLastError();
+    }
+    SECURITY_DESCRIPTOR descriptor{};
+    if (!InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+        !SetSecurityDescriptorDacl(&descriptor, TRUE, acl, FALSE) ||
+        !SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED))
+        return GetLastError();
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes), &descriptor, FALSE};
+    pipe.reset(
+        CreateNamedPipeW(pipeName(nonce).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                         PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                         64, 1024 * 1024, 0, &attributes));
+    return pipe ? ERROR_SUCCESS : GetLastError();
 }
 
 std::wstring imagePath(HANDLE process) {
@@ -425,14 +460,40 @@ DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter) {
     }
     return ERROR_SUCCESS;
 }
-} // namespace
+constexpr ULONGLONG startupTimeout = 15000;
+constexpr char startSignal = 's';
 
-int runAppTraceHelper(std::wstring_view argument) try {
+DWORD scheduledHandshake(HANDLE parent, HANDLE pipe) {
+    // Wait for the UI to acquire a handle to the actual pipe client before
+    // starting ETW. Even an immediate provider failure then has an exit code.
+    auto deadline = GetTickCount64() + startupTimeout;
+    while (GetTickCount64() < deadline) {
+        char signal = 0;
+        DWORD read = 0;
+        if (ReadFile(pipe, &signal, 1, &read, nullptr)) {
+            if (read != 1 || signal != startSignal)
+                return ERROR_INVALID_DATA;
+            Handle token;
+            TOKEN_ELEVATION elevation{};
+            DWORD size = sizeof(elevation);
+            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token.value) ||
+                !GetTokenInformation(token.value, TokenElevation, &elevation, size, &size))
+                return GetLastError();
+            return elevation.TokenIsElevated ? ERROR_SUCCESS : ERROR_ELEVATION_REQUIRED;
+        }
+        if (GetLastError() != ERROR_NO_DATA || WaitForSingleObject(parent, 25) != WAIT_TIMEOUT)
+            return ERROR_BROKEN_PIPE;
+    }
+    return ERROR_TIMEOUT;
+}
+
+int runHelper(std::wstring_view argument, bool scheduled) try {
     // <parent PID>.<random GUID>.<adapter GUID>. No paths or commands supplied by the caller.
     auto split = argument.find(L'.');
     GUID token{}, adapter{};
-    if (!split || split > 10 || argument.size() != split + 78 || argument[split + 39] != L'.' ||
-        !validGuid(argument.substr(split + 1, 38), token) || !validGuid(argument.substr(split + 40), adapter))
+    if (!split || split > 10 || argument.front() == L'0' || argument.size() != split + 78 ||
+        argument[split + 39] != L'.' || !validGuid(argument.substr(split + 1, 38), token) ||
+        !validGuid(argument.substr(split + 40), adapter))
         return ERROR_INVALID_PARAMETER;
     std::uint64_t pid = 0;
     for (auto ch : argument.substr(0, split)) {
@@ -444,7 +505,9 @@ int runAppTraceHelper(std::wstring_view argument) try {
         return ERROR_INVALID_PARAMETER;
     Handle parent(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, DWORD(pid)));
     auto path = imagePath(GetCurrentProcess());
-    if (!parent || path.empty() || imagePath(parent.value) != path)
+    if (!parent || path.empty() ||
+        (scheduled ? (path != collectorPath() || !sameCollectorUser(parent.value))
+                   : imagePath(parent.value) != path))
         return ERROR_ACCESS_DENIED;
     // Never allow the lower-integrity pipe server to impersonate an elevated helper.
     Handle pipe(CreateFileW(pipeName(guidText(token)).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
@@ -456,35 +519,57 @@ int runAppTraceHelper(std::wstring_view argument) try {
     DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
     if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr))
         return int(GetLastError());
+    if (scheduled) {
+        if (DWORD error = scheduledHandshake(parent.value, pipe.value))
+            return int(error);
+    }
     return int(collect(parent.value, pipe.value, adapter));
 } catch (...) {
     return ERROR_GEN_FAILURE;
+}
+
+} // namespace
+
+int runAppTraceHelper(std::wstring_view argument) {
+    return runHelper(argument, false);
+}
+
+int runScheduledCollector(std::wstring_view argument) {
+    return runHelper(argument, true);
 }
 
 struct AppCollector::State {
     Handle pipe, process;
     ULONGLONG started = 0;
     bool connected = false;
+    std::wstring scheduledPath;
     AppBatch batch;
 
-    DWORD launch(const std::wstring& adapter, bool elevate) {
+    DWORD launch(const std::wstring& adapter, bool elevate, bool scheduled) {
         GUID id{}, token{};
         if (!validGuid(adapter, id))
             return ERROR_INVALID_PARAMETER;
         if (FAILED(CoCreateGuid(&token)))
             return ERROR_GEN_FAILURE;
+        auto nonce = guidText(token);
+        if (DWORD error = createChannel(pipe, nonce, elevate))
+            return error;
+        auto argument = std::to_wstring(GetCurrentProcessId()) + L"." + nonce + L"." + adapter;
+        if (scheduled && !elevate) {
+            try {
+                scheduledPath = collectorPath();
+                if (scheduledPath.empty())
+                    return ERROR_FILE_NOT_FOUND;
+                started = GetTickCount64();
+                return runCollectorTask(argument);
+            } catch (...) {
+                return ERROR_GEN_FAILURE;
+            }
+        }
         auto path = imagePath(GetCurrentProcess());
         if (path.empty())
             return ERROR_FILE_NOT_FOUND;
-        auto nonce = guidText(token);
-        pipe.reset(
-            CreateNamedPipeW(pipeName(nonce).c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                             PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_NOWAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                             1, 64, 1024 * 1024, 0, nullptr));
-        if (!pipe)
-            return GetLastError();
-        auto args =
-            L"--app-trace-helper " + std::to_wstring(GetCurrentProcessId()) + L"." + nonce + L"." + adapter;
+        auto args = L"--app-trace-helper " + argument;
         if (elevate) {
             SHELLEXECUTEINFOW exec{sizeof(exec)};
             exec.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
@@ -516,19 +601,41 @@ struct AppCollector::State {
         process.reset();
     }
 
+    DWORD acceptScheduled(ULONG client) {
+        // The pipe DACL restricts the caller SID. Check the session and protected
+        // image here without requesting access to the higher-integrity token.
+        // The elevated peer independently checks the UI token and session.
+        process.reset(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, FALSE, client));
+        DWORD session = 0, ownSession = 0;
+        if (!process || GetProcessId(process.value) != client || client == GetCurrentProcessId() ||
+            !ProcessIdToSessionId(client, &session) || !ProcessIdToSessionId(GetCurrentProcessId(), &ownSession) ||
+            session != ownSession || imagePath(process.value) != scheduledPath ||
+            WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT)
+            return ERROR_ACCESS_DENIED;
+        DWORD sent = 0;
+        if (!WriteFile(pipe.value, &startSignal, 1, &sent, nullptr) || sent != 1)
+            return ERROR_BROKEN_PIPE;
+        return ERROR_SUCCESS;
+    }
+
     void poll(bool stopping) {
-        if (!process)
+        if (!pipe)
             return;
-        bool exited = WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0;
         if (!connected) {
             ULONG client = 0;
             if (GetNamedPipeClientProcessId(pipe.value, &client) && client) {
-                if (client != GetProcessId(process.value))
+                if (!scheduledPath.empty()) {
+                    if (DWORD error = acceptScheduled(client))
+                        return finish(error);
+                } else if (client != GetProcessId(process.value))
                     return finish(ERROR_ACCESS_DENIED);
                 connected = true;
-            } else if (GetTickCount64() - started > 15000)
+            } else if (GetTickCount64() - started > startupTimeout)
                 return finish(ERROR_TIMEOUT);
         }
+        if (!process)
+            return; // The scheduler has accepted the task, but no peer has connected yet.
+        bool exited = WaitForSingleObject(process.value, 0) == WAIT_OBJECT_0;
         if (connected) {
             for (std::size_t i = 0; i < 4 * maxFlows; ++i) {
                 Message message;
@@ -566,8 +673,10 @@ struct AppCollector::State {
     }
 
     void stop() {
-        if (!process)
+        if (!pipe)
             return;
+        if (!process)
+            return finish(ERROR_SUCCESS); // Cancel even before a scheduled client connects.
         poll(true);
         if (!process)
             return;
@@ -599,10 +708,10 @@ AppCollector::~AppCollector() {
     }
 }
 
-void AppCollector::start(const std::string& adapterGuid, bool elevate) {
+void AppCollector::start(const std::string& adapterGuid, bool elevate, bool scheduled) {
     stop();
     state = std::make_unique<State>();
-    if (DWORD error = state->launch(std::wstring(adapterGuid.begin(), adapterGuid.end()), elevate))
+    if (DWORD error = state->launch(std::wstring(adapterGuid.begin(), adapterGuid.end()), elevate, scheduled))
         state->finish(error);
 }
 
