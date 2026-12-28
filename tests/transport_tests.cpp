@@ -1,5 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <iphlpapi.h>
+#include <windns.h>
 #include <ipifcons.h>
 #include <objbase.h>
 #include <wlanapi.h>
@@ -18,6 +20,7 @@
 
 namespace quota {
 std::vector<std::wstring> (*testSsids)(const std::string&) = nullptr;
+decltype(&DnsQueryEx) testDnsQuery = nullptr;
 void testWifiEvent(WLAN_NOTIFICATION_DATA& event);
 std::string workstationName(std::string_view packet, unsigned transaction);
 } // namespace quota
@@ -355,6 +358,68 @@ void exerciseWifiPause(const std::string& id, std::vector<std::wstring>& names) 
     quota::resumeWifi(id, "DemoNet"); // Reset synthetic state between stress iterations.
 }
 
+void exerciseDestinationDns(const std::string& adapter) {
+    GUID guid{};
+    NET_LUID luid{};
+    static NET_IFINDEX expected;
+    require(SUCCEEDED(CLSIDFromString(std::wstring(adapter.begin(), adapter.end()).c_str(), &guid)) &&
+                ConvertInterfaceGuidToLuid(&guid, &luid) == NO_ERROR &&
+                ConvertInterfaceLuidToIndex(&luid, &expected) == NO_ERROR && expected,
+            "DNS fixture interface");
+    static unsigned a, aaaa;
+    a = aaaa = 0;
+    // Exercise the real request and completion paths without querying an external DNS server.
+    quota::testDnsQuery = [](PDNS_QUERY_REQUEST query, PDNS_QUERY_RESULT result,
+                             PDNS_QUERY_CANCEL) -> DNS_STATUS {
+        if (query->InterfaceIndex != expected || query->pDnsServerList ||
+            (query->QueryType != DNS_TYPE_A && query->QueryType != DNS_TYPE_AAAA))
+            return ERROR_INVALID_PARAMETER;
+        const bool v4 = query->QueryType == DNS_TYPE_A;
+        const std::wstring_view host(query->QueryName);
+        ++(v4 ? a : aaaa);
+        if ((v4 && host != L"dual.test" && host != L"ipv4.test") || (!v4 && host == L"ipv4.test"))
+            return DNS_INFO_NO_RECORDS;
+        DNS_RECORDW record{};
+        record.pName = const_cast<PWSTR>(query->QueryName);
+        record.wType = query->QueryType;
+        record.Flags.S.Section = DnsSectionAnswer;
+        record.dwTtl = 60;
+        if (v4) {
+            record.wDataLength = sizeof(record.Data.A);
+            InetPtonA(AF_INET, "192.0.2.10", &record.Data.A.IpAddress);
+        } else {
+            record.wDataLength = sizeof(record.Data.AAAA);
+            InetPtonA(AF_INET6, host == L"mapped.test" ? "::ffff:192.0.2.11" : "2001:db8::10",
+                      &record.Data.AAAA.Ip6Address);
+        }
+        result->pQueryRecords = DnsRecordCopyEx(&record, DnsCharSetUnicode, DnsCharSetUnicode);
+        return result->pQueryRecords ? ERROR_SUCCESS : ERROR_OUTOFMEMORY;
+    };
+    quota::DestinationDns dns;
+    auto rules = quota::exclusions("sync.exe@dual.test\n*@DUAL.TEST\n*@ipv6.test\n*@mapped.test\n*@ipv4.test");
+    const auto missing = dns.poll(rules, adapter);
+    const std::string account(64, 'a');
+    auto restricted = quota::exclusions("*@dual.test|accounts=" + account +
+        "\n*@dual.test|network={ABABABAB-1111-2222-3333-123456789ABC}");
+    quota::DestinationDns scopedDns;
+    scopedDns.poll(restricted, adapter);
+    require(a == 4 && aaaa == 4, "unmatched scopes do not trigger DNS");
+    scopedDns.poll(restricted, adapter, account);
+    require(a == 5 && aaaa == 5 && restricted[0].resolved.size() == 2 && restricted[1].resolved.empty(),
+            "only the matching rule receives answers");
+    scopedDns.poll(restricted, adapter);
+    require(restricted[0].resolved.empty(), "no stale answers after account switch");
+    quota::testDnsQuery = nullptr;
+    require(!missing && a == 5 && aaaa == 5, "one A and AAAA query per distinct name on the selected interface");
+    require(rules[0].matches("sync.exe", "192.0.2.10") && rules[0].matches("sync.exe", "2001:db8::10") &&
+                rules[0].resolved == rules[1].resolved, "combined A and AAAA answers");
+    require(rules[2].matches("app.exe", "2001:db8::10") && !rules[2].matches("app.exe", "192.0.2.10"),
+            "AAAA answer survives absent A record");
+    require(rules[3].matches("app.exe", "192.0.2.11"), "mapped AAAA matches ETW IPv4 address");
+    require(rules[4].matches("app.exe", "192.0.2.10") && !rules[4].matches("app.exe", "2001:db8::10"),
+            "A answer survives absent AAAA record");
+}
+
 void exercise() {
     static std::string expectedAdapter;
     static std::vector<std::wstring> activeSsids;
@@ -407,6 +472,7 @@ void exercise() {
     const auto network = first.networkId();
     const auto loopback = network.substr(0, network.find('|'));
     require(loopback.size() == 38, "loopback GUID");
+    exerciseDestinationDns(loopback);
     quota::Client bound(server.origin(true), loopback);
     prepare(bound);
     require(bound.networkId() == network, "bound network identity");

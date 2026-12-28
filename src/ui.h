@@ -162,7 +162,7 @@ class Frame : public wxFrame {
     DestinationDns appDns;
     AppCollector collector;
     AppMinutes appMinutes;
-    AppTimeline appTimeline;
+    AppTimeline appTimeline, appNetworks;
     AppAccount appAccount;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;

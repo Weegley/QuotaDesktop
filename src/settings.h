@@ -17,6 +17,7 @@ struct Profile {
     MeteredState meterOriginal;
     bool autoMeter = false, meterNotify = true;
     Id meterRestored = 0;
+    std::string verifiedAccountKey;
     LoginDraft draft;
     Automation automation;
     SessionSettings flags;

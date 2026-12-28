@@ -82,9 +82,27 @@ Open **Data Usage → Monitoring**. Both features are off by default.
 
 **Disable** returns to manual elevation. **Enable** resumes scheduled launches. **Remove** deletes the task and its installed collector while keeping your history. After a built-in update, the client offers to replace a changed collector only when application monitoring and the task are enabled. You can still disable or remove the task when monitoring is off. You can use **Update** later. Task changes and file replacement may require UAC. Updating preserves the enabled or disabled state.
 
+**Apply** next to **Close** saves the current tab. An asterisk marks tabs with unsaved changes.
+
+The updated collector shows dedicated `svchost.exe` services on separate rows. Shared or unidentified services and older records stay under **svchost.exe (unattributed)**. An exclusion for `svchost.exe` covers all these rows.
+
 ### Application traffic exclusions
 
 Open **Data Usage → Monitoring → Applications** and click **Add exclusion**. Browse for an EXE, choose a running process or type its filename. Matching ignores case and folder paths.
+
+Monitoring stays enabled across profile changes. The upper text box accepts one global rule per line. For example, enter both lines below to exclude traffic to either subnet on any account, over Wi-Fi or Ethernet.
+
+```text
+*@192.168.1.0/24
+*@10.0.0.0/24
+```
+
+The **Restricted exclusions** table shows the rule, accounts and network. Select a row and click **Remove** to delete it. Click **Apply** to save. Each rule can have two independent conditions.
+
+- **Accounts**. Select one or more verified Dualog accounts from known profiles and loaded history. Leave the selection empty for all accounts.
+- **Network**. Choose all networks or one Windows network. For example, exclude Outlook for two work accounts on the office network only. Traffic still counts for your personal account or on another network. A restricted rule does not match if the required account or network is unknown.
+
+In the destination picker, **Current network** adds the selected IPv4 and IPv6 subnets of the monitored adapter as fixed address ranges. To restrict the rule to a particular Windows network even when subnets overlap, also set **Network**. DNS rules check both A and AAAA records. Existing rules continue to apply across all accounts and networks.
 
 To exclude only some traffic, select **Only specified destinations** and click **Add destination**. Choose an IP address, a network with a prefix length, or a DNS name. IPv4 and IPv6 are supported. You can also enter several destinations manually, one per line. Click **Add**, then **Apply**.
 

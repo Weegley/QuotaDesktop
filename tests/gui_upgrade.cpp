@@ -50,6 +50,28 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         frame = new Frame(std::move(p), false, true);
         require(!frame->IsShown() && !frame->trafficWriter && !frame->job.valid());
         {
+            IP_ADAPTER_UNICAST_ADDRESS entry{};
+            entry.DadState = IpDadStatePreferred;
+            entry.ValidLifetime = entry.PreferredLifetime = 600;
+            sockaddr_in v4{};
+            v4.sin_family = AF_INET;
+            entry.Address = {reinterpret_cast<sockaddr*>(&v4), sizeof(v4)};
+            entry.OnLinkPrefixLength = 21;
+            require(InetPtonA(AF_INET, "10.12.31.50", &v4.sin_addr) == 1);
+            require(assignedNetwork(entry) == "10.12.24.0/21");
+            entry.OnLinkPrefixLength = 0;
+            require(assignedNetwork(entry).empty());
+            entry.OnLinkPrefixLength = 16;
+            require(InetPtonA(AF_INET, "169.254.3.5", &v4.sin_addr) == 1 && assignedNetwork(entry).empty());
+            sockaddr_in6 v6{};
+            v6.sin6_family = AF_INET6;
+            entry.Address = {reinterpret_cast<sockaddr*>(&v6), sizeof(v6)};
+            entry.OnLinkPrefixLength = 57;
+            require(InetPtonA(AF_INET6, "fd01:2:3:abff::1", &v6.sin6_addr) == 1);
+            require(assignedNetwork(entry) == "fd01:2:3:ab80::/57");
+            entry.DadState = IpDadStateTentative;
+            require(assignedNetwork(entry).empty());
+            require(currentNetworks("").empty());
             wxTextCtrl draft(frame, wxID_ANY, "old.exe", wxDefaultPosition, wxDefaultSize, wxTE_MULTILINE);
             struct AddRule final : wxModalDialogHook {
                 int warnings = 0, destinations = 0;
@@ -61,10 +83,13 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                     if (dialog->GetTitle() == "Add destination") {
                         dialog->CallAfter([dialog, this] {
                             wxChoice* type = nullptr;
+                            wxCheckListBox* subnets = nullptr;
                             wxTextCtrl *address = nullptr, *prefix = nullptr;
                             for (auto child : dialog->GetChildren()) {
                                 if (auto choice = wxDynamicCast(child, wxChoice))
                                     type = choice;
+                                if (auto list = wxDynamicCast(child, wxCheckListBox))
+                                    subnets = list;
                                 if (auto input = wxDynamicCast(child, wxTextCtrl)) {
                                     if (address)
                                         prefix = input;
@@ -72,7 +97,7 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                                         address = input;
                                 }
                             }
-                            require(type && address && prefix);
+                            require(type && subnets && address && prefix);
                             auto select = [&](int index) {
                                 type->SetSelection(index);
                                 wxCommandEvent event(wxEVT_CHOICE, type->GetId());
@@ -80,6 +105,21 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                                 type->GetEventHandler()->ProcessEvent(event);
                             };
                             if (++destinations == 1) {
+                                select(3);
+                                require(type->GetStringSelection() == "Current network");
+                                require(subnets->IsShown() && !subnets->GetCount() && !address->IsShown());
+                                require(!dialog->FindWindow(wxID_OK)->IsEnabled());
+                                wxArrayString dual;
+                                dual.Add("10.12.24.0/21");
+                                dual.Add("fd01:2:3:ab80::/57");
+                                previewSubnets(subnets, dual);
+                                auto checked = selectedSubnets(subnets);
+                                require(checked.size() == 2 && checked[0] == dual[0] && checked[1] == dual[1]);
+                                subnets->Check(0, false);
+                                checked = selectedSubnets(subnets);
+                                require(checked.size() == 1 && checked[0] == dual[1]);
+                                select(0);
+                                require(dialog->FindWindow(wxID_OK)->IsEnabled() && address->IsShown());
                                 address->SetValue("192.0.2.8");
                                 dialog->EndModal(wxID_CANCEL);
                                 return;
@@ -149,9 +189,63 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             require(draft.GetValue() == "old.exe\nsync.exe@192.0.2.1\nsync.exe@2001:db8::/32\nsync.exe@dualog.pc");
             require(wizard.warnings == 2 && frame->prefs.appRules.empty());
             wizard.Unregister();
+            struct ScopedRule final : wxModalDialogHook {
+                int Enter(wxDialog* dialog) override {
+                    if (auto choose = dynamic_cast<wxMultiChoiceDialog*>(dialog)) {
+                        choose->CallAfter([choose] {
+                            wxArrayInt selected;
+                            selected.Add(0);
+                            selected.Add(1);
+                            choose->SetSelections(selected);
+                            click(choose->FindWindow(wxID_OK));
+                        });
+                        return wxID_NONE;
+                    }
+                    require(dialog->GetTitle() == "Add exclusion");
+                    dialog->CallAfter([dialog] {
+                        wxChoice* network = nullptr;
+                        for (auto child : dialog->GetChildren()) {
+                            if (auto choice = wxDynamicCast(child, wxChoice))
+                                network = choice;
+                            if (auto input = wxDynamicCast(child, wxTextCtrl))
+                                input->SetValue(input->IsMultiLine() ? "192.0.2.1\n2001:db8::/32" : "sync.exe");
+                            if (auto box = wxDynamicCast(child, wxCheckBox);
+                                box && box->GetLabel() == "Only specified destinations")
+                                box->SetValue(true);
+                        }
+                        require(network && network->GetStringSelection() == "All networks");
+                        require(network->SetStringSelection("Ship"));
+                        click(findButton(dialog, W("Accounts…")));
+                        click(dialog->FindWindow(wxID_OK));
+                    });
+                    return wxID_NONE;
+                }
+            } scoped;
+            const std::string a(64, 'a'), b(64, 'b'), guid = "{12345678-1234-1234-ABCD-123456789ABC}";
+            scoped.Register();
+            draft.SetValue("sync.exe@192.0.2.1");
+            addExclusion(frame, &draft, false, {}, {{a, "First"}, {b, "Second"}, {std::string(64, 'c'), "Third"}},
+                         {{guid, "Ship"}});
+            scoped.Unregister();
+            const auto suffix = "|accounts=" + a + "," + b + "|network=" + guid;
+            require(S(draft.GetValue()) == "sync.exe@192.0.2.1\nsync.exe@192.0.2.1" + suffix +
+                                             "\nsync.exe@2001:db8::/32" + suffix);
+            require(frame->prefs.appRules.empty());
         }
         struct ChartTest final : wxModalDialogHook {
             int Enter(wxDialog* dialog) override {
+                if (dialog->GetTitle() == "Add exclusion") {
+                    wxChoice* networks = nullptr;
+                    for (auto child : dialog->GetChildren())
+                        if (auto choice = wxDynamicCast(child, wxChoice))
+                            networks = choice;
+                    require(networks && networks->GetCount() == 2 && networks->GetString(1) == "Ship");
+                    return wxID_CANCEL;
+                }
+                if (auto message = dynamic_cast<wxMessageDialog*>(dialog)) {
+                    require(message->GetMessage().Contains("Discard"));
+                    return wxID_NO;
+                }
                 require(dialog->GetTitle() == "Monitoring");
                 dialog->CallAfter([dialog] {
                     auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
@@ -173,6 +267,47 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                         graph->Update();
                         require(graph->GetClientSize().x == width + (delta > 0 ? delta : 0));
                     }
+                    auto apply = dialog->FindWindow(wxID_APPLY);
+                    auto close = dialog->FindWindow(wxID_CLOSE);
+                    require(apply && close && apply->GetParent() == dialog && !apply->IsEnabled());
+                    tabs->SetSelection(1);
+                    wxTextCtrl* draft = nullptr;
+                    for (auto child : tabs->GetPage(1)->GetChildren())
+                        if (auto input = wxDynamicCast(child, wxTextCtrl))
+                            draft = input;
+                    require(draft && draft->IsEmpty());
+                    click(findButton(tabs->GetPage(1), W("Add exclusion…")));
+                    wxListCtrl* restricted = nullptr;
+                    for (auto child : tabs->GetPage(1)->GetChildren())
+                        if (auto list = wxDynamicCast(child, wxListCtrl))
+                            restricted = list;
+                    require(restricted && restricted->GetColumnCount() == 3 && restricted->GetItemCount() == 1);
+                    require(restricted->GetItemText(0, 0) == "local.exe" &&
+                            restricted->GetItemText(0, 1) == "aaaaaaaa" &&
+                            restricted->GetItemText(0, 2) == "All networks");
+                    const int oldWidth = restricted->GetColumnWidth(1);
+                    dialog->SetSize(dialog->GetSize() + wxSize(150, 0));
+                    dialog->Layout();
+                    require(restricted->GetColumnWidth(1) > oldWidth);
+                    draft->SetValue("sync.exe@dualog.pc");
+                    require(apply->IsEnabled() && tabs->GetPageText(1).EndsWith("*"));
+                    tabs->SetSelection(2);
+                    require(!apply->IsEnabled());
+                    click(close);
+                    require(dialog->IsModal() && draft->GetValue() == "sync.exe@dualog.pc");
+                    tabs->SetSelection(1);
+                    click(apply);
+                    require(!apply->IsEnabled() && !tabs->GetPageText(1).EndsWith("*"));
+                    require(loadSettings(configPath()).appRules == "sync.exe@dualog.pc\nlocal.exe|accounts=" + std::string(64, 'a'));
+                    restricted->SetItemState(0, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+                    require(findButton(tabs->GetPage(1), "Remove")->IsEnabled());
+                    click(findButton(tabs->GetPage(1), "Remove"));
+                    require(restricted->GetItemCount() == 0 && apply->IsEnabled());
+                    click(apply);
+                    require(loadSettings(configPath()).appRules == "sync.exe@dualog.pc");
+                    draft->Clear();
+                    click(apply);
+                    tabs->SetSelection(0);
                     // Change range rapidly, then close with a pending read.
                     for (int index : {1, 0, 1}) {
                         mode->SetSelection(index);
@@ -180,14 +315,20 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                         event.SetEventObject(mode);
                         mode->GetEventHandler()->ProcessEvent(event);
                     }
-                    dialog->EndModal(wxID_CLOSE);
+                    click(close);
                 });
                 return wxID_NONE;
             }
         } chart;
+        frame->prefs.appRules = "local.exe|accounts=" + std::string(64, 'a');
+        const auto originalProfile = frame->profile();
+        frame->profile().network = "adapter|server|{11111111-1111-1111-1111-111111111111}|Ship";
+        frame->profile().ssid = "Ship";
+        frame->profile().meterOriginal = {"adapter", "{22222222-2222-2222-2222-222222222222}", "Ship", 1, 2};
         chart.Register();
         frame->monitorDialog();
         chart.Unregister();
+        frame->profile() = originalProfile;
         // Exercise the real activation/rollback path with denied ETW permission and simulated UAC refusal.
         struct PermissionDialog final : wxModalDialogHook {
             int answer = wxID_CANCEL;

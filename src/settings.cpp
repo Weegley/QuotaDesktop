@@ -18,7 +18,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginDraft, active, server, user
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MeteredState, adapter, network, profile, cost, source)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flags, warning, name, server, username,
                                                 encrypted, trusted, network, adapter, ssid, remember, keepWifi,
-                                                loggedOut, disableKeepAlive, meterOriginal, autoMeter, meterNotify, meterRestored)
+                                                loggedOut, disableKeepAlive, meterOriginal, autoMeter, meterNotify, meterRestored,
+                                                verifiedAccountKey)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
@@ -114,6 +115,7 @@ Preferences loadSettings(const fs::path& path) {
         f.flags.pollSeconds = std::clamp(f.flags.pollSeconds, 5, 120);
         if (!f.remember) {
             f.draft = {};
+            f.verifiedAccountKey.clear();
             f.username.clear();
             f.encrypted.clear();
         }
@@ -132,6 +134,7 @@ void saveSettings(const Preferences& prefs, const fs::path& path) {
     for (auto& f : clean.profiles)
         if (!f.remember) {
             f.draft = {};
+            f.verifiedAccountKey.clear();
             f.username.clear();
             f.encrypted.clear();
         }
@@ -174,6 +177,7 @@ void Profile::setAccount(const std::string& address, const std::string& login) {
     if (!remember || username != login)
         encrypted.clear();
     if (server != address || username != login) {
+        verifiedAccountKey.clear();
         trusted.clear();
         network.clear();
         loggedOut = true;
@@ -193,6 +197,7 @@ Profile copyProfile(const Profile& source, std::string name) {
         copy.encrypted.clear();
     // Never transfer a session or authorize an unverified target network.
     copy.network.clear();
+    copy.verifiedAccountKey.clear();
     copy.trusted.clear();
     copy.paused = copy.manualLogout = copy.loggedOut = false;
     copy.pausedSession = 0;
@@ -246,14 +251,19 @@ void settingsTests() {
     check(!migrated.appLog && !migrated.current().autoMeter);
     auto watch = migrated;
     watch.appLog = watch.trafficLog = watch.current().autoMeter = true;
-    watch.appRules = "outlook.exe@192.0.2.1";
+    watch.current().verifiedAccountKey = std::string(64, 'a');
+    watch.appRules = "outlook.exe@192.0.2.1|accounts=" + watch.current().verifiedAccountKey;
     watch.current().meterOriginal = {"guid","network","profile",1,2};
     watch.current().meterRestored = 77;
     saveSettings(watch,file);
     auto loadedWatch = loadSettings(file);
     check(loadedWatch.appLog && loadedWatch.appRules == watch.appRules && loadedWatch.current().autoMeter &&
           loadedWatch.current().meterOriginal == watch.current().meterOriginal && loadedWatch.current().meterRestored == 77);
+    check(loadedWatch.current().verifiedAccountKey == watch.current().verifiedAccountKey);
     auto cloned = copyProfile(loadedWatch.current(),"copy");
+    check(cloned.verifiedAccountKey.empty());
+    loadedWatch.current().setAccount("dualog.pc", "second");
+    check(loadedWatch.current().verifiedAccountKey.empty());
     check(!cloned.autoMeter && cloned.meterOriginal.adapter.empty() && !cloned.meterRestored);
     check(!migrated.trafficLog && !migrated.notifyDevices && migrated.whitelists.empty());
     std::ofstream(file) << R"({"whitelists":{"a":{"192.0.2.1":"Мостик","192.0.2.1/24":"bad",

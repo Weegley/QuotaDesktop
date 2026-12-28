@@ -1,8 +1,10 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#include <objbase.h>
 #include "app_usage.h"
 #include <nlohmann/json.hpp>
 #include <charconv>
+#include <cstring>
 #include <fstream>
 #include <sstream>
 #include <ctime>
@@ -38,6 +40,47 @@ bool validDestinationHost(std::string_view host) {
         host.remove_prefix(dot + 1);
     }
 }
+bool parseScopes(std::string_view suffix, Exclusion& rule) {
+    while (!suffix.empty()) {
+        suffix.remove_prefix(1); // '|'
+        const auto next = suffix.find('|');
+        auto field = suffix.substr(0, next);
+        if (field.starts_with("accounts=") && rule.accounts.empty()) {
+            field.remove_prefix(9);
+            for (;;) {
+                auto comma = field.find(',');
+                auto key = field.substr(0, comma);
+                if (key.size() != 64 || key.find_first_not_of("0123456789abcdefABCDEF") != key.npos)
+                    return false;
+                auto& normalized = rule.accounts.emplace_back(key);
+                for (char& c : normalized)
+                    if (c >= 'A' && c <= 'F')
+                        c += 'a' - 'A';
+                if (comma == field.npos)
+                    break;
+                field.remove_prefix(comma + 1);
+            }
+            std::sort(rule.accounts.begin(), rule.accounts.end());
+            if (std::adjacent_find(rule.accounts.begin(), rule.accounts.end()) != rule.accounts.end())
+                return false;
+        } else if (field.starts_with("network=") && rule.network.empty()) {
+            field.remove_prefix(8);
+            GUID guid{};
+            wchar_t text[39]{};
+            if (field.size() != 38 || field.front() != '{' || field.back() != '}' ||
+                FAILED(CLSIDFromString(std::wstring(field.begin(), field.end()).c_str(), &guid)) ||
+                guid == GUID_NULL || !StringFromGUID2(guid, text, 39))
+                return false;
+            for (int i = 0; i < 38; ++i)
+                rule.network.push_back(static_cast<char>(text[i]));
+        } else
+            return false;
+        if (next == suffix.npos)
+            break;
+        suffix.remove_prefix(next);
+    }
+    return true;
+}
 } // namespace
 std::vector<Exclusion> exclusions(const std::string& lines) {
     std::vector<Exclusion> result;
@@ -49,10 +92,17 @@ std::vector<Exclusion> exclusions(const std::string& lines) {
         line.erase(line.find_last_not_of(" \r\t") + 1);
         if (line.empty())
             continue;
-        if (line.size() > 1100 || result.size() >= 128 || line.find('\0') != line.npos)
+        if (line.size() > 8192 || result.size() >= 128 || line.find('\0') != line.npos)
+            invalid();
+        Exclusion rule;
+        if (auto scope = line.find('|'); scope != line.npos) {
+            if (!parseScopes(std::string_view(line).substr(scope), rule))
+                invalid();
+            line.resize(scope);
+        }
+        if (line.size() > 1100)
             invalid();
         const auto at = line.rfind('@');
-        Exclusion rule;
         rule.app = lowerName(line.substr(0, at));
         if (rule.app != "*" && (!rule.app.ends_with(".exe") || rule.app.size() == 4 ||
                                 rule.app.find_first_of("*?\\/:<>|\"") != line.npos))
@@ -84,6 +134,13 @@ std::vector<Exclusion> exclusions(const std::string& lines) {
     }
     return result;
 }
+bool Exclusion::applies(const std::string& accountKey, const std::string& networkKey) const {
+    if (!network.empty() && _stricmp(network.c_str(), networkKey.c_str()))
+        return false;
+    return accounts.empty() ||
+           std::binary_search(accounts.begin(), accounts.end(), accountKey,
+                              [](const auto& a, const auto& b) { return _stricmp(a.c_str(), b.c_str()) < 0; });
+}
 bool Exclusion::matches(const std::string& name, const std::string& remote) const {
     if (app != "*" && app != name)
         return false;
@@ -107,27 +164,47 @@ std::string utcTime(Id utc) {
         return {};
     return text;
 }
-void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules) {
+void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, const AppTimeline& networks) {
     lost += batch.lost;
     buffers += batch.lostBuffers;
     sampled |= batch.running || !batch.flows.empty() || lost || buffers;
     for (auto& flow : batch.flows) {
-        auto name = lowerName(flow.app);
-        auto& entry = apps[apps.size() >= 512 && !apps.contains(name) ? std::string{} : name];
+        // A colon cannot occur in a Windows executable basename. Only the collector
+        // adds this suffix, and executable-wide rules must still apply to every service.
+        const bool service = flow.app.starts_with("svchost.exe:");
+        auto name = service ? std::string("svchost.exe") : lowerName(flow.app);
+        const auto& key = service ? flow.app : name;
+        auto& entry = apps[apps.size() >= 512 && !apps.contains(key) ? std::string{} : key];
         entry.rx += flow.received;
         entry.tx += flow.sent;
-        if (std::any_of(rules.begin(), rules.end(), [&](auto& rule) { return rule.matches(name, flow.remote); }))
+        if (rules.empty())
+            continue;
+        // A single account minute can contain flows from both sides of a network switch.
+        const auto network = flow.secondUtc ? networks.at(flow.secondUtc, 1) : networks.at(flow.minuteUtc, 60);
+        if (std::any_of(rules.begin(), rules.end(), [&](const auto& rule) {
+                return rule.applies(account.key, network.key) &&
+                       (rule.host.empty() || rule.resolvedNetwork == network.key) &&
+                       rule.matches(name, flow.remote);
+            }))
             entry.excluded += flow.received + flow.sent;
     }
 }
 void AppTimeline::select(Id utc, AppAccount account) {
-    if (!changes.empty() && utc < changes.rbegin()->first)
+    if (lastObservation && utc < *lastObservation)
         changes.clear();
+    lastObservation = utc;
     if (changes.empty() || changes.rbegin()->second != account)
         changes[utc] = std::move(account);
     // Retain a predecessor for late batches. Older events remain unassigned.
     while (changes.size() > 1 && std::next(changes.begin())->first < utc - 86400)
         changes.erase(changes.begin());
+}
+void AppTimeline::observe(Id utc, AppAccount value) {
+    // A polled change could have happened at any time since the previous sample.
+    // Keep both boundary seconds ambiguous, including two observations in one second.
+    if (lastObservation && *lastObservation < utc && !changes.empty() && changes.rbegin()->second.key != value.key)
+        select(*lastObservation, {});
+    select(utc, std::move(value));
 }
 AppAccount AppTimeline::at(Id start, Id span) const {
     // A bucket covering a switch cannot be safely divided between accounts.
@@ -138,7 +215,7 @@ AppAccount AppTimeline::at(Id start, Id span) const {
 }
 // ETW buffers can arrive late, especially across sleep or a busy UI.
 void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
-                    const AppTimeline& timeline) {
+                    const AppTimeline& timeline, const AppTimeline& networks) {
     std::map<AppMinutes::key_type, AppBatch> split;
     const auto current = now / 60 * 60;
     if (batch.running || batch.lost || batch.lostBuffers) {
@@ -155,7 +232,7 @@ void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclu
         auto& sample = samples[stamp];
         sample.utc = stamp.first;
         sample.account = stamp.second;
-        sample.add(part, rules);
+        sample.add(part, rules, networks);
     }
 }
 TrafficRow AppMinute::encode(const std::string& adapter) const {

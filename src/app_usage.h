@@ -7,9 +7,13 @@
 namespace quota {
 struct Exclusion {
     std::string app, host;
+    std::vector<std::string> accounts; // Empty means all accounts, including unassigned traffic.
+    std::string network;               // Empty means all networks.
     std::vector<std::string> resolved; // Runtime DNS answers for the monitored adapter only.
+    std::string resolvedNetwork;
     std::array<unsigned char, 16> address{};
     int family = 0, bits = 0;
+    bool applies(const std::string& accountKey, const std::string& networkKey) const;
     bool matches(const std::string& name, const std::string& remote) const;
 };
 std::vector<Exclusion> exclusions(const std::string& lines);
@@ -24,9 +28,11 @@ struct AppAccount {
 };
 class AppTimeline {
     std::map<Id, AppAccount> changes;
+    std::optional<Id> lastObservation;
 
 public:
     void select(Id utc, AppAccount account);
+    void observe(Id utc, AppAccount value);
     AppAccount at(Id start, Id span) const;
 };
 struct AppMinute {
@@ -35,12 +41,12 @@ struct AppMinute {
     uint64_t lost = 0, buffers = 0;
     Id utc = 0;
     bool sampled = false;
-    void add(const AppBatch&, const std::vector<Exclusion>&);
+    void add(const AppBatch&, const std::vector<Exclusion>&, const AppTimeline& networks = {});
     TrafficRow encode(const std::string& adapter) const;
 };
 using AppMinutes = std::map<std::pair<Id, AppAccount>, AppMinute>;
 void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
-                    const AppTimeline& timeline = {});
+                    const AppTimeline& timeline = {}, const AppTimeline& networks = {});
 struct AppRange {
     Id day = 0;              // UTC midnight
     int days = 0;            // zero for hourly bars

@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winsvc.h>
 #include <evntrace.h>
 #include <evntcons.h>
 #include <iphlpapi.h>
@@ -29,6 +30,43 @@ Address address(const void* data, bool v6) {
     return result;
 }
 } // namespace
+
+Services dedicatedServices() {
+    SC_HANDLE manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!manager)
+        return {};
+    std::unique_ptr<std::remove_pointer_t<SC_HANDLE>, decltype(&CloseServiceHandle)> guard(manager,
+                                                                                           CloseServiceHandle);
+    // A partial enumeration isn't sufficient to tell whether a PID is shared.
+    constexpr DWORD capacity = 256 * 1024;
+    auto buffer = std::make_unique_for_overwrite<BYTE[]>(capacity);
+    DWORD needed = 0, count = 0;
+    if (!EnumServicesStatusExW(manager, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_ACTIVE, buffer.get(),
+                               capacity, &needed, &count, nullptr, nullptr))
+        return {};
+    const auto* records = reinterpret_cast<const ENUM_SERVICE_STATUS_PROCESSW*>(buffer.get());
+    Services result;
+    for (DWORD i = 0; i < count; ++i) {
+        const auto& entry = records[i];
+        const auto& status = entry.ServiceStatusProcess;
+        if (!status.dwProcessId)
+            continue;
+        auto [it, unique] = result.try_emplace(status.dwProcessId);
+        // Windows can report both service bits (0x30) for a split svchost.
+        if (!unique || status.dwCurrentState != SERVICE_RUNNING ||
+            !(status.dwServiceType & SERVICE_WIN32_OWN_PROCESS) || !entry.lpServiceName) {
+            it->second.clear();
+            continue;
+        }
+        char utf8[1024];
+        int n = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, entry.lpServiceName, -1, utf8, sizeof(utf8),
+                                    nullptr, nullptr);
+        if (n > 1 && n - 1 <= 1024 - 13)
+            it->second.assign(utf8, n - 1);
+    }
+    std::erase_if(result, [](const auto& item) { return item.second.empty(); });
+    return result;
+}
 
 static std::int64_t eventSecond(std::uint64_t fileTime) {
     constexpr std::uint64_t epoch = 116444736000000000ULL;
@@ -163,6 +201,7 @@ std::wstring imagePath(HANDLE process) {
 struct Process {
     std::uint64_t created = 0;
     std::string name;
+    bool serviceHost = false;
 };
 
 Process lookup(DWORD pid) {
@@ -180,7 +219,15 @@ Process lookup(DWORD pid) {
     char utf8[1024];
     int size = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.data(), int(name.size()), utf8,
                                    sizeof(utf8), nullptr, nullptr);
-    return {(std::uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime, std::string(utf8, size)};
+    bool serviceHost = false;
+    if (_wcsicmp(name.c_str(), L"svchost.exe") == 0) {
+        wchar_t system[MAX_PATH]{};
+        auto length = GetSystemDirectoryW(system, MAX_PATH);
+        serviceHost = length && length < MAX_PATH &&
+                      _wcsicmp(path.c_str(), (std::wstring(system) + L"\\svchost.exe").c_str()) == 0;
+    }
+    return {(std::uint64_t(created.dwHighDateTime) << 32) | created.dwLowDateTime, std::string(utf8, size),
+            serviceHost};
 }
 
 std::string ipText(const Address& ip) {
@@ -294,6 +341,7 @@ struct Consumer {
 
 struct Reporter {
     HANDLE pipe;
+    bool identifyServices;
     ULONG previousLost = 0, previousBuffers = 0;
     std::uint64_t lost = 0, buffers = 0;
 
@@ -326,9 +374,21 @@ struct Reporter {
         }
         DWORD lastPid = 0;
         Process process;
+        Services services;
+        bool enumerated = false;
         for (const auto& [key, total] : snapshot) {
             if (key.pid != lastPid) {
                 process = lookup(key.pid);
+                if (identifyServices && process.serviceHost) {
+                    if (!enumerated) {
+                        services = dedicatedServices();
+                        enumerated = true;
+                        // Revalidate the first PID after taking the service snapshot.
+                        process = lookup(key.pid);
+                    }
+                    if (auto found = services.find(key.pid); process.serviceHost && found != services.end())
+                        process.name = "svchost.exe:" + found->second;
+                }
                 lastPid = key.pid;
             }
             Message message{total.received, total.sent, 0, 0, key.local, key.remote, -key.secondUtc};
@@ -414,12 +474,12 @@ bool stopRequested(HANDLE parent, HANDLE pipe, DWORD timeout) {
            !PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) || available;
 }
 
-DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter) {
+DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter, bool services) {
     Consumer consumer;
     while (!stopRequested(parent, pipe, 0)) {
         if (DWORD error = consumer.refresh(adapter))
             return error;
-        Reporter reporter{pipe};
+        Reporter reporter{pipe, services};
         Message ready;
         if (!consumer.online) {
             // Do not hold a system trace session open while disconnected.
@@ -465,9 +525,9 @@ DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter) {
     return ERROR_SUCCESS;
 }
 constexpr ULONGLONG startupTimeout = 15000;
-constexpr char startSignal = 's';
+constexpr char startSignal = 's', serviceSignal = 'v';
 
-DWORD scheduledHandshake(HANDLE parent, HANDLE pipe) {
+DWORD scheduledHandshake(HANDLE parent, HANDLE pipe, bool& services) {
     // Wait for the UI to acquire a handle to the actual pipe client before
     // starting ETW. Even an immediate provider failure then has an exit code.
     auto deadline = GetTickCount64() + startupTimeout;
@@ -475,8 +535,9 @@ DWORD scheduledHandshake(HANDLE parent, HANDLE pipe) {
         char signal = 0;
         DWORD read = 0;
         if (ReadFile(pipe, &signal, 1, &read, nullptr)) {
-            if (read != 1 || signal != startSignal)
+            if (read != 1 || (signal != startSignal && signal != serviceSignal))
                 return ERROR_INVALID_DATA;
+            services = signal == serviceSignal;
             Handle token;
             TOKEN_ELEVATION elevation{};
             DWORD size = sizeof(elevation);
@@ -523,11 +584,12 @@ int runHelper(std::wstring_view argument, bool scheduled) try {
     DWORD mode = PIPE_READMODE_MESSAGE | PIPE_NOWAIT;
     if (!SetNamedPipeHandleState(pipe.value, &mode, nullptr, nullptr))
         return int(GetLastError());
+    bool services = !scheduled;
     if (scheduled) {
-        if (DWORD error = scheduledHandshake(parent.value, pipe.value))
+        if (DWORD error = scheduledHandshake(parent.value, pipe.value, services))
             return int(error);
     }
-    return int(collect(parent.value, pipe.value, adapter));
+    return int(collect(parent.value, pipe.value, adapter, services));
 } catch (...) {
     return ERROR_GEN_FAILURE;
 }
@@ -546,6 +608,7 @@ struct AppCollector::State {
     Handle pipe, process;
     ULONGLONG started = 0;
     bool connected = false;
+    char handshake = startSignal;
     std::wstring scheduledPath;
     AppBatch batch;
 
@@ -617,7 +680,7 @@ struct AppCollector::State {
             WaitForSingleObject(process.value, 0) != WAIT_TIMEOUT)
             return ERROR_ACCESS_DENIED;
         DWORD sent = 0;
-        if (!WriteFile(pipe.value, &startSignal, 1, &sent, nullptr) || sent != 1)
+        if (!WriteFile(pipe.value, &handshake, 1, &sent, nullptr) || sent != 1)
             return ERROR_BROKEN_PIPE;
         return ERROR_SUCCESS;
     }
@@ -715,9 +778,12 @@ AppCollector::~AppCollector() {
     }
 }
 
-void AppCollector::start(const std::string& adapterGuid, bool elevate, bool scheduled) {
+void AppCollector::start(const std::string& adapterGuid, bool elevate, bool scheduled, bool matchingHelper) {
     stop();
     state = std::make_unique<State>();
+    // Scheduled helpers can outlive a client upgrade. Keep the old payload for old peers.
+    if (matchingHelper)
+        state->handshake = serviceSignal;
     if (DWORD error = state->launch(std::wstring(adapterGuid.begin(), adapterGuid.end()), elevate, scheduled))
         state->finish(error);
 }

@@ -1,6 +1,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <winsvc.h>
 #include <iphlpapi.h>
 #include "ui.h"
 #include <wx/msgdlg.h>
@@ -12,14 +13,16 @@
 
 namespace quota {
 namespace {
-std::string interfaceKey(const std::string& adapter) {
+std::string monitoredNetwork(const std::string& adapter) {
     MIB_IF_ROW2 row{};
     GUID id{};
     if (adapter.size() != 38 || FAILED(CLSIDFromString(W(adapter).wc_str(), &id)) ||
         ConvertInterfaceGuidToLuid(&id, &row.InterfaceLuid) || GetIfEntry2(&row) ||
         row.OperStatus != IfOperStatusUp)
         return {};
-    return adapter + std::string(reinterpret_cast<const char*>(&row.NetworkGuid), sizeof(GUID));
+    id = row.NetworkGuid;
+    wchar_t text[40]{};
+    return id != GUID_NULL && StringFromGUID2(id, text, 40) ? S(text) : std::string{};
 }
 wxString winError(unsigned long code) {
     return wxString::Format("Win32 %lu  ", code) + wxSysErrorMsg(code);
@@ -99,7 +102,9 @@ void Frame::meterCheck() {
         return;
     if (time >= nextMeterNetwork) {
         nextMeterNetwork = time + 2s;
-        auto key = interfaceKey(p.meterOriginal.adapter);
+        auto key = monitoredNetwork(p.meterOriginal.adapter);
+        if (!key.empty())
+            key = p.meterOriginal.adapter + key;
         if (key != meterNetwork) {
             meterNetwork = std::move(key);
             nextMeter = {};
@@ -145,6 +150,8 @@ void Frame::monitorApps(bool stop, bool elevate) {
     try {
         const auto target = (!stop && appsEnabled()) ? monitorAdapter() : std::string{};
         const auto utc = Id(std::time(nullptr));
+        if (!appAdapter.empty())
+            appNetworks.observe(utc, {monitoredNetwork(appAdapter), {}});
         if (appWriter && appWriter->takeError())
             trafficError();
         if (appAdapter != target || elevate || cachedRules != prefs.appRules) {
@@ -157,7 +164,7 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     record(2, T("Collector stopped: ", "Сборщик остановлен: ") + winError(tail.error));
                     ++tail.lostBuffers;
                 }
-                accumulateApps(appMinutes, std::move(tail), appFilters, utc, appTimeline);
+                accumulateApps(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks);
                 flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
@@ -172,13 +179,17 @@ void Frame::monitorApps(bool stop, bool elevate) {
             }
             if (!target.empty() && appAdapter.empty()) {
                 TaskStatus task = TaskStatus::Missing;
-                const bool scheduled = !elevate && !collectorTaskStatus(task) && task == TaskStatus::Enabled;
+                bool changed = false;
+                const bool scheduled =
+                    !elevate && !collectorTaskStatus(task, &changed) && task == TaskStatus::Enabled;
                 debugLog->add(scheduled ? "collector launch=task"
                               : elevate ? "collector launch=admin"
                                         : "collector launch=user");
                 scheduledCollector = scheduled;
                 appTimeline.select(utc, own() && state.connected ? appAccount : AppAccount{});
-                collector.start(target, elevate, scheduled);
+                appNetworks = {};
+                appNetworks.observe(utc, {monitoredNetwork(target), {}});
+                collector.start(target, elevate, scheduled, scheduled && !changed);
                 appAdapter = target;
             }
         }
@@ -209,13 +220,14 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     : appRunning                ? T("Running", "Идёт сбор")
                                                 : T("Starting…", "Запуск…");
         if (appRunning) {
-            const auto missing = appDns.poll(appFilters, target);
+            const auto missing =
+                appDns.poll(appFilters, target, own() && state.connected ? appAccount.key : std::string{});
             if (missing)
-                appStatus += T(" • DNS names awaiting resolution ", " • Имена без IP-адреса ") +
-                             std::to_string(missing);
+                appStatus +=
+                    T(" • DNS names awaiting resolution ", " • Имена без IP-адреса ") + std::to_string(missing);
         }
         // A final batch can contain flows captured just before the adapter went down.
-        accumulateApps(appMinutes, std::move(batch), appFilters, utc, appTimeline);
+        accumulateApps(appMinutes, std::move(batch), appFilters, utc, appTimeline, appNetworks);
         if (!appRunning) {
             appDns.reset();
             for (auto& rule : appFilters)
@@ -379,6 +391,8 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
     } guard{*this};
     if (activate && !target.empty()) {
         monitorApps(true);
+        appNetworks = {};
+        appNetworks.observe(std::time(nullptr), {monitoredNetwork(target), {}});
         appTimeline = {};
         appTimeline.select(std::time(nullptr), own() && state.connected ? appAccount : AppAccount{});
         TaskStatus task = TaskStatus::Missing;
@@ -465,8 +479,10 @@ bool Frame::applyMonitoring(wxWindow* parent, const std::string& rules, bool ena
         cachedRules = rules;
         appFilters = exclusions(rules);
         guard.pending = false;
-        appDns.poll(appFilters, target);
-        accumulateApps(appMinutes, std::move(initial), appFilters, std::time(nullptr), appTimeline);
+        const auto now = std::time(nullptr);
+        appNetworks.observe(now, {monitoredNetwork(target), {}});
+        appDns.poll(appFilters, target, own() && state.connected ? appAccount.key : std::string{});
+        accumulateApps(appMinutes, std::move(initial), appFilters, now, appTimeline, appNetworks);
     } else if (appError)
         monitorApps(true);
     monitorApps();
@@ -683,20 +699,67 @@ void Frame::monitorDialog() {
     usageBox->Add(list, 1, wxEXPAND | wxTOP, 4);
     auto appDetail = label(usagePage, row(usageBox), " ", false, 1);
     note(usagePage, usageBox,
-         T("UTC. Click a day to see its hours. Click an hour for details, and again to reset. The graph excludes "
-           "matching traffic. Dualog includes all devices on the account.",
-           "Время UTC. Нажмите на день, чтобы открыть его по часам. Повторный щелчок по часу снимает выбор. "
-           "График учитывает исключения. Dualog включает все устройства аккаунта."));
+         T("UTC. Click a day to see its hours. Click an hour again to reset. Dedicated svchost.exe services "
+           "appear separately. Dualog includes all devices on the account.",
+           "Время UTC. Нажмите на день для просмотра по часам. Повторный щелчок по часу снимает выбор. "
+           "Службы с отдельным процессом svchost.exe показаны по именам. Dualog учитывает все устройства."));
     AppReport summary;
     std::future<AppReport> reading;
     std::stop_source cancelRead;
     bool readPending = false;
     wxTimer reportTimer(&dlg);
+    std::map<std::string, std::string> accountNames, networkNames;
+    for (const auto& p : prefs.profiles) {
+        if (p.verifiedAccountKey.size() == 64 && !p.username.empty())
+            accountNames[p.verifiedAccountKey] = p.username;
+        // The saved binding is adapter|server address|Windows network GUID|SSID.
+        auto separator = p.network.find('|');
+        if (separator != std::string::npos)
+            separator = p.network.find('|', separator + 1);
+        if (separator != std::string::npos && p.network.find('|', separator + 1) == separator + 39) {
+            auto id = p.network.substr(separator + 1, 38);
+            networkNames[id] = p.ssid.empty() ? p.name : p.ssid;
+        }
+    }
+    auto updateChoices = [&] {
+        if (!appAccount.key.empty())
+            accountNames[appAccount.key] = appAccount.label;
+        const auto current = monitoredNetwork(monitorAdapter());
+        if (!current.empty())
+            networkNames.try_emplace(current, S(T("Network", "Сеть")) + " (" + current.substr(1, 8) + ")");
+    };
+    updateChoices();
+    std::map<std::string, wxString> serviceLabels;
+    auto applicationLabel = [&](const std::string& name) {
+        if (name.empty())
+            return T("Unknown", "Неизвестно");
+        if (name == "svchost.exe")
+            return T("svchost.exe (unattributed)", "svchost.exe (без разбивки)");
+        if (!name.starts_with("svchost.exe:"))
+            return W(name);
+        auto [it, inserted] = serviceLabels.try_emplace(name);
+        if (inserted) {
+            const auto service = W(name.substr(sizeof("svchost.exe")));
+            it->second = service + " (svchost.exe)";
+            if (auto manager = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT)) {
+                wchar_t text[512]{};
+                DWORD count = DWORD(std::size(text));
+                const auto ok = GetServiceDisplayNameW(manager, service.wc_str(), text, &count);
+                CloseServiceHandle(manager);
+                if (ok && *text && service != text)
+                    it->second = service + W(" — ") + text;
+            }
+        }
+        return it->second;
+    };
     auto renderReport = [&] {
         if (!activeAccount.key.empty())
             summary.accounts[activeAccount.key] = activeAccount.label;
         if (accountFilter)
             summary.accounts.try_emplace(*accountFilter, S(accounts->GetStringSelection()));
+        for (const auto& [key, name] : summary.accounts)
+            if (key.size() == 64 && !name.empty())
+                accountNames[key] = name;
         accounts->Freeze();
         accounts->Clear();
         accounts->Append(T("All accounts on this PC", "Все аккаунты этого ПК"));
@@ -722,8 +785,7 @@ void Frame::monitorDialog() {
                   [](const auto& a, const auto& b) { return a.second.counted() > b.second.counted(); });
         uint64_t total = 0;
         for (const auto& [name, a] : items) {
-            auto index =
-                list->InsertItem(list->GetItemCount(), name.empty() ? T("Unknown", "Неизвестно") : W(name));
+            auto index = list->InsertItem(list->GetItemCount(), applicationLabel(name));
             list->SetItem(index, 1, mbText(a.rx));
             list->SetItem(index, 2, mbText(a.tx));
             list->SetItem(index, 3, mbText(a.excluded));
@@ -736,6 +798,7 @@ void Frame::monitorDialog() {
             total += a.counted();
         }
         list->SetColumnWidth(6, FromDIP(summary.range.days ? 108 : 64));
+        list->SetColumnWidth(0, FromDIP(serviceLabels.empty() ? 148 : 260));
         list->Thaw();
         auto number = [](bool known, double amount) { return known ? wxString::Format("%.2f", amount) : W("—"); };
         const auto h = summary.range.selected < 0 ? -1 : summary.range.selected - summary.range.first;
@@ -913,22 +976,122 @@ void Frame::monitorDialog() {
           "пакетов "
           "и адреса назначения не сохраняются."));
     auto exclusionRow = row(box);
-    label(apps, exclusionRow, T("Exclusions • one rule per line", "Исключения • по одному правилу на строку"),
+    label(apps, exclusionRow,
+          T("All accounts and networks • one rule per line",
+            "Для всех аккаунтов и сетей • по одному правилу на строку"),
           true, 1);
-    auto rules = new wxTextCtrl(apps, wxID_ANY, W(prefs.appRules), wxDefaultPosition, FromDIP(wxSize(280, 92)),
-                                wxTE_MULTILINE);
-    button(apps, exclusionRow, T("Add exclusion…", "Добавить исключение…"),
-           [&] { addExclusion(&dlg, rules, ru); });
+    auto rules = new wxTextCtrl(apps, wxID_ANY, {}, wxDefaultPosition, FromDIP(wxSize(280, 65)), wxTE_MULTILINE);
     rules->SetMaxLength(8192);
+    rules->SetToolTip("outlook.exe\nsync.exe@192.168.1.10\n*@dualog.pc");
     box->Add(rules, 1, wxEXPAND);
+    auto scopedRow = row(box);
+    label(apps, scopedRow, T("Restricted exclusions", "Исключения с условиями"), true, 1);
+    auto scoped = new wxListCtrl(apps, wxID_ANY, wxDefaultPosition, FromDIP(wxSize(280, 84)),
+                                 wxLC_REPORT | wxLC_SINGLE_SEL | wxLC_HRULES | wxLC_VRULES);
+    scoped->InsertColumn(0, T("Rule", "Правило"));
+    scoped->InsertColumn(1, T("Accounts", "Аккаунты"));
+    scoped->InsertColumn(2, T("Network", "Сеть"));
+    scoped->Bind(wxEVT_SIZE, [scoped](wxSizeEvent& event) {
+        const int width = std::max(scoped->FromDIP(360), scoped->GetClientSize().x - 2);
+        const int ruleWidth = width * 35 / 100;
+        const int accountWidth = width * 38 / 100;
+        scoped->SetColumnWidth(0, ruleWidth);
+        scoped->SetColumnWidth(1, accountWidth);
+        scoped->SetColumnWidth(2, width - ruleWidth - accountWidth);
+        event.Skip();
+    });
+    auto selectedRule = [scoped] {
+        return scoped->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED);
+    };
+    box->Add(scoped, 1, wxEXPAND);
+    std::vector<wxString> restricted;
+    auto combined = [&] {
+        auto text = rules->GetValue();
+        for (const auto& line : restricted) {
+            if (!text.empty() && !text.EndsWith("\n"))
+                text += "\n";
+            text += line;
+        }
+        return text;
+    };
+    auto choices = [](auto names) {
+        std::map<std::string, size_t> counts;
+        for (const auto& item : names)
+            ++counts[item.second];
+        for (auto& [key, name] : names)
+            if (counts.at(name) > 1)
+                name += " (" + key.substr(key.starts_with("{") ? 1 : 0, 8) + ")";
+        return names;
+    };
+    auto showRules = [&](const wxString& text) {
+        const auto users = choices(accountNames);
+        const auto nets = choices(networkNames);
+        restricted.clear();
+        scoped->DeleteAllItems();
+        wxArrayString global;
+        for (auto line : wxSplit(text, '\n', '\0')) {
+            if (line.Contains("|")) {
+                try {
+                    const auto parsed = exclusions(S(line));
+                    const auto& rule = parsed.at(0);
+                    wxString names;
+                    for (const auto& id : rule.accounts) {
+                        if (!names.empty())
+                            names += ", ";
+                        names += W(users.contains(id) ? users.at(id) : id.substr(0, 8));
+                    }
+                    auto net = rule.network.empty()
+                                   ? T("All networks", "Все сети")
+                                   : W(nets.contains(rule.network) ? nets.at(rule.network) : rule.network);
+                    const auto index = scoped->InsertItem(scoped->GetItemCount(), line.BeforeFirst('|'));
+                    scoped->SetItem(index, 1, names.empty() ? T("All accounts", "Все аккаунты") : names);
+                    scoped->SetItem(index, 2, net);
+                    restricted.push_back(line);
+                    continue;
+                } catch (const std::invalid_argument&) {
+                    // Keep invalid text editable so the user can correct it.
+                }
+            }
+            global.Add(line);
+        }
+        rules->SetValue(wxJoin(global, '\n', '\0'));
+    };
+    showRules(W(prefs.appRules));
+    auto savedRules = combined();
+    auto addRule = new wxButton(apps, wxID_ANY, T("Add exclusion…", "Добавить исключение…"));
+    exclusionRow->Add(addRule);
+    auto addSelected = [&] {
+        updateChoices();
+        wxTextCtrl draft(apps, wxID_ANY, combined(), wxDefaultPosition, wxDefaultSize, wxTE_MULTILINE);
+        draft.Hide();
+        auto nets = choices(networkNames);
+        const auto adapter = monitorAdapter();
+        if (auto it = nets.find(monitoredNetwork(adapter)); it != nets.end())
+            it->second += S(T(" (current)", " (текущая)"));
+        addExclusion(&dlg, &draft, ru, adapter, choices(accountNames), nets);
+        if (draft.GetValue() != combined())
+            showRules(draft.GetValue());
+    };
+    auto removeRule = new wxButton(apps, wxID_ANY, T("Remove", "Удалить"));
+    scopedRow->Add(removeRule);
+    auto removeSelected = [&] {
+        auto i = selectedRule();
+        if (i != wxNOT_FOUND) {
+            restricted.erase(restricted.begin() + i);
+            scoped->DeleteItem(i);
+        }
+    };
     note(apps, box,
-         T("Examples for any EXE", "Примеры для любых EXE") +
-             "\noutlook.exe\nsync.exe@192.168.1.10\n*@192.168.1.0/24\n*@dualog.pc\n" +
-             T("Changes affect new samples only. Adapter and Dualog totals stay unchanged.",
-               "Правила действуют на новые замеры. Счётчики адаптера и Dualog не меняются."));
+         T("Changes affect new samples only. Adapter and Dualog totals stay unchanged.",
+           "Правила действуют на новые замеры. Счётчики адаптера и Dualog не меняются."));
     auto buttons = row(box);
-    auto applyApps = button(apps, buttons, T("Apply", "Применить"), [&] {
-        auto text = S(rules->GetValue());
+    auto applyApps = [&] {
+        if (combined().size() > 8192) {
+            wxMessageBox(T("The list exceeds 8192 characters.", "Список превышает 8192 символа."), "Quota Desktop",
+                         wxOK | wxICON_WARNING, &dlg);
+            return;
+        }
+        auto text = S(combined());
         try {
             exclusions(text);
         } catch (const std::invalid_argument& e) {
@@ -938,7 +1101,9 @@ void Frame::monitorDialog() {
         }
         if (!applyMonitoring(&dlg, text, enable->GetValue()))
             enable->SetValue(prefs.appLog);
-    });
+        else
+            savedRules = combined();
+    };
     auto admin =
         button(apps, buttons, T("Run collector as administrator", "Запустить сборщик от администратора"), [&] {
             if (!demo && appsEnabled() && !monitorBusy &&
@@ -956,7 +1121,6 @@ void Frame::monitorDialog() {
                 monitorBusy = false;
             }
         });
-    applyApps->Enable(!demo);
     button(apps, row(box), T("Task Scheduler…", "Планировщик заданий…"), [&] {
         collectorSettings(&dlg);
     })->Enable(!demo);
@@ -990,12 +1154,17 @@ void Frame::monitorDialog() {
         if (demo)
             return;
         auto adapter = monitorAdapter();
+        // WinRT NetworkId and IP Helper NetworkGuid can differ on the same connection.
+        // Exclusions use the latter, just like traffic samples and scoped DNS queries.
+        const auto network = monitoredNetwork(adapter);
         auto err = adapter.empty() ? ERROR_NOT_CONNECTED : queryMetered(adapter, shown);
+        if (!err && !network.empty() && !shown.profile.empty() && network == monitoredNetwork(adapter))
+            networkNames[network] = shown.profile;
         meterStatus = err ? winError(err) : costName(shown);
     };
     query();
     auto netRow = row(body);
-    auto applyCost = button(net, netRow, T("Apply", "Применить"), [&] {
+    auto applyCost = [&] {
         auto next = prefs;
         auto& f = next.current();
         f.autoMeter = active->GetValue();
@@ -1036,7 +1205,7 @@ void Frame::monitorDialog() {
         nextMeter = {};
         meterError = 0;
         query();
-    });
+    };
     auto restoreCost = button(net, netRow, T("Restore original", "Вернуть исходный режим"), [&] {
         if (wxMessageBox(T("Stop automatic restoration and restore the original Windows setting?",
                            "Остановить контроль и вернуть исходный режим Windows?"),
@@ -1065,9 +1234,76 @@ void Frame::monitorDialog() {
         query();
     });
     button(net, netRow, T("Refresh", "Обновить"), [&] { query(); });
-    applyCost->Enable(!demo);
+    auto monitorFooter = new wxBoxSizer(wxHORIZONTAL);
+    outer->Add(monitorFooter, 0, wxEXPAND | wxLEFT | wxRIGHT | wxBOTTOM, 8);
+    auto hint = label(&dlg, monitorFooter, " ", false, 1);
+    auto apply = new wxButton(&dlg, wxID_APPLY, T("Apply", "Применить"));
+    auto close = new wxButton(&dlg, wxID_CLOSE, T("Close", "Закрыть"));
+    monitorFooter->Add(apply, 0, wxRIGHT, 6);
+    monitorFooter->Add(close);
+    dlg.SetEscapeId(wxID_CLOSE);
+    const auto appTitle = tabs->GetPageText(1), costTitle = tabs->GetPageText(2);
+    auto appsChanged = [&] { return enable->GetValue() != prefs.appLog || combined() != savedRules; };
+    auto costChanged = [&] {
+        return active->GetValue() != profile().autoMeter || alerts->GetValue() != profile().meterNotify;
+    };
+    auto retryApps = [&] { return appsEnabled() && appError != 0; };
+    auto updateFooter = [&] {
+        removeRule->Enable(selectedRule() != wxNOT_FOUND);
+        const bool a = !demo && appsChanged(), c = !demo && costChanged();
+        const int pageIndex = tabs->GetSelection();
+        const bool changed = (pageIndex == 1 && a) || (pageIndex == 2 && c);
+        apply->Enable(!demo && !monitorBusy && (changed || (pageIndex == 1 && retryApps())));
+        auto title = [&](int i, const wxString& text, bool dirty) {
+            const auto marked = dirty ? text + " *" : text;
+            if (tabs->GetPageText(i) != marked)
+                tabs->SetPageText(i, marked);
+        };
+        title(1, appTitle, a);
+        title(2, costTitle, c);
+        hint->SetLabel(changed  ? T("Apply saves this tab only", "Применить изменения на текущей вкладке")
+                       : a || c ? T("Unsaved changes on another tab", "Есть изменения на другой вкладке")
+                                : wxString{});
+    };
+    auto edited = [&](wxCommandEvent& event) {
+        updateFooter();
+        event.Skip();
+    };
+    for (auto field : {enable, active, alerts})
+        field->Bind(wxEVT_CHECKBOX, edited);
+    addRule->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+        addSelected();
+        updateFooter();
+    });
+    removeRule->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+        removeSelected();
+        updateFooter();
+    });
+    rules->Bind(wxEVT_TEXT, edited);
+    scoped->Bind(wxEVT_LIST_ITEM_SELECTED, edited);
+    scoped->Bind(wxEVT_LIST_ITEM_DESELECTED, edited);
+    apply->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+        if (!demo && !monitorBusy) {
+            if (tabs->GetSelection() == 1 && (appsChanged() || retryApps()))
+                applyApps();
+            else if (tabs->GetSelection() == 2 && costChanged())
+                applyCost();
+        }
+        updateFooter();
+    });
+    close->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { dlg.Close(); });
+    dlg.Bind(wxEVT_CLOSE_WINDOW, [&](wxCloseEvent& event) {
+        if (!demo && event.CanVeto() && (appsChanged() || costChanged()) &&
+            wxMessageBox(T("Discard unapplied changes and close?", "Закрыть окно без сохранения изменений?"),
+                         dlg.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &dlg) != wxYES) {
+            event.Veto();
+            return;
+        }
+        dlg.EndModal(wxID_CLOSE);
+    });
     auto lastQuery = Clock::now();
     auto live = [&] {
+        updateFooter();
         if (activeAccount != appAccount) {
             activeAccount = appAccount;
             accountFilter.reset();
@@ -1099,6 +1335,8 @@ void Frame::monitorDialog() {
     tabs->Bind(wxEVT_NOTEBOOK_PAGE_CHANGED, [&](wxBookCtrlEvent& event) {
         if (event.GetSelection() == 0)
             display();
+        if (event.GetSelection() == 1 && !restricted.empty())
+            showRules(combined());
         if (event.GetSelection() == 2) {
             query();
             lastQuery = Clock::now();
@@ -1109,8 +1347,6 @@ void Frame::monitorDialog() {
     wxTimer timerLocal(&dlg);
     dlg.Bind(wxEVT_TIMER, [&](wxTimerEvent&) { live(); }, timerLocal.GetId());
     timerLocal.Start(1000);
-    outer->Add(dlg.CreateButtonSizer(wxCLOSE), 0, wxALL | wxALIGN_RIGHT, 8);
-    dlg.FindWindow(wxID_CLOSE)->SetLabel(T("Close", "Закрыть"));
     layoutRange();
     dlg.SetClientSize(FromDIP(wxSize(660, 540)));
     dlg.SetMinSize(FromDIP(wxSize(550, 420)));

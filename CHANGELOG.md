@@ -1,3 +1,19 @@
+## v1.1.22
+
+### What's new
+
+- Limit an exclusion to selected Dualog accounts, a Windows network, or both. Review these rules in a table. Existing rules still apply everywhere.
+- Add the current adapter’s IPv4 and IPv6 subnets in one step. DNS exclusions handle IPv4-mapped IPv6 addresses.
+- Update the collector to see individual Windows services when svchost.exe hosts a single identifiable service. Older records remain grouped.
+- Apply now sits next to Close and saves the current monitoring tab. An asterisk marks unsaved changes.
+
+### Что нового
+
+- Исключения можно ограничить выбранными аккаунтами Dualog, одной сетью Windows или обоими условиями. Такие правила видны в отдельной таблице. Прежние правила продолжают действовать для всех аккаунтов и сетей.
+- В мастере можно сразу добавить подсети IPv4 и IPv6 текущего адаптера. Исключения по DNS учитывают и адреса IPv4, записанные в формате IPv6.
+- После обновления сборщика виден расход отдельных служб Windows, если службе можно однозначно сопоставить процесс svchost.exe. Старые записи остаются сгруппированными.
+- Кнопка «Применить» рядом с «Закрыть» сохраняет текущую вкладку мониторинга. Звёздочка отмечает несохранённые изменения.
+
 ## v1.1.21.24
 
 > [v1.1.21.24](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.21.24)

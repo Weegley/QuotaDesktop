@@ -471,6 +471,7 @@ void Frame::profileDialog(ProfileAction action) {
         fresh.warning = warning->GetValue();
         const bool verify = identity || rebind || newPassword;
         if (verify) {
+            fresh.verifiedAccountKey.clear();
             fresh.trusted.clear();
             fresh.network.clear();
         }

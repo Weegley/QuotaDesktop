@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstring>
+#include <iostream>
 
 // These test definitions satisfy the collector's task API from the test object.
 // The real scheduler implementation in the static library is never invoked.
@@ -138,17 +139,19 @@ int fixture(std::string_view arg, std::string_view mode) {
         return int(GetLastError());
     ULONG server = 0;
     assert(GetNamedPipeServerProcessId(pipe, &server) && std::to_string(server) == arg.substr(0, first));
+    bool service = false;
     if (mode != "--app-trace-helper") {
         char signal = 0;
         DWORD read = 0;
-        if (!ReadFile(pipe, &signal, 1, &read, nullptr) || read != 1 || signal != 's')
+        if (!ReadFile(pipe, &signal, 1, &read, nullptr) || read != 1 || (signal != 's' && signal != 'v'))
             return ERROR_ACCESS_DENIED;
+        service = signal == 'v';
         if (mode == "--fail")
             return ERROR_BAD_ENVIRONMENT; // Synthetic failure immediately after acknowledgement.
     }
     // Fixed wire prefix: received, sent, lost, lost buffers, local and remote
     // addresses, UTC minute and an idle flag. The UTF-8 basename, when known, follows.
-    std::array<std::uint8_t, 81> wire{21};
+    std::array<std::uint8_t, 110> wire{21};
     wire[8] = 10;
     wire[16] = 7;
     wire[24] = 2;
@@ -176,15 +179,17 @@ int fixture(std::string_view arg, std::string_view mode) {
     wire[16] = wire[24] = 0;
     constexpr auto second = -(testMinute + 23);
     std::memcpy(wire.data() + 64, &second, sizeof(second));
-    std::copy_n("test.exe", 8, wire.begin() + 73);
-    assert(WriteFile(pipe, wire.data(), DWORD(wire.size()), &written, nullptr) && written == wire.size());
+    std::string_view nameSent = service ? "svchost.exe:DoSvc" : "test.exe";
+    std::copy(nameSent.begin(), nameSent.end(), wire.begin() + 73);
+    DWORD length = 73 + DWORD(nameSent.size());
+    assert(WriteFile(pipe, wire.data(), length, &written, nullptr) && written == length);
     CloseHandle(pipe);
     return ERROR_SUCCESS;
 }
 
-void offlinePipe(bool scheduled) {
+void offlinePipe(bool scheduled, bool matching = false) {
     AppCollector collector;
-    collector.start(testGuid, false, scheduled);
+    collector.start(testGuid, false, scheduled, matching);
     auto deadline = GetTickCount64() + 5000;
     auto batch = collector.drain();
     while (!batch.error && !batch.running && GetTickCount64() < deadline) {
@@ -202,7 +207,7 @@ void offlinePipe(bool scheduled) {
     collector.stop();
     batch = collector.drain();
     assert(!batch.running && !batch.error && batch.flows.size() == 1);
-    assert(batch.flows.front().app == "test.exe" && !batch.unknown);
+    assert(batch.flows.front().app == (matching ? "svchost.exe:DoSvc" : "test.exe") && !batch.unknown);
     assert(batch.flows.front().minuteUtc == testMinute && batch.flows.front().secondUtc == testMinute + 23);
     assert(collector.drain().flows.empty());
     collector.start(idleGuid, false, scheduled);
@@ -254,7 +259,8 @@ void scheduledFailures() {
     assert(batch.running && !batch.error && batch.flows.size() == 1);
     collector.stop();
     batch = collector.drain();
-    assert(!batch.running && !batch.error && batch.flows.size() == 1 && batch.flows.front().app == "test.exe");
+    assert(!batch.running && !batch.error && batch.flows.size() == 1 &&
+           batch.flows.front().app == "test.exe");
 }
 
 void lifecycle() {
@@ -281,6 +287,11 @@ void lifecycle() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--services") {
+        for (const auto& [pid, name] : dedicatedServices())
+            std::cout << pid << " " << name << '\n';
+        return 0;
+    }
     if (argc == 3)
         return fixture(argv[2], argv[1]);
     eventTimestamps();
@@ -289,5 +300,6 @@ int main(int argc, char** argv) {
     lifecycle();
     offlinePipe(false);
     offlinePipe(true);
+    offlinePipe(true, true);
     scheduledFailures();
 }

@@ -566,6 +566,7 @@ void Frame::apply(Result result) {
                     refreshView();
                     return;
                 }
+                p.verifiedAccountKey.clear();
                 p.trusted = s.shipKey;
                 p.network = result.network;
                 p.loggedOut = true; // Verify the new binding before enabling automatic sign-in.

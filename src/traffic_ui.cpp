@@ -19,7 +19,10 @@ std::string Frame::trafficAccountKey() {
     if (verifiedAccount.empty())
         return {};
     try {
-        return Sha256(p.trusted + '\n' + verifiedAccount);
+        auto key = Sha256(p.trusted + '\n' + verifiedAccount);
+        if (p.remember && state.trusted && state.authenticated)
+            profile().verifiedAccountKey = key;
+        return key;
     } catch (...) {
         return {};
     }

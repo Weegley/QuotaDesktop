@@ -2,6 +2,7 @@
 #include <array>
 #include <cstdint>
 #include <memory>
+#include <map>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,7 +32,7 @@ public:
     AppCollector& operator=(const AppCollector&) = delete;
 
     // Called from one owner thread. Only an explicit elevated start can show UAC.
-    void start(const std::string& adapterGuid, bool elevate, bool scheduled = false);
+    void start(const std::string& adapterGuid, bool elevate, bool scheduled = false, bool matchingHelper = false);
     void stop();
     AppBatch drain();
 
@@ -45,6 +46,9 @@ int runScheduledCollector(std::wstring_view argument);
 
 // Platform-independent representation of Microsoft-Windows-Kernel-Network v0.
 namespace app_trace_detail {
+// Only running services with a dedicated process are attributed.
+using Services = std::map<unsigned long, std::string>;
+Services dedicatedServices();
 using Address = std::array<std::uint8_t, 16>; // IPv4 addresses use the IPv4-mapped prefix.
 struct Packet {
     Address source{}, destination{};

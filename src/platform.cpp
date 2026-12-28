@@ -30,6 +30,7 @@
 namespace quota {
 #ifdef QUOTA_TEST_NO_WLAN
 extern std::vector<std::wstring> (*testSsids)(const std::string&);
+extern decltype(&DnsQueryEx) testDnsQuery;
 #endif
 namespace {
 
@@ -615,6 +616,8 @@ std::shared_ptr<DnsLookup> beginDns(const std::wstring& host, NET_IFINDEX select
     query.Version = DNS_QUERY_REQUEST_VERSION1;
     query.QueryName = lookup->host.c_str();
     query.QueryType = type;
+    // The interface selects the DNS servers, including IPv6-only servers.
+    // The requested record family is independent of the DNS transport.
     query.InterfaceIndex = selected;
     // Avoid another network's cached answer, suffixes and NetBIOS/LLMNR fallback.
     query.QueryOptions =
@@ -623,7 +626,12 @@ std::shared_ptr<DnsLookup> beginDns(const std::wstring& host, NET_IFINDEX select
     lookup->result.Version = DNS_QUERY_RESULTS_VERSION1;
     auto* owner = new std::shared_ptr<DnsLookup>(lookup);
     query.pQueryContext = owner;
-    auto status = DnsQueryEx(&query, &lookup->result, &lookup->cancel);
+    auto submit = &DnsQueryEx;
+#ifdef QUOTA_TEST_NO_WLAN
+    if (testDnsQuery)
+        submit = testDnsQuery;
+#endif
+    auto status = submit(&query, &lookup->result, &lookup->cancel);
     if (status != DNS_REQUEST_PENDING) {
         delete owner; // Synchronous completion has no callback.
         if (status != ERROR_SUCCESS)
@@ -734,9 +742,12 @@ struct DestinationDns::State {
                     continue;
                 char ip[INET6_ADDRSTRLEN]{};
                 const bool v4 = type == DNS_TYPE_A;
-                const void* bytes = v4 ? static_cast<const void*>(&r->Data.A.IpAddress)
-                                       : static_cast<const void*>(&r->Data.AAAA.Ip6Address);
-                if (!InetNtopA(v4 ? AF_INET : AF_INET6, bytes, ip, sizeof(ip)))
+                const auto* bytes = v4 ? reinterpret_cast<const BYTE*>(&r->Data.A.IpAddress)
+                                       : reinterpret_cast<const BYTE*>(&r->Data.AAAA.Ip6Address);
+                // ETW exposes IPv4-mapped addresses as dotted IPv4 text (see ipText).
+                static constexpr BYTE mapped[] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+                const bool mappedV4 = !v4 && std::equal(std::begin(mapped), std::end(mapped), bytes);
+                if (!InetNtopA(v4 || mappedV4 ? AF_INET : AF_INET6, bytes + (mappedV4 ? 12 : 0), ip, sizeof(ip)))
                     continue;
                 ttl = std::min(ttl, r->dwTtl);
                 if (std::find(addresses.begin(), addresses.end(), ip) == addresses.end())
@@ -751,15 +762,19 @@ struct DestinationDns::State {
     std::map<std::pair<std::string, WORD>, Entry> entries;
 };
 
-size_t DestinationDns::poll(std::vector<Exclusion>& rules, const std::string& adapter) {
+size_t DestinationDns::poll(std::vector<Exclusion>& rules, const std::string& adapter, const std::string& account) {
+    Interface current;
+    const bool available = std::any_of(rules.begin(), rules.end(), [](const auto& rule) {
+        return !rule.host.empty();
+    }) && current.select(adapter, {});
     std::set<std::string> names;
     for (auto& rule : rules) {
         rule.resolved.clear();
-        if (!rule.host.empty())
+        rule.resolvedNetwork.clear();
+        if (!rule.host.empty() && rule.applies(account, current.network))
             names.insert(rule.host);
     }
-    Interface current;
-    if (names.empty() || !current.select(adapter, {})) {
+    if (names.empty() || !available) {
         reset();
         return names.size();
     }
@@ -796,8 +811,9 @@ size_t DestinationDns::poll(std::vector<Exclusion>& rules, const std::string& ad
         entry.poll(now, key.second);
     }
     for (auto& rule : rules) {
-        if (rule.host.empty())
+        if (rule.host.empty() || !rule.applies(account, current.network))
             continue;
+        rule.resolvedNetwork = current.network;
         for (auto type : types) {
             const auto& ips = state->entries.at({rule.host, type}).addresses;
             rule.resolved.insert(rule.resolved.end(), ips.begin(), ips.end());

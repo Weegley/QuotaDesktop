@@ -17,7 +17,7 @@ class DestinationDns {
     std::shared_ptr<State> state;
 public:
     // Returns the number of distinct names without a usable address.
-    size_t poll(std::vector<Exclusion>& rules, const std::string& adapter);
+    size_t poll(std::vector<Exclusion>& rules, const std::string& adapter, const std::string& account = {});
     void reset() { state.reset(); }
 };
 struct Adapter {
