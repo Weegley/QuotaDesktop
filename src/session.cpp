@@ -25,13 +25,24 @@ bool Session::consumeWake(std::optional<ULONGLONG> current) {
         sleepMs = current;
     if (!wake.exchange(false))
         return false;
-    core.networkLost();
+    core.networkLost(true, beforeSleep.exchange(0));
     return true;
 }
 
 Session::Notice Session::connectionNotice(const Snapshot& old, const Snapshot& current) {
     if (!current.changed)
         return Notice::None;
+    if (current.acceptedStop)
+        pendingStop = current.acceptedStop;
+    // Dualog can acknowledge Logout before the active list reflects it.
+    if (pendingStop && current.ownerKnown) {
+        if (!current.connected) {
+            pendingLoss = pendingStop = 0;
+            return Notice::None;
+        }
+        if (current.sessionId != pendingStop)
+            pendingStop = 0;
+    }
     const bool wasConnected = old.connected && old.ownerKnown;
     if (pendingLoss) {
         const auto prior = pendingLoss;
@@ -339,15 +350,17 @@ void Frame::cancelHistory(bool forget) {
         historyJob = {};
         historyStop.reset();
     }
-    if (forget)
+    if (forget) {
+        nextUsage = {};
         historyReport = {};
-    else if (historyReport.loaded)
+    } else if (historyReport.loaded)
         historyReport.merge({});
 }
 
 void Frame::startHistory() {
     if (!session || !state.authenticated || !state.trusted || historyJob.valid() || session->wake)
         return;
+    nextUsage = Clock::now() + 60s;
     if (!historyReport.loaded && state.carrierId) {
         Carrier current;
         current.id = state.carrierId;
@@ -416,22 +429,88 @@ void Frame::pollHistory() {
         if (historyStop->load())
             report = {};
         historyReport.merge(std::move(report));
-        if (historyReport.failed)
+        if (historyReport.failed) {
+            nextUsage = Clock::now() + 60s;
             record(2, historyReport.timedOut ? T("Daily history timed out", "Истекло время ожидания истории по дням")
                                              : T("History unavailable or incomplete", "История недоступна или неполна"));
+        }
     }
     historyStop.reset();
     renderUsage();
     refreshView();
 }
 
+bool Frame::usageDue(Clock::time_point now) const {
+    return !prefs.compact && book->GetSelection() == 2 && !historyJob.valid() &&
+           (usagePending || (!demo && now >= nextUsage));
+}
+
 bool Frame::dispatchUsage() {
-    if (!usagePending || busy() || historyJob.valid() || !state.authenticated || !IsEnabled() || prefs.compact ||
-        book->GetSelection() != 2 || startupCheck)
+    if (!usageDue(Clock::now()) || busy() || !state.authenticated || startupCheck ||
+        (!demo && (!session || session->wake || !state.trusted || !IsShown() || IsIconized())) ||
+        (usagePending && !IsEnabled()))
         return false;
     run(Action::Usage);
     return true;
 }
+void Frame::suspendInternet() {
+    if (suspendUntil != Clock::time_point{} || !session || !profile().disconnectOnSleep || !own() ||
+        !state.connected || !state.sessionId || ip.empty() || dirty || profile().paused || profile().loginBlocked() ||
+        logoutIntent || session->wake || session->cancelled)
+        return;
+    // Windows can suspend the process after roughly two seconds. Never join a
+    // blocked worker or let a queued logout start after the machine wakes.
+    if (!job.valid() || pending == Action::Tick)
+        session->beforeSleep = state.sessionId;
+    const auto deadline = Clock::now() + 1500ms;
+    const auto bias = sleepTimeMs();
+    suspendUntil = Clock::now() + 5s; // Fallback if the resume broadcast is missed.
+    try {
+        if (job.valid()) {
+            if (pending != Action::Tick || job.wait_for(250ms) != std::future_status::ready) {
+                debugLog->add("suspend disconnect=skipped busy=1");
+                return;
+            }
+            // The core owns the latest verified state. Do not present a pre-sleep
+            // result or open a modal dialog from inside the power notification.
+            auto completed = job.get();
+            if (completed.source != session || !completed.snap.connected || completed.snap.sessionId != state.sessionId)
+                return;
+        }
+        pending = Action::Tick;
+        job = std::async(std::launch::async, [ctx = session, log = debugLog, expected = state.sessionId,
+                                              local = ip, network = profile().network, deadline, bias] {
+            auto expired = [&] {
+                const auto current = sleepTimeMs();
+                return ctx->cancelled || ctx->wake || Clock::now() >= deadline ||
+                       (bias && current && *current > *bias + 100);
+            };
+            auto& http = ctx->http;
+            if (!expired() && http.networkId() == network && http.localIp() == local) {
+                auto result = ctx->core.disconnectForSleep(expected, local, [&](const auto& method, const auto& path,
+                                                                               const auto& body) {
+                    if (expired())
+                        return Response{409, {}};
+                    return log->request(http, method, path, body, expired);
+                });
+                log->add(std::string("suspend disconnect=") +
+                         (result == Core::SleepStop::Accepted      ? "accepted"
+                          : result == Core::SleepStop::Unconfirmed ? "unconfirmed"
+                          : result == Core::SleepStop::Rejected    ? "rejected"
+                                                                   : "skipped"));
+            } else
+                log->add("suspend disconnect=skipped route_or_deadline=1");
+            Result done;
+            done.sleepWork = true;
+            return done;
+        });
+        if (job.wait_until(deadline) != std::future_status::ready)
+            debugLog->add("suspend disconnect=deadline");
+    } catch (...) {
+        debugLog->add("suspend disconnect=worker_error");
+    }
+}
+
 void Frame::run(Action a, Device target, bool stop) {
     if ((a == Action::Tick ? busy() : !ready()))
         return;
@@ -451,6 +530,7 @@ void Frame::run(Action a, Device target, bool stop) {
     Request r;
     r.action = a;
     r.requirePasswordCheck = a == Action::Login;
+    r.disconnectOnSleep = f.disconnectOnSleep;
     r.russian = ru;
     r.options = Options{f.automation, f.flags, f.remember};
     if (dirty || f.draft.active)
@@ -594,6 +674,11 @@ void Frame::run(Action a, Device target, bool stop) {
 void Frame::apply(Result result) {
     if (closing)
         return;
+    if (result.sleepWork) {
+        tick = {};
+        flushDebug();
+        return;
+    }
     auto& p = profile();
     auto& s = result.snap;
     auto a = pending;
@@ -726,8 +811,10 @@ void Frame::apply(Result result) {
     if (waiting)
         s.message = S(T("Waiting for the selected network adapter", "Ожидание выбранного сетевого адаптера"));
     const auto notice = session->connectionNotice(old, s);
-    if (notice == Session::Notice::Connected || notice == Session::Notice::Restored)
-        notify(notice == Session::Notice::Restored ? 2 : 0, T("Connected", "Подключено"));
+    const bool connectedNotice = notice == Session::Notice::Connected || notice == Session::Notice::Restored;
+    const auto connectedText = T("Connected", "Подключено");
+    if (connectedNotice)
+        notify(notice == Session::Notice::Restored ? 2 : 0, connectedText);
     else if (notice == Session::Notice::Lost)
         notify(1, waiting ? W(s.message) : !s.ownerKnown && s.error && !s.loggedOut
                       ? T("Could not verify the session with Dualog", "Не удалось проверить сессию в Dualog")
@@ -750,6 +837,7 @@ void Frame::apply(Result result) {
     if (s.loginFailed && !old.loginFailed)
         notify(8, W(s.message));
     if (!s.message.empty() && (a != Action::Tick || s.message != old.message) &&
+        !(connectedNotice && !s.error && W(s.message) == connectedText) &&
         !(waiting && (notice == Session::Notice::Pending || notice == Session::Notice::Lost)))
         record(s.error && !waiting ? 3 : 0, W(s.message));
     if (!result.reason.empty() && s.message != old.message)
@@ -852,6 +940,14 @@ void Frame::finishProfileCheck() {
 void Frame::poll() {
     if (modal || closing)
         return;
+    if (suspendUntil != Clock::time_point{}) {
+        if (Clock::now() < suspendUntil)
+            return;
+        suspendUntil = {};
+        if (session)
+            session->wake = true;
+        tick = {};
+    }
     struct Guard {
         bool& flag;
         ~Guard() { flag = false; }

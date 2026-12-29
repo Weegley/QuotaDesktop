@@ -228,7 +228,8 @@ void testSession() {
     f.now += 5;
     f.seconds = 3595;
     CHECK(!f.run(Action::Tick).lastRenew.empty() && f.posts.size() == 1);
-    CHECK(f.run(Action::Disconnect).paused && !f.online);
+    const auto stopped = f.run(Action::Disconnect);
+    CHECK(stopped.paused && !f.online && stopped.acceptedStop == f.session);
     f.req.options.autoConnect = true;
     f.now += 60;
     CHECK(!f.run(Action::Tick).connected && f.posts.size() == 2);
@@ -727,6 +728,131 @@ void testHire() {
     CHECK(hireRequest("2026-03-01T00:00:+1Z", "2026-04-01T00:00:00Z").empty());
     CHECK(!hireRequest("2028-02-29T00:00:00Z", "2028-03-01T00:00:00Z").empty());
 }
+void testSleepDisconnect() {
+    using Stop = Core::SleepStop;
+    auto init = [](Fixture& f) {
+        f.req.disconnectOnSleep = true;
+        f.req.options.autoConnect = f.req.options.autoReconnect = f.req.options.afterServer = false;
+        CHECK(f.run(Action::Tick).connected);
+    };
+    auto suspend = [](Fixture& f, bool loseResponse = false) {
+        const auto expected = f.core.countdown().sessionId;
+        return f.core.disconnectForSleep(expected, f.req.localIp, [&](const auto& m, const auto& p, const auto& b) {
+            auto response = f.serve(m, p, b);
+            return loseResponse && m == "POST" ? Response{} : response;
+        });
+    };
+    for (bool lost : {false, true}) {
+        Fixture f;
+        init(f);
+        CHECK(suspend(f, lost) == (lost ? Stop::Unconfirmed : Stop::Accepted));
+        CHECK(!f.online && f.auth && f.posts.size() == 1 && f.posts[0].starts_with("Internet/Login/Logout?"));
+        f.core.networkLost();
+        f.unavailable = true;
+        CHECK(!f.run(Action::Tick).reachable && f.posts.size() == 1);
+        f.unavailable = false;
+        f.now += 60;
+        auto s = f.run(Action::Tick);
+        CHECK(s.connected && s.quotaRead && s.debug.find("connect=wake") != std::string::npos);
+        CHECK(f.posts.size() == 2 && f.posts.back() == "Internet/Login");
+        f.core.networkLost();
+        CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
+    }
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        Fixture f;
+        init(f);
+        if (scenario == 0) f.foreign = true;
+        if (scenario == 1) ++f.session;
+        if (scenario == 2) f.missing = true;
+        if (scenario == 3) f.online = false;
+        if (scenario == 4) f.req.localIp = "192.0.2.99";
+        CHECK(suspend(f) == Stop::Skipped && f.posts.empty());
+    }
+    for (int scenario = 0; scenario < 6; ++scenario) {
+        Fixture f;
+        init(f);
+        CHECK(suspend(f) == Stop::Accepted);
+        f.core.networkLost();
+        if (scenario == 0) f.foreign = f.online = true;
+        if (scenario == 1) f.online = true;
+        if (scenario == 2) f.mb = f.limit;
+        if (scenario == 3) f.req.paused = true;
+        if (scenario == 4) f.req.disconnectOnSleep = false;
+        if (scenario == 5) f.usageTimeout = true;
+        f.run(Action::Tick);
+        CHECK(f.posts.size() == 1);
+    }
+    for (int reason : {2, 3}) {
+        Fixture denied;
+        init(denied);
+        auto result = denied.core.disconnectForSleep(denied.session, denied.req.localIp,
+            [&](const auto& m, const auto& p, const auto& b) {
+                if (m == "POST")
+                    return Response{};
+                return denied.serve(m, p, b);
+            });
+        CHECK(result == Stop::Unconfirmed && denied.online);
+        denied.stopReason = reason;
+        denied.online = false;
+        denied.core.networkLost();
+        CHECK(denied.run(Action::Tick).quotaBlocked && denied.posts.empty());
+    }
+    // A new DHCP lease must not create a second session while the original is active.
+    {
+        Fixture moved;
+        init(moved);
+        moved.core.networkLost(true);
+        auto request = moved.req;
+        request.localIp = "192.0.2.99";
+        request.options.autoReconnect = true;
+        moved.online = false;
+        moved.stopReason = 0;
+        for (int i = 0; i < 2; ++i) {
+            moved.now += 60;
+            auto result = moved.core.run(request, [&](const auto& m, const auto& p, const auto& b) {
+                return moved.serve(m, p, b);
+            });
+            CHECK(result.error && result.message == "Previous session still active" && moved.posts.empty());
+        }
+    }
+    // The adapter may have been powered down before the app could send a logout.
+    for (int reason : {2, 3, 4, 5}) {
+        Fixture asleep;
+        init(asleep);
+        asleep.now += 7200;
+        asleep.online = false;
+        asleep.stopReason = reason;
+        asleep.core.networkLost(true);
+        auto s = asleep.run(Action::Tick);
+        CHECK(s.connected == (reason == 5));
+        CHECK(asleep.posts.size() == (reason == 5 ? 1u : 0u));
+    }
+    for (bool same : {true, false}) {
+        Fixture interrupted;
+        init(interrupted);
+        interrupted.unavailable = true;
+        interrupted.now += 60;
+        CHECK(!interrupted.run(Action::Tick).ownerKnown);
+        interrupted.core.networkLost(true, interrupted.session + (same ? 0 : 1));
+        interrupted.now += 7200;
+        interrupted.unavailable = interrupted.online = false;
+        interrupted.stopReason = 5;
+        CHECK(interrupted.run(Action::Tick).connected == same);
+        CHECK(interrupted.posts.size() == (same ? 1u : 0u));
+    }
+    Fixture rejected;
+    init(rejected);
+    rejected.rejectDisconnect = true;
+    CHECK(suspend(rejected) == Stop::Rejected);
+    rejected.core.networkLost();
+    CHECK(rejected.run(Action::Tick).connected && rejected.posts.size() == 1);
+    Fixture idle;
+    idle.online = false;
+    idle.req.disconnectOnSleep = true;
+    CHECK(!idle.run(Action::Tick).connected && suspend(idle) == Stop::Skipped);
+    idle.core.networkLost();
+    CHECK(!idle.run(Action::Tick).connected && idle.posts.empty());
+}
 void testBackgroundUsage() {
     Fixture f;
     auto verified = f.run(Action::Tick);
@@ -1142,6 +1268,7 @@ int main(int argc, char** argv) {
         testQuotaTimeout();
         testProtection();
         testRestartNoQuota();
+        testSleepDisconnect();
         testWakeRecovery();
         testRecovery();
         testResumeAfterManualDisconnect();

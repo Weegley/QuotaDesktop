@@ -511,7 +511,51 @@ std::string hireRequest(std::string fromUtc, std::string toUtc) {
     return Json{{"fromDate", fromUtc}, {"toDate", toUtc}}.dump();
 }
 
-void Core::networkLost() {
+Core::SleepStop Core::disconnectForSleep(Id expected, const std::string& ip, const Transport& transport) {
+    if (!expected || expected != seenSession || sessionIp != ip || !state.connected || !state.ownerKnown ||
+        !state.trusted || !state.authenticated || state.foreign || state.loggedOut || state.paused ||
+        state.quotaBlocked || walletRetrySession || state.email.empty())
+        return SleepStop::Skipped;
+    try {
+        const Api api{transport};
+        const auto ship = api.get("Ship");
+        if (Json::array({field(ship, "id"), field(ship, "serial"), field(ship, "name")}).dump() != lastShip)
+            return SleepStop::Skipped;
+        Snapshot verified;
+        verified.email = state.email;
+        if (fold(str(api.get("Account/AccountInfo"), "email")) != fold(verified.email))
+            return SleepStop::Skipped;
+        observe(api, verified, ip, [] {});
+        if (!verified.connected || !verified.ownerKnown || verified.sessionId != expected)
+            return SleepStop::Skipped;
+        // A lost response can mean that the server already closed the session.
+        // Reconcile on wake, never repeat the logout or sign out of the portal.
+        auto reply = api.post("Internet/Login/Logout?ipAddress=" + ip);
+        if (reply.status && !accepted(reply))
+            return SleepStop::Rejected;
+        sleepSession = expected;
+        reconnect = Reconnect::Sleep;
+        // If the response was lost, the old status is needed to distinguish
+        // our logout from a server quota refusal during sleep.
+        if (reply.status)
+            seenSession = 0;
+        refreshSoon();
+        return reply.status ? SleepStop::Accepted : SleepStop::Unconfirmed;
+    } catch (const Failure&) {
+        return SleepStop::Skipped;
+    }
+}
+
+void Core::networkLost(bool wokeFromSleep, Id beforeSleep) {
+    // Windows may turn off the adapter before the suspend broadcast. Remember
+    // only a verified live session, and only allow expiry recovery in this case.
+    // An interrupted poll can clear ownerKnown before we consume the wake.
+    // The GUI's last confirmed ID must still match the worker's session.
+    if (wokeFromSleep && reconnect != Reconnect::Sleep && !state.foreign && !state.paused &&
+        !state.loggedOut && !state.quotaBlocked && !walletRetrySession &&
+        (beforeSleep ? beforeSleep == seenSession
+                     : state.connected && state.ownerKnown && state.authenticated && state.trusted))
+        sleepSession = seenSession;
     unavailableSession = quotaRecheckAt = 0;
     outage = seenSession != 0;
     nextPoll = nextQuota = retryAt = 0;
@@ -556,6 +600,13 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             networkLost();
         lastIp = r.localIp;
     }
+    if (!r.disconnectOnSleep || r.paused || r.loggedOut || action == Action::Login || action == Action::Logout ||
+        action == Action::Connect || action == Action::ChangePassword || action == Action::Probe ||
+        action == Action::Disconnect || (action == Action::DisconnectDevice && r.deviceIp == r.localIp)) {
+        sleepSession = 0;
+        if (reconnect == Reconnect::Sleep)
+            reconnect = Reconnect::None;
+    }
     // A pending retry may outlive a profile or tray setting change.
     if ((reconnect == Reconnect::Outage && !o.autoReconnect) || (reconnect == Reconnect::Server && !o.afterServer))
         reconnect = Reconnect::None;
@@ -573,6 +624,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
     const char* renewal = nullptr;
     bool retryScheduled = false;
     auto text = [&](const char* en, const char* ru) { return std::string(r.russian ? ru : en); };
+    Id acceptedStop = 0;
     auto finish = [&](std::string message = {}, bool error = false) {
         s.message = std::move(message);
         s.error = error;
@@ -580,6 +632,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             s.loggedOut = true;
         // A slow quota read can consume several seconds of the observed session.
         auto result = snapshotAt(timeNow());
+        result.acceptedStop = acceptedStop;
         if (s.changed) {
             // Manual requests may return before the quota branch (e.g. denied
             // wallet history). Keep the pending logout for this session only.
@@ -796,8 +849,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 auto reply = api.post("Internet/Login/Logout?ipAddress=" + ip);
                 if (!accepted(reply))
                     return fail("Disconnect not confirmed", "Отключение не подтверждено");
-                if (!device)
+                if (!device) {
+                    acceptedStop = expected;
                     seenSession = 0;
+                }
                 observeSession();
                 if (hasDevice(s.devices, expected, ip))
                     return fail("Waiting for disconnect", "Ожидание отключения");
@@ -814,6 +869,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         // Only a freshly verified local session can resume automatic connections.
         if (s.connected && s.ownerKnown && s.sessionId != r.pausedSession)
             s.paused = false;
+        if (s.foreign || s.connected)
+            sleepSession = 0;
         if (s.foreign) {
             reconnect = Reconnect::None;
             startup = resume = outage = awaitingLogin = false;
@@ -863,16 +920,21 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 throw Failure{-1};
             const auto reason = count(old, "status");
             debug << "stopReason=" << reason << " outage=" << outage << ' ';
+            // DHCP may change our address before Dualog closes the pre-sleep session.
+            if (reason == 0 && sleepSession == seenSession && sessionIp != r.localIp)
+                return fail("Previous session still active", "Предыдущая сессия ещё активна");
             if (reason == 0 && sessionIp != r.localIp) {
                 seenSession = 0;
                 reconnect = outage && o.autoReconnect && !s.paused ? Reconnect::Outage : Reconnect::None;
             } else if (reason <= 0)
                 return fail("Rechecking session", "Повторная проверка сессии");
+            const bool expiredDuringSleep = reason == 5 && sleepSession && sleepSession == seenSession;
             const auto lost = outage;
             outage = false;
             seenSession = 0;
             sessionEnded = true;
             if (reason == 2 || reason == 3) {
+                reconnect = Reconnect::None;
                 // A wake or a cable event alone is not evidence of a server outage.
                 checkNoQuota = reason == 2 && timeNow() <= unavailableUntil && interrupted == idOf(field(old, "id")) &&
                                sessionCarrier == s.carrierId && sessionIp == r.localIp &&
@@ -882,7 +944,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 refusedEnd = refusedCarrier == sessionCarrier ? sessionPeriodEnd : -1;
                 resume = !s.paused && action != Action::Connect && o.afterReset && refusedEnd >= 0;
             } else if (!s.paused && action != Action::Connect && reason > 0) {
-                if (reason == 4)
+                if (expiredDuringSleep || (reconnect == Reconnect::Sleep && reason == 4)) {
+                    reconnect = Reconnect::Sleep;
+                    debug << (expiredDuringSleep ? "sleepStop=expired " : "sleepStop=confirmed ");
+                } else if (reason == 4)
                     reconnect = o.afterServer ? Reconnect::Server : Reconnect::None;
                 else if (reason == 5 && lost && o.autoReconnect)
                     reconnect = o.keepAlive || sessionExpires > now ? Reconnect::Outage : Reconnect::None;
@@ -1016,6 +1081,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 nextPoll = (std::min)(nextPoll, now + 5);
         };
         if (s.quotaBlocked) {
+            if (reconnect == Reconnect::Sleep)
+                reconnect = Reconnect::None;
             debug << "quota=blocked ";
             if (s.connected)
                 renewal = "quota_blocked";
@@ -1077,6 +1144,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                           : recoverNoQuota                ? "verified_quota"
                           : startup && o.autoConnect       ? "startup"
                           : reconnect == Reconnect::Outage ? "outage"
+                          : reconnect == Reconnect::Sleep  ? "wake"
                           : reconnect == Reconnect::Server ? "server"
                                                            : "quota_reset")
                       << ' ';
@@ -1090,6 +1158,11 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 if (!s.ownerKnown || s.foreign || s.connected ||
                     idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                     return fail("Session changed", "Сессия изменилась");
+                if (reconnect == Reconnect::Sleep &&
+                    std::any_of(s.devices.begin(), s.devices.end(), [&](const Device& d) { return d.id == sleepSession; })) {
+                    reconnect = Reconnect::None;
+                    return fail("Previous session still active", "Предыдущая сессия ещё активна");
+                }
                 if (s.maxDevices > 0 && s.devices.size() >= static_cast<size_t>(s.maxDevices))
                     return fail("Device limit reached. Open My Devices",
                                 "Достигнут лимит устройств. Откройте My Devices");

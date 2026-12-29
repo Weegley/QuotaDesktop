@@ -24,6 +24,7 @@ struct Profile {
     int warning = 100;
     std::string name = "Default", server = "dualog.pc", username, encrypted, trusted, network, adapter, ssid;
     bool remember = true, keepWifi = false, loggedOut = false, disableKeepAlive = false;
+    bool disconnectOnSleep = false;
     // Runtime only. A fresh process follows the profile's Auto connect setting.
     bool paused = false, manualLogout = false;
     Id pausedSession = 0;

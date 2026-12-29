@@ -41,6 +41,7 @@ void Frame::renderDays(long n) {
     const auto title = T("Daily usage", "По дням");
     dailyMessage.clear();
     dailyNote->UnsetToolTip();
+    dailyUpdated->SetLabelText("");
     if (n < 0 || size_t(n) >= usageRows().size()) {
         dailyTitle->SetLabelText(title);
         if (!demo && historyReport.failed)
@@ -52,6 +53,8 @@ void Frame::renderDays(long n) {
     }
     const auto& carrier = usageRows()[n];
     dailyTitle->SetLabelText(title + W("   ·   ") + W(carrier.name));
+    if (!carrier.dailyAsOf.empty())
+        dailyUpdated->SetLabelText(T("Updated ", "Обновлено ") + W(carrier.dailyAsOf));
     switch (carrier.dailyStatus) {
     case DailyStatus::Empty:
         dailyMessage = T("No daily entries", "Список по дням пуст");
@@ -74,7 +77,7 @@ void Frame::renderDays(long n) {
         break;
     }
     if (carrier.dailyStale)
-        dailyMessage = T("Stale · ", "Устарело · ") + W(carrier.dailyAsOf);
+        dailyMessage = T("Stale", "Устарело");
     else if (!demo && historyReport.timedOut && carrier.dailyStatus == DailyStatus::Unavailable)
         dailyMessage = T("History timed out", "Тайм-аут истории");
     dailyNote->SetLabelText(dailyMessage);
@@ -618,8 +621,14 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
         restore();
         return 0;
     }
-    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND))
+    if (m == WM_POWERBROADCAST && w == PBT_APMSUSPEND && !demo && !testing && !closing) {
+        suspendInternet();
+        return TRUE;
+    }
+    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND)) {
+        suspendUntil = {};
         nextMeter = nextApps = {};
+    }
     if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
         session->wake = true;
         cancelHistory(false);

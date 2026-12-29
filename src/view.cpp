@@ -169,7 +169,10 @@ void Frame::build() {
             renderDays(index);
         }
     });
-    dailyTitle = label(p, row(z), T("Daily usage", "По дням"), true, 1);
+    r = row(z);
+    dailyTitle = label(p, r, T("Daily usage", "По дням"), true, 1);
+    dailyUpdated = label(p, r, " ", false, 1);
+    dailyUpdated->SetWindowStyleFlag(dailyUpdated->GetWindowStyleFlag() | wxALIGN_RIGHT);
     days = table(p, z,
                  {{T("Date", "Дата"), 110},
                   {T("Traffic", "Расход"), 115},

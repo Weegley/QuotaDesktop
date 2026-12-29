@@ -69,9 +69,21 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             frame->historyReport.merge(first);
             frame->renderUsage();
             require(frame->days->GetItemCount() == 1);
+            const auto updated = frame->dailyUpdated->GetLabel();
+            require(updated.Contains("Updated ") && updated.Contains(frame->usageRows().front().dailyAsOf));
+            const auto previousTab = frame->book->GetSelection();
+            frame->book->ChangeSelection(2);
+            const auto now = Clock::now();
+            frame->nextUsage = now + std::chrono::seconds(60);
+            require(!frame->usageDue(now + std::chrono::seconds(59)));
+            require(frame->usageDue(frame->nextUsage));
+            frame->book->ChangeSelection(1);
+            require(!frame->usageDue(frame->nextUsage));
+            frame->book->ChangeSelection(2);
             std::promise<UsageReport> slow;
             frame->historyStop = std::make_shared<std::atomic_bool>(false);
             frame->historyJob = slow.get_future();
+            require(!frame->usageDue(frame->nextUsage));
             frame->refreshView();
             require(!frame->busy() && !frame->readStats->IsEnabled());
             UsageReport failed;
@@ -80,6 +92,8 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             frame->pollHistory();
             require(!frame->state.quotaKnown && frame->days->GetItemCount() == 1 &&
                     frame->dailyNote->GetLabel().Contains("Stale"));
+            require(frame->dailyUpdated->GetLabel() == updated && !frame->usageDue(Clock::now()));
+            frame->book->ChangeSelection(previousTab);
             std::promise<UsageReport> late;
             auto stop = frame->historyStop = std::make_shared<std::atomic_bool>(false);
             frame->historyJob = late.get_future();
@@ -87,6 +101,8 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             late.set_value(first);
             frame->pollHistory();
             require(stop->load() && !frame->historyJob.valid() && frame->usageRows().empty());
+            frame->renderUsage();
+            require(frame->dailyUpdated->GetLabel().empty());
             frame->state = original;
             frame->session = session;
             frame->renderUsage();

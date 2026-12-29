@@ -265,6 +265,7 @@ void Frame::removeData(bool all) {
         f.autoMeter = false;
         f.keepWifi = false;
         f.disableKeepAlive = false;
+        f.disconnectOnSleep = false;
         f.automation = {};
         f.flags = {};
         f.warning = Profile{}.warning;

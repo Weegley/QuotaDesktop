@@ -307,6 +307,23 @@ void Frame::selfTest() {
         check(sleeping.connectionNotice(failed, failed) == Notice::None);
         check(sleeping.connectionNotice(failed, active) == Notice::Restored);
         check(sleeping.connectionNotice(active, disconnected) == Notice::Lost);
+        auto stopped = disconnected;
+        stopped.acceptedStop = active.sessionId;
+        check(sleeping.connectionNotice(active, stopped) == Notice::None);
+        auto delayed = active;
+        delayed.acceptedStop = active.sessionId;
+        check(sleeping.connectionNotice(active, delayed) == Notice::None);
+        check(sleeping.connectionNotice(delayed, disconnected) == Notice::None);
+        auto uncertain = failed;
+        uncertain.acceptedStop = active.sessionId;
+        check(sleeping.connectionNotice(active, uncertain) == Notice::Pending);
+        check(sleeping.connectionNotice(uncertain, disconnected) == Notice::None);
+        auto newer = active;
+        ++newer.sessionId;
+        check(sleeping.connectionNotice(active, delayed) == Notice::None);
+        check(sleeping.connectionNotice(delayed, newer) == Notice::None);
+        check(sleeping.connectionNotice(newer, disconnected) == Notice::Lost);
+        check(sleeping.connectionNotice(disconnected, active) == Notice::Connected);
         failed.loggedOut = true;
         check(sleeping.connectionNotice(active, failed) == Notice::Lost);
         check(!sleeping.consumeWake(100));
@@ -479,7 +496,7 @@ void Frame::selfTest() {
                             ++checks;
                             box->SetValue(!box->GetValue());
                         }
-                    if (checks != 4)
+                    if (checks != 5)
                         return wxID_CANCEL;
                     int field = 0;
                     for (auto child : tabs->GetPage(0)->GetChildren())
@@ -505,6 +522,7 @@ void Frame::selfTest() {
             const auto saved = prefs;
             auto currentSession = session;
             profileDialog(ProfileAction::Edit);
+            check(profile().disconnectOnSleep);
             check(profile().name == "Renamed" && session == currentSession && profile().trusted == "demo");
             check(profile().automation == Automation{false, true, false, false} && profile().flags.afterServer);
             user->SetValue("draft@example.org");
@@ -527,6 +545,7 @@ void Frame::selfTest() {
                   profile().network.empty());
             check(pass->IsEmpty() && user->GetValue() != "draft@example.org");
             check(!profile().flags.afterServer && prefs.profiles.front().flags.afterServer);
+            check(!profile().disconnectOnSleep && prefs.profiles.front().disconnectOnSleep);
             check(profile().automation == Automation{} &&
                   prefs.profiles.front().automation == Automation{false, true, false, false});
             auto selectProfile = [&](int index) {

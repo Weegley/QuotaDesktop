@@ -51,6 +51,7 @@ struct Request {
     Options options;
     bool paused = false, loggedOut = false, disconnectOnLogout = true, russian = false;
     bool requirePasswordCheck = false;
+    bool disconnectOnSleep = false;
 };
 struct Device {
     Id id = 0;
@@ -77,6 +78,7 @@ struct Transaction {
     double amount = 0;
 };
 struct Snapshot {
+    Id acceptedStop = 0; // Local session acknowledged by this disconnect request only.
     bool reachable = false, trusted = false, authenticated = false, connected = false;
     bool foreign = false, ownerKnown = false, paused = false, loggedOut = false;
     bool changeRequired = false, loginFailed = false, quotaBlocked = false, passwordChanged = false;
@@ -106,7 +108,9 @@ UsageReport fetchUsage(const Snapshot& verified, const Transport& transport);
 class Core {
 public:
     explicit Core(std::function<Id()> clock = {}) : clock_(clock) {}
-    void networkLost();
+    void networkLost(bool wokeFromSleep = false, Id beforeSleep = 0);
+    enum class SleepStop { Skipped, Accepted, Unconfirmed, Rejected };
+    SleepStop disconnectForSleep(Id expected, const std::string& ip, const Transport&);
     void refreshSoon() { nextPoll = nextQuota = 0; }
     bool due() const;
     Snapshot countdown() const;
@@ -123,7 +127,8 @@ private:
     std::int64_t nextPoll = 0, nextQuota = 0, retryAt = 0, renewAt = 0, measured = 0, quotaMeasured = 0;
     Id loginRetryAt = 0;
     int failureCount = 0, renewAttempts = 0, renewBaseline = -1, duration = 0;
-    enum class Reconnect { None, Outage, Server };
+    enum class Reconnect { None, Outage, Server, Sleep };
+    Id sleepSession = 0;
     Reconnect reconnect = Reconnect::None;
     bool startup = true, outage = false, resume = false, blockedLogin = false;
     std::string lastIp, lastShip, lastUser;

@@ -1,3 +1,17 @@
+## v1.1.28
+
+### What's new
+
+- Enable “Disconnect when entering sleep mode” per profile. Quota Desktop tries to disconnect the active session before sleep and restores it after wake once the network and quota are verified, even with automatic connection off.
+- Data Usage refreshes both tables on opening and every minute while visible. Daily history shows the last successful refresh time.
+- Manual disconnection no longer triggers a connection loss warning. Removed duplicate connection log entries.
+
+### Что нового
+
+- В настройках профиля появилась опция «Отключаться при переходе в спящий режим». Перед сном программа пытается отключить активную сессию. После пробуждения она проверяет сеть и квоту и восстанавливает подключение даже при выключенном автоподключении.
+- Обе таблицы на вкладке «Расход» обновляются при открытии и каждую минуту, пока вкладка видна. Рядом с историей по дням указано время последнего успешного обновления.
+- При ручном отключении больше нет ложного предупреждения о потере связи. Убраны повторные записи о подключении в журнале.
+
 ## v1.1.27.32
 
 > [v1.1.27.32](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.27.32)

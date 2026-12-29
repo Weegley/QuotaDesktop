@@ -362,6 +362,13 @@ void Frame::profileDialog(ProfileAction action) {
         automation->check(T("Keep session alive", "Поддерживать сессию"), initial.automation.keepAlive);
     auto* autoReconnect =
         automation->check(T("Auto reconnect", "Восстанавливать связь"), initial.automation.autoReconnect);
+    auto* disconnectOnSleep = automation->check(
+        T("Disconnect when entering sleep mode", "Отключаться при переходе в спящий режим"), initial.disconnectOnSleep);
+    disconnectOnSleep->SetToolTip(
+        T("The app will try to disconnect before Windows sleeps. If the connection was active, it will try to "
+          "restore it after wake-up.",
+          "Программа попытается отключиться до перехода Windows в спящий режим. Если подключение было активно, "
+          "после пробуждения программа попытается его восстановить."));
     automation->note(T("These settings apply only to this profile. Auto login requires saved credentials and a "
                        "successful manual sign-in.",
                        "Эти настройки действуют только для этого профиля. Для автовхода сохраните данные входа и "
@@ -460,6 +467,7 @@ void Frame::profileDialog(ProfileAction action) {
             resumeWifi(selected, selectedSsid);
         fresh.keepWifi = keep->GetValue();
         fresh.disableKeepAlive = disableKeepAlive->GetValue();
+        fresh.disconnectOnSleep = disconnectOnSleep->GetValue();
         fresh.automation = {autoLogin->GetValue(), autoConnect->GetValue(), keepAlive->GetValue(),
                             autoReconnect->GetValue()};
         fresh.flags.afterServer = afterServer->GetValue();

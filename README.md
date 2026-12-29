@@ -50,9 +50,11 @@ Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a 
 - Wi-Fi recovery uses saved Windows profiles without scanning nearby networks or requesting location. An unknown SSID cannot match a specific network. If Windows reports a manual disconnect, recovery pauses until you reconnect to that network on the same adapter.
 - **Remember credentials** saves unfinished input even before login. Automatic sign-in requires a successful manual login first. The password is protected with Windows DPAPI. Switching between a server name and an IP address keeps the saved password for the same login. Confirm the new address before signing in. Profile details and usernames are stored in `%LOCALAPPDATA%\QuotaDesktop\settings.json`. The optional application log is stored in `%LOCALAPPDATA%\QuotaDesktop\quota.log` (up to three daily files, UTC). Do not send diagnostic reports to Dualog.
 
+- **Disconnect when entering sleep mode** is off by default for each profile. When enabled, Quota Desktop tries to disconnect this PC’s active session before Windows sleeps. If the adapter powers down first, the server may keep the session open. On wake, the running client checks the network, session and quota before restoring a previously active connection, even with automatic connection off.
+
 ## Usage and limits
 
-The server reports the active provider and quota period. Each time you open **Data Usage**, it shows the active provider’s daily history. Click another row in the upper table to view that provider’s history without switching your connection. Traffic totals and estimates cover the whole account. The estimate needs at least two minutes of increasing usage.
+The server reports the active provider and quota period. Each time you open **Data Usage**, it shows the active provider’s daily history. Both tables refresh on opening and every minute while the tab is visible. The daily history shows the last successful refresh time. Click another row in the upper table to view that provider’s history without switching your connection. Traffic totals and estimates cover the whole account. The estimate needs at least two minutes of increasing usage.
 
 Automatic renewal pauses if quota or session ownership is unknown or traffic is exhausted. Wallet protection can disconnect your own session when the reserve is reached. Delayed statistics may still result in charges. The wallet is read-only. Sign-On is a preview. Webmail and terms open in your browser without the application's cookies.
 

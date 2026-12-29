@@ -86,6 +86,7 @@ struct DebugLog {
 std::optional<ULONGLONG> sleepTimeMs();
 struct Session {
     std::atomic_bool cancelled = false, wake = false;
+    std::atomic<Id> beforeSleep = 0;
     // Only the worker updates the sleep counter and touches Core during a request.
     std::optional<ULONGLONG> sleepMs;
     bool wakePending(std::optional<ULONGLONG> current);
@@ -95,7 +96,7 @@ struct Session {
     Clock::time_point wifiRetry{};
     // Used only on the GUI thread, once per completed check.
     enum class Notice { None, Connected, Restored, Pending, Lost };
-    Id pendingLoss = 0;
+    Id pendingLoss = 0, pendingStop = 0;
     Notice connectionNotice(const Snapshot& old, const Snapshot& current);
     explicit Session(const Profile& p) : http(p.server, p.adapter, p.ssid, p.disableKeepAlive) {}
 };
@@ -103,7 +104,7 @@ struct Result {
     std::shared_ptr<Session> source;
     Snapshot snap;
     std::string ip, remote, reason, network, physicalAdapter;
-    bool resumed = false, adapterUnavailable = false;
+    bool resumed = false, adapterUnavailable = false, sleepWork = false;
     TrafficCounters counters;
     Id trafficUtc = 0, trafficElapsed = 0;
 };
@@ -205,6 +206,8 @@ class Frame : public wxFrame {
     wxString lastTip, updated, probeInfo;
     std::shared_ptr<Session> session;
     std::future<Result> job;
+    Clock::time_point suspendUntil{};
+    void suspendInternet();
     std::future<int> profileCheck;
     bool startupCheck = false, manualProfile = false;
     int checkingProfile = -1;
@@ -255,6 +258,8 @@ class Frame : public wxFrame {
     Clock::time_point checkStarted{}, downloadStarted{};
     Id sampleCarrier = 0, selectedCarrier = 0;
     bool usagePending = false;
+    Clock::time_point nextUsage{};
+    bool usageDue(Clock::time_point now) const;
     UsageReport historyReport;
     std::future<UsageReport> historyJob;
     std::shared_ptr<std::atomic_bool> historyStop;
@@ -263,7 +268,7 @@ class Frame : public wxFrame {
     void startHistory();
     void pollHistory();
     bool dispatchUsage();
-    wxStaticText *dailyTitle{}, *dailyNote{};
+    wxStaticText *dailyTitle{}, *dailyUpdated{}, *dailyNote{};
     wxString dailyMessage;
     std::string samplePeriod;
     double sampleUsed = 0;
