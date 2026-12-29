@@ -18,12 +18,12 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(LoginDraft, active, server, user
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(MeteredState, adapter, network, profile, cost, source)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flags, warning, name, server, username,
                                                 encrypted, trusted, network, adapter, ssid, remember, keepWifi,
-                                                loggedOut, disableKeepAlive, disconnectOnSleep, meterOriginal,
+                                                loggedOut, disableKeepAlive, meterOriginal,
                                                 autoMeter, meterNotify, meterRestored, verifiedAccountKey)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DialogPlacement, x, y, width, height, dpi)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
-                                                autoProfile, compact, pin, startup, startHidden, minimizeToTray,
+                                                autoProfile, disconnectOnSleep, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
                                                 thresholds, colors, hideUpdateDialog, availableVersion,
                                                 resumeVersion, resumeTab, resumeSettings, trafficLog, notifyDevices,
@@ -96,6 +96,8 @@ Preferences loadSettings(const fs::path& path) {
     // Builds starting with 1.0.5 stored session options and alerts globally. Their
     // values applied to every profile, even when stale profile fields existed.
     const auto profiles = data.find("profiles");
+    if (!data.contains("disconnectOnSleep") && profiles != data.end())
+        p.disconnectOnSleep = profiles->at(p.active).value("disconnectOnSleep", false);
     const auto shared = data.find("flags");
     const auto empty = json::object();
     for (size_t i = 0; i < p.profiles.size(); ++i) {
@@ -295,6 +297,12 @@ void settingsTests() {
     check(migrated.minimizeToTray && !migrated.closeToTray && migrated.current().warning == 100 &&
           json(migrated.current().flags) == json(SessionSettings{}));
 
+    std::ofstream(file) << R"({"active":1,"profiles":[{},{"disconnectOnSleep":true}]})";
+    auto sleepPrefs = loadSettings(file);
+    check(sleepPrefs.disconnectOnSleep && !json(sleepPrefs)["profiles"][1].contains("disconnectOnSleep"));
+    std::ofstream(file) << R"({"disconnectOnSleep":false,"profiles":[{"disconnectOnSleep":true}]})";
+    check(!loadSettings(file).disconnectOnSleep);
+
     // Pre-1.0.5: one profile must never inherit the active account's choices.
     std::ofstream(file) << R"({"active":1,"profiles":[
         {"flags":{"remember":false,"autoLogin":true,"autoConnect":true,"afterServer":true,"reserveMB":-5,
@@ -312,7 +320,7 @@ void settingsTests() {
           legacy.current().warning == 42 && legacy.current().remember && legacy.current().username == "saved" &&
           legacy.current().encrypted == "retain");
     check(!legacy.current().disableKeepAlive);
-    check(!legacy.current().disconnectOnSleep);
+    check(!legacy.disconnectOnSleep);
     check(!legacy.hideUpdateDialog && legacy.availableVersion.empty());
     legacy.hideUpdateDialog = true;
     legacy.availableVersion = "1.2.3.4";
@@ -381,7 +389,7 @@ void settingsTests() {
     p.current().trusted = "mock ship";
     p.current().network = "mock network";
     p.current().disableKeepAlive = true;
-    p.current().disconnectOnSleep = true;
+    p.disconnectOnSleep = true;
     p.current().automation.autoConnect = true;
     p.current().automation.autoLogin = true;
     p.current().manualLogout = true;
@@ -392,7 +400,7 @@ void settingsTests() {
     saveSettings(p, file);
     auto v = loadSettings(file);
     check(v.current().disableKeepAlive);
-    check(v.current().disconnectOnSleep);
+    check(v.disconnectOnSleep);
     check(v.center.valid && v.center.x == -700 && v.center.y == 145);
     check(v.dialogs == p.dialogs);
     check(!v.current().paused && !v.current().pausedSession && v.current().automation.autoConnect);
@@ -436,7 +444,6 @@ void settingsTests() {
     v.current().keepWifi = true;
     auto wired = copyProfile(v.current(), "LAN");
     check(wired.disableKeepAlive);
-    check(wired.disconnectOnSleep);
     check(wired.encrypted == v.current().encrypted && wired.trusted.empty() && wired.network.empty() &&
           !wired.paused && !wired.pausedSession && !wired.loggedOut && wired.keepWifi && wired.remember);
     wired.adapter = lan.id;

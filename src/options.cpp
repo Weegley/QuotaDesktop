@@ -180,14 +180,14 @@ void editWhitelist(wxWindow* parent, Whitelist& entries, const std::vector<Devic
 
 } // namespace
 
-void Frame::profileDialog(ProfileAction action) {
+bool Frame::profileDialog(ProfileAction action) {
     const bool duplicate = action == ProfileAction::Copy;
     const bool edit = action == ProfileAction::Edit;
     if (!ready())
-        return;
+        return false;
     if (!edit && prefs.profiles.size() >= 100) {
         tell(T("Profile limit reached", "Достигнут лимит профилей"));
-        return;
+        return false;
     }
     auto exists = [&](const wxString& name) {
         return std::any_of(prefs.profiles.begin(), prefs.profiles.end(), [&](const Profile& f) {
@@ -230,15 +230,59 @@ void Frame::profileDialog(ProfileAction action) {
         body->Add(ctrl, 0, wxEXPAND | wxLEFT | wxRIGHT | wxTOP, gap);
         return ctrl;
     };
-    auto server = field(T("Server", "Сервер"), (edit || duplicate) ? W(profile().server) : W("dualog.pc"));
-    auto login = field(T("Login", "Логин"), (edit || duplicate) ? W(profile().username) : wxString());
+    // A copy inherits only the saved account, never an unfinished login.
+    const bool hasDraft = edit && initial.draft.active;
+    const auto& initialLogin = hasDraft ? initial.draft.username : initial.username;
+    const auto draftLogin = S(W(initialLogin).Trim().Trim(false));
+    auto server = field(T("Server", "Сервер"), W(hasDraft ? initial.draft.server : initial.server));
+    auto login = field(T("Login", "Логин"), W(initialLogin));
     auto password = field(T("Local sign-in password", "Пароль для входа в приложении"), "", wxTE_PASSWORD);
-    if ((edit || duplicate) && !profile().encrypted.empty())
-        password->SetHint(T("Leave blank to keep the saved password", "Оставьте пустым, чтобы сохранить прежний"));
+    auto* actions = new wxBoxSizer(wxHORIZONTAL);
+    auto* show = new wxButton(accountPage, wxID_ANY, T("Show", "Показать"));
+    auto* forget = new wxButton(accountPage, wxID_ANY, T("Forget password", "Забыть пароль"));
+    actions->Add(show, 0, wxRIGHT, gap);
+    actions->Add(forget);
+    body->Add(actions, 0, wxLEFT | wxRIGHT | wxTOP, gap);
     auto saveCredentials =
         new wxCheckBox(accountPage, wxID_ANY, T("Remember credentials", "Сохранить данные входа"));
-    saveCredentials->SetValue(!(edit || duplicate) || profile().remember);
+    saveCredentials->SetValue(initial.remember);
     body->Add(saveCredentials, 0, wxLEFT | wxRIGHT | wxTOP, gap);
+    const bool draftPassword = hasDraft && !initial.draft.protectedPassword.empty();
+    bool forgotten = false;
+    auto maskPassword = [&](bool mask) {
+        SendMessageW(HWND(password->GetHandle()), EM_SETPASSWORDCHAR, mask ? 0x25cf : 0, 0);
+        show->SetLabel(mask ? T("Show", "Показать") : T("Hide", "Скрыть"));
+        password->Refresh();
+    };
+    auto refreshPassword = [&] {
+        const bool stored = !forgotten && (draftPassword || !initial.encrypted.empty());
+        const auto currentLogin = S(login->GetValue().Trim().Trim(false));
+        const bool retain = draftPassword ? currentLogin == draftLogin
+                                          : saveCredentials->GetValue() && currentLogin == initial.username;
+        password->SetHint(stored && retain ? T("Leave blank to keep the password",
+                                               "Оставьте пустым, чтобы сохранить прежний пароль")
+                                           : wxString{});
+        forget->Enable(stored || !password->IsEmpty());
+        show->Enable(!password->IsEmpty());
+        if (password->IsEmpty())
+            maskPassword(true);
+    };
+    refreshPassword();
+    for (auto* control : {login, password})
+        control->Bind(wxEVT_TEXT, [&](wxCommandEvent&) { refreshPassword(); });
+    saveCredentials->Bind(wxEVT_CHECKBOX, [&](wxCommandEvent&) { refreshPassword(); });
+    show->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+        maskPassword(SendMessageW(HWND(password->GetHandle()), EM_GETPASSWORDCHAR, 0, 0) == 0);
+    });
+    forget->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) {
+        if (wxMessageBox(T("Remove the password from this profile when you click OK?",
+                           "Удалить пароль из этого профиля при нажатии ОК?"),
+                         dialog.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &dialog) != wxYES)
+            return;
+        forgotten = true;
+        password->ChangeValue("");
+        refreshPassword();
+    });
     auto* network = new SettingsPage(tabs, T("Network", "Сеть"));
     const auto interfaces = demo ? std::vector<Adapter>{{"demo", "Wi-Fi", "192.0.2.2", "Demo", true},
                                                         {"lan", "Ethernet", "192.0.2.3", "", false, true}}
@@ -362,13 +406,6 @@ void Frame::profileDialog(ProfileAction action) {
         automation->check(T("Keep session alive", "Поддерживать сессию"), initial.automation.keepAlive);
     auto* autoReconnect =
         automation->check(T("Auto reconnect", "Восстанавливать связь"), initial.automation.autoReconnect);
-    auto* disconnectOnSleep = automation->check(
-        T("Disconnect when entering sleep mode", "Отключаться при переходе в спящий режим"), initial.disconnectOnSleep);
-    disconnectOnSleep->SetToolTip(
-        T("The app will try to disconnect before Windows sleeps. If the connection was active, it will try to "
-          "restore it after wake-up.",
-          "Программа попытается отключиться до перехода Windows в спящий режим. Если подключение было активно, "
-          "после пробуждения программа попытается его восстановить."));
     automation->note(T("These settings apply only to this profile. Auto login requires saved credentials and a "
                        "successful manual sign-in.",
                        "Эти настройки действуют только для этого профиля. Для автовхода сохраните данные входа и "
@@ -406,8 +443,14 @@ void Frame::profileDialog(ProfileAction action) {
                "the Wi-Fi binding.",
                "Здесь меняются только локальные данные входа. При смене адаптера привязка к сети Wi-Fi будет "
                "снята."));
-    layout->Add(dialog.CreateButtonSizer(wxOK | wxCANCEL), 0, wxALIGN_RIGHT | wxALL, gap);
-    auto size = FromDIP(wxSize(530, 488));
+    auto buttons = new wxStdDialogButtonSizer();
+    auto accept = new wxButton(&dialog, wxID_OK, "OK");
+    accept->SetDefault();
+    buttons->AddButton(accept);
+    buttons->AddButton(new wxButton(&dialog, wxID_CANCEL, T("Cancel", "Отмена")));
+    buttons->Realize();
+    layout->Add(buttons, 0, wxALIGN_RIGHT | wxALL, gap);
+    auto size = FromDIP(wxSize(530, 525));
     size.SetHeight(std::min(size.GetHeight(), wxGetClientDisplayRect().GetHeight() - FromDIP(12)));
     dialog.SetSize(size);
     dialog.CentreOnParent();
@@ -433,8 +476,11 @@ void Frame::profileDialog(ProfileAction action) {
         const bool rebind = selected != fresh.adapter || selectedSsid != fresh.ssid;
         if (rebind)
             fresh.autoMeter = false;
-        const bool newPassword = !password->IsEmpty();
-        if (loginChanged && !fresh.encrypted.empty() && !newPassword && saveCredentials->GetValue()) {
+        const bool entered = !password->IsEmpty();
+        const bool retainDraft = !forgotten && draftPassword && userText == draftLogin;
+        const bool clearForLogin =
+            draftPassword ? userText != draftLogin : loginChanged && !fresh.encrypted.empty();
+        if (!forgotten && !entered && clearForLogin && saveCredentials->GetValue()) {
             if (!ask(T("The old password cannot be reused with a different login. Clear it?",
                        "При смене логина прежний пароль не переносится. Очистить его?")))
                 continue;
@@ -444,30 +490,28 @@ void Frame::profileDialog(ProfileAction action) {
         fresh.name = S(title);
         fresh.remember = saveCredentials->GetValue();
         fresh.setAccount(addressText, userText);
-        if (fresh.remember && newPassword) {
+        fresh.draft = {};
+        if (forgotten || clearForLogin)
+            fresh.encrypted.clear();
+        if (entered || retainDraft) {
             try {
-                fresh.encrypted = demo ? "mock" : protect(S(password->GetValue()));
+                auto encrypted = entered ? protect(S(password->GetValue())) : initial.draft.protectedPassword;
+                if (fresh.remember)
+                    fresh.encrypted = demo ? "mock" : std::move(encrypted);
+                else
+                    fresh.draft = {true, addressText, userText, std::move(encrypted)};
             } catch (...) {
                 tell(T("Cannot save this password", "Не удалось сохранить пароль"));
                 continue;
             }
         }
+        const bool newPassword = entered || (retainDraft && fresh.remember);
         fresh.adapter = selected;
         fresh.ssid = selectedSsid;
-        if (edit && (identity || newPassword) && (dirty || !pass->IsEmpty())) {
-            if (!ask(T("Replace the unfinished login on the More tab?",
-                       "Заменить незавершённый ввод на вкладке «Ещё»?")) ||
-                !ready())
-                continue;
-        } else if (!stashLogin())
-            continue;
-        if (edit)
-            fresh.draft = (identity || newPassword) ? LoginDraft{} : profile().draft;
         if (!demo && keep->GetValue() && (!fresh.keepWifi || rebind))
             resumeWifi(selected, selectedSsid);
         fresh.keepWifi = keep->GetValue();
         fresh.disableKeepAlive = disableKeepAlive->GetValue();
-        fresh.disconnectOnSleep = disconnectOnSleep->GetValue();
         fresh.automation = {autoLogin->GetValue(), autoConnect->GetValue(), keepAlive->GetValue(),
                             autoReconnect->GetValue()};
         fresh.flags.afterServer = afterServer->GetValue();
@@ -497,12 +541,9 @@ void Frame::profileDialog(ProfileAction action) {
             save();
         } else
             loadProfile();
-        if (!profile().remember && newPassword) {
-            pass->ChangeValue(password->GetValue());
-            dirty = true;
-        }
-        return;
+        return true;
     }
+    return false;
 }
 
 bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates& update, int page) {
@@ -556,6 +597,13 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
     auto* autoProfile = general->check(t("All profiles: switch automatically, prefer Ethernet",
                                          "Все профили: переключать автоматически, приоритет LAN"),
                                        p.autoProfile);
+    auto* disconnectOnSleep = general->check(
+        t("Disconnect when entering sleep mode", "Отключаться при переходе в спящий режим"), p.disconnectOnSleep);
+    disconnectOnSleep->SetToolTip(
+        t("The app will try to disconnect before Windows sleeps. If the connection was active, it will try to "
+          "restore it after wake-up.",
+          "Программа попытается отключиться до перехода Windows в спящий режим. Если подключение было активно, "
+          "после пробуждения программа попытается его восстановить."));
     general->body->AddSpacer(general->gap);
     auto* logRow = row(general->body);
     auto* trafficLog =
@@ -675,6 +723,7 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
         std::vector<int> values{language->GetSelection(),  units->GetSelection(),   updates->GetSelection(),
                                 startup->GetValue(),       hidden->GetValue(),      minimizeToTray->GetValue(),
                                 closeToTray->GetValue(),   logfile->GetValue(),     autoProfile->GetValue(),
+                                disconnectOnSleep->GetValue(),
                                 icon->GetSelection(),      notify->GetValue(),      trafficLog->GetValue(),
                                 notifyDevices->GetValue(), whitelist != initialList};
         for (auto* box : notices)
@@ -727,6 +776,7 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
         Preferences next = p;
 
         next.autoProfile = autoProfile->GetValue();
+        next.disconnectOnSleep = disconnectOnSleep->GetValue();
         next.language = language->GetSelection();
         next.unit = units->GetSelection();
         next.frequency = intervals[updates->GetSelection()];

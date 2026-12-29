@@ -159,8 +159,6 @@ int switchCandidate(const Preferences& prefs, std::vector<Adapter> nets, bool la
 void Frame::save() {
     if (demo || closing)
         return;
-    if (draftDue != Clock::time_point{} && !stashLogin())
-        return;
     try {
         saveSettings(prefs, configPath());
     } catch (...) {
@@ -176,51 +174,13 @@ void Frame::cancelSession() {
         session->cancelled = true;
     session.reset();
 }
-bool Frame::stashLogin() {
-    draftDue = {};
-    if (!dirty && pass->IsEmpty())
-        return true;
-    try {
-        profile().draft = {true, S(host->GetValue()), S(user->GetValue()), protect(S(pass->GetValue()))};
-        return true;
-    } catch (...) {
-        tell(T("Cannot protect the unfinished login. The form is still open.",
-               "Не удалось защитить введённый пароль. Данные остались в форме."));
-        return false;
-    }
-}
 void Frame::bindProfileFields() {
-    auto& p = profile();
-    dirty = false;
-    draftDue = {};
+    dirty = profile().draft.active;
     probeInfo.clear();
     profiles->Clear();
     for (auto& f : prefs.profiles)
         profiles->Append(W(f.name));
     profiles->SetSelection(prefs.active);
-    host->ChangeValue(W(p.server));
-    user->ChangeValue(W(p.username));
-    pass->ChangeValue("");
-    SendMessageW(HWND(pass->GetHandle()), EM_SETPASSWORDCHAR, 0x25cf, 0);
-    pass->SetHint(p.encrypted.empty() ? wxString() : T("Saved ••••••", "Сохранён ••••••"));
-    if (p.draft.active) {
-        const auto& draft = p.draft;
-        dirty = true;
-        host->ChangeValue(W(draft.server));
-        user->ChangeValue(W(draft.username));
-        if (S(W(draft.username).Trim().Trim(false)) != p.username)
-            pass->SetHint("");
-        try {
-            pass->ChangeValue(W(unprotect(draft.protectedPassword)));
-        } catch (...) {
-            pass->SetHint("");
-            tell(T("Enter password again", "Введите пароль заново"));
-        }
-    }
-    remember->SetValue(p.remember);
-
-    for (auto w : {host, user, pass})
-        w->Enable();
 }
 void Frame::loadProfile(bool manual) {
     nextMeter = nextApps = {};
@@ -249,26 +209,35 @@ void Frame::loadProfile(bool manual) {
     updated.clear();
     secret.clear();
     nextSecret.clear();
-    requestLogin = false;
     sampleCarrier = 0;
     bindProfileFields();
-    if (dirty || p.trusted.empty() || p.loginBlocked() || p.encrypted.empty() || !p.automation.autoLogin) {
+    const bool needsLogin = dirty || p.trusted.empty() || p.loginBlocked() || p.encrypted.empty() ||
+                            !p.automation.autoLogin;
+    if (needsLogin)
         prefs.compact = false;
-        book->ChangeSelection(3);
-    } else
-        book->ChangeSelection(0);
-    if (demo && !p.username.empty())
+    if (demo && !needsLogin && !p.username.empty())
         simulate(Action::Login, {}, true);
+    // Only startup and automatic profile selection choose a landing page.
+    if (!manual)
+        book->ChangeSelection(needsLogin && !state.authenticated ? 3 : 0);
     renderLists();
     refreshView();
     position();
     save();
 }
-void Frame::testServer(bool login) {
+void Frame::testServer(bool login, bool connectAfterLogin) {
     if (!ready() || (login && state.authenticated))
         return;
-    auto server = S(host->GetValue().Trim().Trim(false)), name = S(user->GetValue().Trim().Trim(false));
+    if (login && !demo) {
+        const auto& f = profile();
+        if (f.server.empty() || f.username.empty() || (f.encrypted.empty() && f.draft.protectedPassword.empty()) ||
+            (f.draft.active && (f.draft.server != f.server || f.draft.username != f.username))) {
+            if (!profileDialog(ProfileAction::Edit) || !ready() || state.authenticated)
+                return;
+        }
+    }
     auto& p = profile();
+    const auto server = p.server;
     if (!login) {
         if (server.empty())
             return;
@@ -279,7 +248,6 @@ void Frame::testServer(bool login) {
         }
         debugLog->add("Probe GET Ship start");
         pending = Action::Probe;
-        requestLogin = false;
         probeInfo = T("Checking server…", "Проверка сервера…");
         job = std::async(std::launch::async, [server, adapter = p.adapter, lang = ru, log = debugLog,
                                               disableKeepAlive = p.disableKeepAlive] {
@@ -299,47 +267,27 @@ void Frame::testServer(bool login) {
         refreshView();
         return;
     }
-    const bool loginChanged = p.username != name;
-    const bool different = p.server != server || loginChanged;
-    secret = S(pass->GetValue());
-    if (!loginChanged && secret.empty() && !demo) {
+    secret.clear();
+    if (!demo) {
         try {
-            secret = unprotect(p.encrypted);
+            secret = unprotect(p.draft.active && !p.draft.protectedPassword.empty()
+                                   ? p.draft.protectedPassword : p.encrypted);
         } catch (...) {
-            tell(T("Enter password again", "Введите пароль заново"));
+            tell(T("Re-enter the password in the profile editor", "Введите пароль заново в редакторе профиля"));
             return;
         }
     }
-    if (server.empty() || ((name.empty() || secret.empty()) && !demo)) {
+    if (server.empty() || ((p.username.empty() || secret.empty()) && !demo)) {
         secret.clear();
         tell(T("Enter server, login and password", "Укажите сервер, логин и пароль"));
         return;
     }
-    if (loginChanged && !p.encrypted.empty() &&
-        !ask(T("Replace the saved account and remove its password?",
-               "Заменить сохранённый аккаунт и удалить его пароль?"))) {
-        secret.clear();
-        return;
-    }
-    if (!ready()) {
-        secret.clear();
-        return;
-    }
-    if (!stashLogin()) {
-        secret.clear();
-        return;
-    }
-    p.setAccount(server, name);
-    if (loginChanged)
-        pass->SetHint("");
     checkingProfile = -1;
     startupCheck = false;
-    // A failed or cancelled server check leaves the typed password in the form.
     dirty = !demo && p.draft.active;
     // Probing a known server with unchanged credentials must not persist a lockout.
-    if (!demo && (different || dirty || p.trusted.empty() || p.encrypted.empty()))
+    if (!demo && (dirty || p.trusted.empty() || p.encrypted.empty()))
         p.loggedOut = true;
-    requestLogin = true;
     probeInfo.clear();
     cancelSession();
     state = {};
@@ -349,7 +297,7 @@ void Frame::testServer(bool login) {
     trafficUpdate();
     renderLists();
     save();
-    run(Action::Probe);
+    run(Action::Probe, {}, true, connectAfterLogin ? FollowUp::Connect : FollowUp::None);
 }
 void Frame::cancelHistory(bool forget) {
     if (historyStop) {
@@ -497,7 +445,7 @@ void Frame::resumeSleep(bool automatic) {
 }
 
 void Frame::suspendInternet() {
-    if (!session || !profile().disconnectOnSleep || !own() ||
+    if (!session || !prefs.disconnectOnSleep || !own() ||
         !state.connected || !state.sessionId || ip.empty() || dirty || profile().paused || profile().loginBlocked() ||
         logoutIntent || session->wake || session->cancelled)
         return;
@@ -556,14 +504,29 @@ void Frame::suspendInternet() {
     }
 }
 
-void Frame::run(Action a, Device target, bool stop) {
+void Frame::run(Action a, Device target, bool stop, FollowUp follow) {
     if ((a == Action::Tick ? busy() : !ready()))
         return;
+    if (a == Action::Connect && !state.authenticated) {
+        if (!state.foreign && !state.connected)
+            testServer(true, true);
+        return;
+    }
     if (a == Action::Usage)
         usagePending = false;
     auto& f = profile();
+    const bool connectAfterLogin = follow == FollowUp::Connect;
+    std::optional<ProfileRemoval> removal;
+    if (follow == FollowUp::DeleteProfile) {
+        if (a != Action::Disconnect || !own() || !state.connected || !target.id ||
+            target.id != state.sessionId || target.ip != ip)
+            return;
+        removal = ProfileRemoval{prefs.active, target};
+    }
     if (demo) {
-        simulate(a, target, stop);
+        simulate(a, target, stop, connectAfterLogin);
+        if (removal && removal->confirmed(prefs.active, ip, state))
+            eraseProfile();
         return;
     }
     if (a == Action::Usage) {
@@ -575,7 +538,8 @@ void Frame::run(Action a, Device target, bool stop) {
     Request r;
     r.action = a;
     r.requirePasswordCheck = a == Action::Login;
-    r.disconnectOnSleep = f.disconnectOnSleep;
+    r.connectAfterLogin = connectAfterLogin;
+    r.disconnectOnSleep = prefs.disconnectOnSleep;
     r.russian = ru;
     r.options = Options{f.automation, f.flags, f.remember};
     if (dirty || f.draft.active)
@@ -611,9 +575,11 @@ void Frame::run(Action a, Device target, bool stop) {
                   " reserveMB=" + std::to_string(r.options.reserveMB));
     const bool measure = prefs.trafficLog && a != Action::Probe && a != Action::Logout;
     job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog, measure,
-                                          knownAdapter = trafficAdapter]() mutable {
+                                          knownAdapter = trafficAdapter, removal]() mutable {
         Result out;
         out.source = ctx;
+        out.removal = removal;
+        out.connectAfterLogin = r.connectAfterLogin;
         auto& http = ctx->http;
         if (ctx->cancelled)
             return out;
@@ -646,6 +612,11 @@ void Frame::run(Action a, Device target, bool stop) {
         out.ip = r.localIp = http.localIp();
         out.remote = http.serverIp();
         out.network = http.networkId();
+        if (removal && (out.resumed || removal->expected.ip != out.ip)) {
+            out.snap.error = true;
+            out.snap.message = r.russian ? "Подключение изменилось" : "Connection changed";
+            return out;
+        }
         if (r.action != Action::Probe && f.network != out.network) {
             http.clearCookies();
             ctx->core.networkLost();
@@ -767,7 +738,6 @@ void Frame::apply(Result result) {
         if (a == Action::Login || a == Action::ChangePassword || a == Action::Probe) {
             secret.clear();
             nextSecret.clear();
-            requestLogin = false;
         }
         refreshView();
         return;
@@ -789,15 +759,13 @@ void Frame::apply(Result result) {
     if (s.reachable)
         updated = now();
     if (a == Action::Probe) {
-        bool login = requestLogin;
-        requestLogin = false;
-        if (!s.error && !s.shipKey.empty() && login) {
+        if (!s.error && !s.shipKey.empty()) {
             if (p.trusted != s.shipKey || p.network != result.network) {
                 auto msg = W(p.server) + "   " + W(remote) + "\n" + W(s.shipKey) + "\n\n";
                 if (!W(p.server).Lower().StartsWith("https://"))
                     msg += T("HTTP sends credentials without encryption. Use only a trusted network.\n",
                              "HTTP передаёт пароль без шифрования. Используйте только доверенную сеть.\n");
-                const bool saved = !p.encrypted.empty() && pass->IsEmpty();
+                const bool saved = !p.encrypted.empty() && p.draft.protectedPassword.empty();
                 if (!ask(msg + (saved ? T("Trust this server and sign in with the saved password?",
                                           "Доверять этому серверу и войти с сохранённым паролем?")
                                       : T("Trust this server and sign in?", "Доверять этому серверу и войти?")))) {
@@ -812,7 +780,7 @@ void Frame::apply(Result result) {
                 p.loggedOut = true; // Verify the new binding before enabling automatic sign-in.
                 save();
             }
-            run(Action::Login);
+            run(Action::Login, {}, true, result.connectAfterLogin ? FollowUp::Connect : FollowUp::None);
             return;
         }
         secret.clear();
@@ -821,9 +789,7 @@ void Frame::apply(Result result) {
         if ((a == Action::Login && s.authenticated) || s.passwordChanged) {
             p.manualLogout = false;
             p.draft = {};
-            draftDue = {};
             dirty = false;
-            pass->ChangeValue("");
             p.encrypted.clear();
             if (p.remember)
                 try {
@@ -831,7 +797,6 @@ void Frame::apply(Result result) {
                 } catch (...) {
                     record(3, T("Password was not saved", "Пароль не сохранён"));
                 }
-            pass->SetHint(p.encrypted.empty() ? wxString() : T("Saved ••••••", "Сохранён ••••••"));
             if (s.authenticated && book->GetSelection() != 2)
                 book->ChangeSelection(0);
         }
@@ -901,6 +866,19 @@ void Frame::apply(Result result) {
         trafficUpdate(&result);
     renderLists();
     refreshView();
+    if (a == Action::Disconnect && result.removal) {
+        if (!result.resumed && result.removal->confirmed(prefs.active, ip, state))
+            eraseProfile();
+        else
+            tell(T("Disconnect not confirmed. The profile was kept.",
+                   "Отключение не подтверждено. Профиль сохранён."));
+        return;
+    }
+    // The portal cookie may have expired since the last successful poll.
+    if (a == Action::Connect && state.signInRequired && !state.authenticated && !state.error) {
+        testServer(true, true);
+        return;
+    }
     if (a == Action::Wallet && state.authenticated) {
         auto text = T("Balance  ", "Баланс  ") +
                     (state.balance >= 0 ? wxString::Format("%.2f ", state.balance) : W("— ")) + W(state.currency) +
@@ -1005,8 +983,6 @@ void Frame::poll() {
     modal = true;
     try {
         flushDebug();
-        if (draftDue != Clock::time_point{} && Clock::now() >= draftDue)
-            save();
         if (job.valid() && job.wait_for(0s) == std::future_status::ready) {
             auto result = job.get();
             tick = Clock::now() + (result.ip.empty() ? 5s : 1s);

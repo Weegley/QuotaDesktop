@@ -118,6 +118,8 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
             trafficError();
         }
     }
+    if (demo)
+        demoConnectedUser = profile().username;
     loadProfile(false);
     if (resume) {
         prefs.compact = compact;
@@ -203,25 +205,26 @@ void Frame::quit() {
         tray->RemoveIcon();
     Destroy();
 }
-void Frame::simulate(Action a, Device target, bool stop) {
+void Frame::simulate(Action a, Device target, bool stop, bool connectAfterLogin) {
     auto& s = state;
     auto& p = profile();
     ip = "192.0.2.42";
     remote = "192.0.2.1";
-    if (a == Action::Probe)
-        a = requestLogin ? Action::Login : Action::Refresh;
-    requestLogin = false;
+    s.acceptedStop = 0;
+    const bool signingIn = a == Action::Probe;
+    if (signingIn)
+        a = Action::Login;
     secret.clear();
     nextSecret.clear();
     if (a == Action::Login) {
-        p.paused = false;
-        p.pausedSession = 0;
+        p.trusted = "demo";
+        p.manualLogout = p.loggedOut = false;
         s = {};
         s.reachable = s.trusted = s.authenticated = s.connected = s.ownerKnown = s.quotaKnown = s.volumeEnabled =
             s.devicesKnown = true;
         s.vessel = "Aurora";
         s.version = "5.06";
-        s.email = "demo@example.org";
+        s.email = p.username;
         s.provider = "Starlink";
         s.period = T("Daily", "Сутки").utf8_string();
         s.limit = 1536;
@@ -243,12 +246,25 @@ void Frame::simulate(Action a, Device target, bool stop) {
                       {2, "VSAT", "", "", 750, 12, {{"2026-12-22", 12}, {"2026-12-21", 209}}}};
         s.balance = 0;
         s.currency = "USD";
-        book->ChangeSelection(0);
+        if (connectAfterLogin || (p.automation.autoConnect && !p.paused) ||
+            (!p.username.empty() && demoConnectedUser == p.username)) {
+            demoConnectedUser = p.username;
+            p.paused = false;
+            p.pausedSession = 0;
+        } else {
+            s.connected = false;
+            s.devices.erase(s.devices.begin());
+            s.sessionId = 0;
+            s.remaining = s.nextRenew = -1;
+        }
+        if (signingIn)
+            book->ChangeSelection(0);
     } else if (a == Action::Renew) {
         s.remaining = 3600;
         s.nextRenew = 3300;
         s.lastRenew = S(now());
     } else if (a == Action::Connect) {
+        demoConnectedUser = p.username;
         s.connected = true;
         s.sessionId = 42;
         s.remaining = 3600;
@@ -263,6 +279,8 @@ void Frame::simulate(Action a, Device target, bool stop) {
         auto id = a == Action::DisconnectDevice ? target.id : s.sessionId;
         std::erase_if(s.devices, [&](auto& d) { return d.id == id; });
         if (id == s.sessionId) {
+            demoConnectedUser.clear();
+            s.acceptedStop = id;
             p.pausedSession = s.sessionId;
             s.connected = false;
             s.sessionId = 0;
@@ -479,9 +497,11 @@ void Frame::selfTest() {
             for (auto action : {TaskMode::Update,TaskMode::Enable,TaskMode::Disable,TaskMode::Remove})
                 check(collectorConsent(this,action)==wxID_CANCEL && consent.cancelDefault);
             consent.answer = wxID_OK;
-            check(!collectorResult(this,ERROR_CANCELLED) && consent.message.Contains(T("cancelled","отменён")));
-            check(!collectorResult(this,ERROR_ACCESS_DENIED));
-            check(collectorResult(this,ERROR_SUCCESS));
+            check(!collectorResult(this,ERROR_CANCELLED,true) && consent.message.Contains(T("cancelled","отменён")));
+            check(!history.empty() && history.back().level == 0);
+            check(!collectorResult(this,ERROR_ACCESS_DENIED,true) && history.back().level == 3);
+            check(collectorResult(this,ERROR_SUCCESS,true) && history.back().level == 1 &&
+                  history.back().line.find(S(T("Traffic collector updated", "Сборщик трафика обновлён"))) != std::string::npos);
         }
         {
             struct MonitorHook final : wxModalDialogHook {
@@ -506,13 +526,41 @@ void Frame::selfTest() {
             check(monitor.valid);
         }
         {
+            struct CancelEdit final : wxModalDialogHook {
+                int fields = 0;
+                int Enter(wxDialog* dialog) override {
+                    auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                    if (tabs)
+                        for (auto child : tabs->GetPage(0)->GetChildren()) {
+                            if (auto text = wxDynamicCast(child, wxTextCtrl)) {
+                                ++fields;
+                                text->SetValue("discard");
+                            }
+                            if (auto box = wxDynamicCast(child, wxCheckBox))
+                                box->SetValue(false);
+                        }
+                    return wxID_CANCEL;
+                }
+            } cancel;
+            cancel.Register();
+            const auto original = profile();
+            check(!profileDialog(ProfileAction::Edit));
+            cancel.Unregister();
+            check(cancel.fields == 4 && profile().server == original.server && profile().username == original.username &&
+                  profile().encrypted == original.encrypted && profile().remember == original.remember);
             struct EditorHook final : wxModalDialogHook {
                 int step = 0;
+                bool sleepChecked = false;
                 int Enter(wxDialog* dialog) override {
                     auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
                     if (!tabs || tabs->GetPageCount() != (step == 2 ? 3u : 4u))
                         return wxID_CANCEL;
                     if (step == 2) {
+                        for (auto child : tabs->GetPage(0)->GetChildren())
+                            if (auto box = wxDynamicCast(child, wxCheckBox); box &&
+                                (box->GetLabel() == "Disconnect when entering sleep mode" ||
+                                 box->GetLabel() == W("Отключаться при переходе в спящий режим")))
+                                sleepChecked = box->GetValue();
                         for (auto child : tabs->GetPage(0)->GetChildren())
                             if (auto action = wxDynamicCast(child, wxButton); action && action->IsShown() &&
                                 !action->IsEnabled() && (action->GetLabel() == "Check now" ||
@@ -531,7 +579,7 @@ void Frame::selfTest() {
                             ++checks;
                             box->SetValue(!box->GetValue());
                         }
-                    if (checks != 5)
+                    if (checks != 4)
                         return wxID_CANCEL;
                     int field = 0;
                     for (auto child : tabs->GetPage(0)->GetChildren())
@@ -556,31 +604,35 @@ void Frame::selfTest() {
             hook.Register();
             const auto saved = prefs;
             auto currentSession = session;
-            profileDialog(ProfileAction::Edit);
-            check(profile().disconnectOnSleep);
+            check(!profileSummary->IsEditable() && profileSummary->GetValue().Contains(W(profile().server)) &&
+                  profileSummary->GetValue().Contains(W(profile().username)));
+            prefs.disconnectOnSleep = true;
+            book->SetSelection(3);
+            check(profileDialog(ProfileAction::Edit) && book->GetSelection() == 3);
+            check(prefs.disconnectOnSleep);
             check(profile().name == "Renamed" && session == currentSession && profile().trusted == "demo");
             check(profile().automation == Automation{false, true, false, false} && profile().flags.afterServer);
-            user->SetValue("draft@example.org");
-            pass->SetValue("temporary-test");
+            profile().draft = {true, profile().server, "draft@example.org", protect("temporary-test")};
+            bindProfileFields();
             book->SetSelection(0);
             book->SetSelection(3);
-            check(dirty && pass->GetValue() == "temporary-test");
-            check(stashLogin());
+            check(dirty && unprotect(profile().draft.protectedPassword) == "temporary-test");
             const auto path = std::filesystem::temp_directory_path() /
                               ("quota-draft-test-" + std::to_string(GetCurrentProcessId()) + ".json");
             saveSettings(prefs, path);
             prefs = loadSettings(path);
             std::filesystem::remove(path);
             loadProfile();
-            check(dirty && user->GetValue() == "draft@example.org" && pass->GetValue() == "temporary-test");
-            profileDialog(ProfileAction::Copy);
+            check(dirty && profile().draft.username == "draft@example.org" && unprotect(profile().draft.protectedPassword) == "temporary-test");
+            check(profileDialog(ProfileAction::Copy) && book->GetSelection() == 3);
+            check(!state.authenticated && !state.connected);
             check(profile().name == "LAN Copy" && profile().adapter == "lan" && profile().trusted.empty() &&
                   prefs.profiles.size() == 2 && prefs.profiles.front().name == "Renamed");
             check(profile().server == "192.0.2.1" && profile().encrypted == "mock" &&
                   profile().network.empty());
-            check(pass->IsEmpty() && user->GetValue() != "draft@example.org");
+            check(!dirty && !profile().draft.active && profile().username != "draft@example.org");
             check(!profile().flags.afterServer && prefs.profiles.front().flags.afterServer);
-            check(!profile().disconnectOnSleep && prefs.profiles.front().disconnectOnSleep);
+            check(prefs.disconnectOnSleep);
             check(profile().automation == Automation{} &&
                   prefs.profiles.front().automation == Automation{false, true, false, false});
             auto selectProfile = [&](int index) {
@@ -589,23 +641,73 @@ void Frame::selfTest() {
                 profiles->GetEventHandler()->ProcessEvent(changed);
             };
             profile().remember = false;
-            host->SetValue("other.invalid");
-            user->SetValue("other");
-            pass->SetValue("other-test");
+            profile().draft = {true, "other.invalid", "other", protect("other-test")};
+            book->SetSelection(3);
             selectProfile(0);
-            check(dirty && user->GetValue() == "draft@example.org" && pass->GetValue() == "temporary-test" &&
+            check(book->GetSelection() == 3);
+            check(dirty && profile().draft.username == "draft@example.org" &&
                   profile().username == saved.profiles.front().username && profile().encrypted == "mock");
             selectProfile(1);
-            check(!profile().remember && host->GetValue() == "other.invalid" && user->GetValue() == "other" &&
-                  pass->GetValue() == "other-test");
-            check(stashLogin());
+            check(!profile().remember && profile().draft.server == "other.invalid" &&
+                  unprotect(profile().draft.protectedPassword) == "other-test");
             build();
             bindProfileFields();
-            check(dirty && pass->GetValue() == "other-test" && user->GetValue() == "other");
+            check(dirty && profile().draft.username == "other");
             prefsDialog();
-            check(hook.step == 3);
+            check(hook.step == 3 && hook.sleepChecked);
             check(profile().draft.active && profile().draft.username == "other");
+            book->SetSelection(3);
+            check(profileDialog(ProfileAction::Edit) && profile().username == "other" &&
+                  book->GetSelection() == 3);
+            check(!state.connected);
             prefs = saved;
+            loadProfile();
+        }
+        {
+            struct DeleteHook final : wxModalDialogHook {
+                bool disconnect = false, checked = false, warned = false;
+                int Enter(wxDialog* dialog) override {
+                    for (auto child : dialog->GetChildren())
+                        if (auto text = wxDynamicCast(child, wxStaticText)) {
+                            warned = text->GetLabel().Contains("local profile") ||
+                                     text->GetLabel().Contains(W("локальный профиль"));
+                        } else if (auto box = wxDynamicCast(child, wxCheckBox)) {
+                            checked = box->GetValue() && dialog->GetDefaultItem() &&
+                                      dialog->GetDefaultItem()->GetId() == wxID_CANCEL;
+                            box->SetValue(disconnect);
+                            return wxID_OK;
+                        }
+                    return wxID_CANCEL;
+                }
+            } hook;
+            hook.Register();
+            const auto saved = prefs;
+            state.ownerKnown = false;
+            deleteProfile();
+            check(hook.warned && prefs.profiles.size() == saved.profiles.size() && state.connected);
+            for (bool disconnectFirst : {false, true}) {
+                prefs.profiles.push_back(profile());
+                prefs.active = 1;
+                book->SetSelection(3);
+                loadProfile();
+                check(own() && state.connected);
+                hook.disconnect = disconnectFirst;
+                hook.checked = false;
+                deleteProfile();
+                check(hook.checked && prefs.profiles.size() == 1 && prefs.active == 0 &&
+                      state.connected == !disconnectFirst && book->GetSelection() == 3);
+            }
+            ProfileRemoval pendingRemoval{0, Device{42, ip}};
+            state.acceptedStop = 42;
+            check(pendingRemoval.confirmed(0, ip, state) && !pendingRemoval.confirmed(1, ip, state) &&
+                  !pendingRemoval.confirmed(0, "192.0.2.99", state));
+            state.error = true;
+            check(!pendingRemoval.confirmed(0, ip, state));
+            state.error = false;
+            state.ownerKnown = false;
+            check(!pendingRemoval.confirmed(0, ip, state));
+            prefs = saved;
+            demoConnectedUser = profile().username;
             loadProfile();
         }
         {
@@ -906,6 +1008,10 @@ void Frame::selfTest() {
               profile().encrypted.empty());
         check(!profile().loggedOut && profile().loginBlocked());
         check(loginButton->IsEnabled() && !logout->IsEnabled());
+        check(connect->IsEnabled() && quick->IsEnabled());
+        run(Action::Connect);
+        check(state.authenticated && state.connected && !connect->IsEnabled());
+        state = {};
         profile().manualLogout = false;
         session = std::make_shared<Session>(profile());
         pending = Action::Login;

@@ -51,6 +51,7 @@ struct Request {
     Options options;
     bool paused = false, loggedOut = false, disconnectOnLogout = true, russian = false;
     bool requirePasswordCheck = false;
+    bool connectAfterLogin = false;
     bool disconnectOnSleep = false;
 };
 struct Device {
@@ -78,6 +79,7 @@ struct Transaction {
     double amount = 0;
 };
 struct Snapshot {
+    bool signInRequired = false;
     bool wakeLoginAccepted = false;
     Id acceptedStop = 0; // Local session acknowledged by this disconnect request only.
     bool reachable = false, trusted = false, authenticated = false, connected = false;

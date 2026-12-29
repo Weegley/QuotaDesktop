@@ -183,7 +183,7 @@ void Frame::build() {
     button(p, r, T("Monitoring", "Мониторинг"), [this] { monitorDialog(); });
     dailyNote = label(p, r, " ", false, 1);
     button(p, r, T("Export CSV", "Экспорт CSV"), [this] { writeFile(true); });
-    page(T("More", "Ещё"));
+    page(T("Manage", "Управление"));
     r = row(z);
     label(p, r, T("Profile", "Профиль"), true);
     profiles = new wxChoice(p, wxID_ANY);
@@ -192,7 +192,7 @@ void Frame::build() {
     profiles->Bind(wxEVT_CHOICE, [this](auto&) {
         if (profiles->GetSelection() == prefs.active)
             return;
-        if (!ready() || !stashLogin()) {
+        if (!ready()) {
             profiles->SetSelection(prefs.active);
             return;
         }
@@ -203,67 +203,11 @@ void Frame::build() {
     button(p, r, T("New", "Создать"), [this] { profileDialog(ProfileAction::Create); }, 1);
     button(p, r, T("Edit", "Изменить"), [this] { profileDialog(ProfileAction::Edit); }, 1);
     button(p, r, T("Copy profile", "Копировать профиль"), [this] { profileDialog(ProfileAction::Copy); }, 2);
-    button(
-        p, r, T("Delete", "Удалить"),
-        [this] {
-            if (!ready() || !ask(T("Delete profile ", "Удалить профиль ") + W(profile().name) + "?") || !ready())
-                return;
-            if (!profile().meterOriginal.adapter.empty() &&
-                !ask(T("Delete the saved original network cost too? Windows settings will stay as they are.",
-                       "Удалить и сохранённый исходный режим сети? Настройка Windows останется без изменений.")))
-                return;
-            prefs.profiles.erase(prefs.profiles.begin() + prefs.active);
-            if (prefs.profiles.empty())
-                prefs.profiles.emplace_back();
-            prefs.active = 0;
-            loadProfile();
-        },
-        1);
-    auto field = [&](wxString title, bool password = false) {
-        r = row(z);
-        auto t = label(p, r, title);
-        t->SetMinSize({FromDIP(80), -1});
-        auto edit =
-            new wxTextCtrl(p, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, password ? wxTE_PASSWORD : 0);
-        r->Add(edit, 1, wxRIGHT, 6);
-        edit->Bind(wxEVT_TEXT, [this](auto&) {
-            dirty = true;
-            if (profile().remember && !demo)
-                draftDue = Clock::now() + 500ms;
-            probeInfo.clear();
-        });
-        return edit;
-    };
-    host = field(T("Server", "Сервер"));
-    button(p, r, T("Test connection", "Проверить связь"), [this] { testServer(false); });
-    user = field(T("Login", "Логин"));
-    pass = field(T("Password", "Пароль"), true);
-    button(p, r, T("Show / hide", "Показать"), [this] {
-        auto hwnd = HWND(pass->GetHandle());
-        auto mask = SendMessageW(hwnd, EM_GETPASSWORDCHAR, 0, 0);
-        SendMessageW(hwnd, EM_SETPASSWORDCHAR, mask ? 0 : 0x25cf, 0);
-        pass->Refresh();
-    });
+    button(p, r, T("Delete", "Удалить"), [this] { deleteProfile(); }, 1);
     r = row(z);
-    remember = check(p, r, T("Remember credentials", "Сохранить данные входа"), true);
-    remember->Bind(wxEVT_CHECKBOX, [this](auto&) {
-        profile().remember = remember->IsChecked();
-        draftDue = dirty && profile().remember ? Clock::now() : Clock::time_point{};
-        if (!remember->IsChecked()) {
-            profile().encrypted.clear();
-            pass->SetHint("");
-        }
-        save();
-    });
-    button(p, r, T("Forget password", "Забыть пароль"), [this] {
-        if (ready() && ask(T("Delete saved password?", "Удалить сохранённый пароль?")) && ready()) {
-            profile().encrypted.clear();
-            pass->ChangeValue("");
-            profile().draft.protectedPassword.clear();
-            pass->SetHint("");
-            save();
-        }
-    });
+    profileSummary = new wxTextCtrl(p, wxID_ANY, "", wxDefaultPosition, wxDefaultSize, wxTE_READONLY);
+    r->Add(profileSummary, 1, wxRIGHT | wxALIGN_CENTER_VERTICAL, FromDIP(6));
+    button(p, r, T("Test connection", "Проверить связь"), [this] { testServer(false); });
     r = row(z);
     loginButton = button(p, r, T("Login", "Войти"), [this] { testServer(true); }, 1);
     logout = button(p, r, T("Logout", "Выйти"), [this] { signOut(); }, 1);

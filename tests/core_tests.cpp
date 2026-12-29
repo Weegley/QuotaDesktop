@@ -616,6 +616,53 @@ void testLoginGuards() {
         pending.now += 90;
         CHECK(!pending.run(Action::Tick).connected && pending.posts.empty());
     }
+    for (bool automatic : {false, true}) {
+        Fixture login;
+        login.auth = login.online = false;
+        login.req.options.autoLogin = login.req.options.remember = false;
+        login.req.options.autoConnect = automatic;
+        CHECK(login.run(Action::Connect).signInRequired && login.posts.empty());
+        login.req.loggedOut = login.req.paused = true;
+        login.req.connectAfterLogin = login.req.requirePasswordCheck = true;
+        auto joined = login.run(Action::Login);
+        CHECK(joined.authenticated && joined.connected && !joined.paused && !joined.signInRequired);
+        CHECK(login.posts.size() == 2 && login.posts[0] == "Authentication/Login" && login.posts[1] == "Internet/Login");
+        login.now += 60;
+        CHECK(login.run(Action::Tick).connected && login.posts.size() == 2);
+    }
+    auto loginAndConnect = [](Fixture& login) {
+        login.auth = false;
+        login.req.connectAfterLogin = login.req.requirePasswordCheck = true;
+        return login.run(Action::Login);
+    };
+    Fixture online;
+    CHECK(loginAndConnect(online).connected && online.posts.size() == 1);
+    Fixture rejected;
+    rejected.online = false;
+    rejected.signIn = {403, "false"};
+    CHECK(loginAndConnect(rejected).loginFailed && rejected.posts.size() == 1);
+    Fixture exhausted;
+    exhausted.online = false;
+    exhausted.mb = exhausted.limit;
+    CHECK(loginAndConnect(exhausted).quotaBlocked && exhausted.posts.size() == 1);
+    Fixture unread;
+    unread.online = false;
+    unread.usageTimeout = true;
+    CHECK(!loginAndConnect(unread).quotaKnown && unread.posts.size() == 1);
+    Fixture foreignOwner;
+    foreignOwner.foreign = true;
+    CHECK(loginAndConnect(foreignOwner).foreign && foreignOwner.posts.size() == 1);
+    Fixture untrusted;
+    untrusted.online = false;
+    untrusted.req.trustedShip.clear();
+    CHECK(!loginAndConnect(untrusted).trusted && untrusted.posts.empty());
+    Fixture unanswered;
+    unanswered.online = false;
+    unanswered.connect = {0, ""};
+    CHECK(loginAndConnect(unanswered).error && unanswered.posts.size() == 2);
+    unanswered.now += 90;
+    unanswered.run(Action::Tick);
+    CHECK(unanswered.posts.size() == 2);
     Fixture existing;
     existing.req.requirePasswordCheck = true;
     auto blocked = existing.run(Action::Login);

@@ -587,6 +587,7 @@ Snapshot Core::countdown() const {
 
 Snapshot Core::run(const Request& r, const Transport& transport) {
     const auto action = r.action;
+    const bool manualConnect = action == Action::Connect || (action == Action::Login && r.connectAfterLogin);
     const auto& o = r.options;
     const bool tick = action == Action::Tick;
     Id now = timeNow();
@@ -601,7 +602,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         lastIp = r.localIp;
     }
     if (!r.disconnectOnSleep || r.paused || r.loggedOut || action == Action::Login || action == Action::Logout ||
-        action == Action::Connect || action == Action::ChangePassword || action == Action::Probe ||
+        manualConnect || action == Action::ChangePassword || action == Action::Probe ||
         action == Action::Disconnect || (action == Action::DisconnectDevice && r.deviceIp == r.localIp)) {
         sleepSession = 0;
         if (reconnect == Reconnect::Sleep)
@@ -688,7 +689,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.loggedOut = false;
         s.loginFailed = s.changeRequired = false;
     }
-    if (action == Action::Connect) {
+    if (manualConnect) {
         reconnect = Reconnect::None;
         startup = resume = false;
         s.hireRequired = s.termsRequired = false;
@@ -779,8 +780,11 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             if (action == Action::Logout)
                 return finish(text("Signed out", "Вы вышли из аккаунта"));
             if ((action != Action::Login && (!o.autoLogin || blockedLogin || !o.remember)) || r.username.empty() ||
-                r.password.empty())
-                return finish(text("Sign in required", "Требуется вход"));
+                r.password.empty()) {
+                auto result = finish(text("Sign in required", "Требуется вход"));
+                result.signInRequired = action == Action::Connect;
+                return result;
+            }
             if (now < loginRetryAt) {
                 nextPoll = loginRetryAt;
                 return fail("Too many sign-in requests. Try again later", "Слишком много попыток входа. Повторите позже");
@@ -944,8 +948,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 // Even an unbound stop must block a same-period manual retry.
                 refusedCarrier = explicitCarrier ? sessionCarrier : s.carrierId;
                 refusedEnd = refusedCarrier == sessionCarrier ? sessionPeriodEnd : -1;
-                resume = !s.paused && action != Action::Connect && o.afterReset && refusedEnd >= 0;
-            } else if (!s.paused && action != Action::Connect && reason > 0) {
+                resume = !s.paused && !manualConnect && o.afterReset && refusedEnd >= 0;
+            } else if (!s.paused && !manualConnect && reason > 0) {
                 if (expiredDuringSleep || (reconnect == Reconnect::Sleep && reason == 4)) {
                     reconnect = Reconnect::Sleep;
                     debug << (expiredDuringSleep ? "sleepStop=expired " : "sleepStop=confirmed ");
@@ -1068,7 +1072,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 recoverNoQuota = period.now > firstQuotaTime;
                 s.quotaBlocked = !recoverNoQuota;
                 debug << "quotaConflict=" << (recoverNoQuota ? "verified " : "stale ");
-            } else if (action != Action::Connect || s.carrierId == refusedCarrier) {
+            } else if (!manualConnect || s.carrierId == refusedCarrier) {
                 s.quotaBlocked = true;
                 debug << "quotaReset=pending refusedCarrier=" << refusedCarrier << ' ';
             }
@@ -1136,13 +1140,13 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         };
         if (!s.connected) {
             const bool connect =
-                action == Action::Connect ||
+                manualConnect ||
                 (tick && !s.paused && now >= retryAt &&
                  (recoverNoQuota || (startup && o.autoConnect) || reconnect != Reconnect::None ||
                   (resume && o.afterReset)));
             if (connect) {
                 debug << "connect="
-                      << (action == Action::Connect        ? "manual"
+                      << (manualConnect                    ? "manual"
                           : recoverNoQuota                ? "verified_quota"
                           : startup && o.autoConnect       ? "startup"
                           : reconnect == Reconnect::Outage ? "outage"
@@ -1152,7 +1156,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                       << ' ';
                 if (s.maxDevices < 0)
                     return fail("Device limit unknown", "Не удалось проверить лимит устройств");
-                if (awaitingLogin && action != Action::Connect)
+                if (awaitingLogin && !manualConnect)
                     return fail("Previous connection unconfirmed", "Предыдущее подключение не подтверждено");
                 // Revalidate ownership after the quota requests. A different
                 // account could have connected while the display was stale.

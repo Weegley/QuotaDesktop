@@ -14,6 +14,70 @@ wxString checkFailure(bool ru) {
     }
 }
 } // namespace
+void Frame::eraseProfile() {
+    prefs.profiles.erase(prefs.profiles.begin() + prefs.active);
+    if (prefs.profiles.empty())
+        prefs.profiles.emplace_back();
+    prefs.active = 0;
+    loadProfile();
+}
+void Frame::deleteProfile() {
+    if (!ready())
+        return;
+    const auto index = prefs.active;
+    const auto source = session;
+    const Device expected{state.sessionId, ip};
+    const auto canDisconnect = [&] { return own() && state.connected && state.sessionId && !ip.empty(); };
+    const bool active = canDisconnect();
+    const bool localOnly = !active && (state.connected || state.sessionId);
+    wxDialog d(this, wxID_ANY, T("Delete profile", "Удаление профиля"));
+    auto z = new wxBoxSizer(wxVERTICAL);
+    d.SetSizer(z);
+    auto title = new wxStaticText(&d, wxID_ANY, "");
+    auto question = T("Delete profile ", "Удалить профиль ") + W(profile().name) + "?";
+    if (localOnly)
+        question += T("\n\nOnly the local profile will be removed. This PC may stay connected because "
+                      "session ownership could not be verified.",
+                      "\n\nБудет удалён только локальный профиль. Владелец сессии не подтверждён, "
+                      "поэтому интернет на этом ПК может остаться подключённым.");
+    title->SetLabelText(question);
+    title->Wrap(FromDIP(380));
+    z->Add(title, 0, wxALL, FromDIP(12));
+    wxCheckBox* stop = nullptr;
+    if (active) {
+        stop = new wxCheckBox(&d, wxID_ANY, T("Disconnect this PC", "Отключить интернет на этом ПК"));
+        stop->SetValue(true);
+        z->Add(stop, 0, wxLEFT | wxRIGHT, FromDIP(12));
+    }
+    auto buttons = new wxStdDialogButtonSizer();
+    auto cancel = new wxButton(&d, wxID_CANCEL, T("Cancel", "Отмена"));
+    buttons->AddButton(new wxButton(&d, wxID_OK, T("Delete", "Удалить")));
+    buttons->AddButton(cancel);
+    buttons->Realize();
+    z->Add(buttons, 0, wxALIGN_CENTER | wxALL, FromDIP(12));
+    d.Fit();
+    d.CentreOnParent();
+    cancel->SetDefault();
+    cancel->SetFocus();
+    if (d.ShowModal() != wxID_OK || !ready() || prefs.active != index || source != session)
+        return;
+    if (!profile().meterOriginal.adapter.empty() &&
+        !ask(T("Delete the saved original network cost too? Windows settings will stay as they are.",
+               "Удалить и сохранённый исходный режим сети? Настройка Windows останется без изменений.")))
+        return;
+    if (!ready() || index != prefs.active || source != session)
+        return;
+    if (active != canDisconnect() || expected.id != state.sessionId ||
+        (!active && localOnly != bool(state.connected || state.sessionId)) || (active && expected.ip != ip)) {
+        tell(T("Connection changed. Review the profile and try again.",
+               "Подключение изменилось. Проверьте профиль и повторите попытку."));
+        return;
+    }
+    if (stop && stop->GetValue())
+        run(Action::Disconnect, expected, true, FollowUp::DeleteProfile);
+    else
+        eraseProfile();
+}
 void Frame::signOut() {
     if (!ready() || !state.authenticated)
         return;
@@ -43,8 +107,6 @@ void Frame::confirmLogout(Device expected, bool stop, bool forget) {
     if (forget) {
         p.encrypted.clear();
         p.draft.protectedPassword.clear();
-        pass->ChangeValue("");
-        pass->SetHint("");
     }
     secret.clear();
     nextSecret.clear();
@@ -75,8 +137,7 @@ void Frame::dispatchLogout() {
 void Frame::password() {
     if (!ready() || !state.trusted)
         return;
-    if (dirty && (S(host->GetValue().Trim().Trim(false)) != profile().server ||
-                  S(user->GetValue().Trim().Trim(false)) != profile().username)) {
+    if (dirty && (profile().draft.server != profile().server || profile().draft.username != profile().username)) {
         tell(T("Sign in to the edited account before changing its password.",
                "Перед сменой пароля войдите в указанный аккаунт."));
         return;
@@ -181,8 +242,6 @@ void Frame::prefsDialog(int page) {
         return;
 
     bool rebuild = next.language != prefs.language;
-    if (rebuild && !stashLogin())
-        return;
     if (!demo && next.startup != prefs.startup && !setStartup(next.startup)) {
         tell(T("Could not change startup", "Не удалось изменить автозапуск"));
         return;
@@ -229,8 +288,6 @@ void Frame::removeData(bool all) {
         return;
     if (!ready())
         return;
-    if (!all && !stashLogin())
-        return;
     if (!demo && !setStartup(false)) {
         tell(T("Could not disable startup", "Не удалось отключить автозапуск"));
         return;
@@ -265,7 +322,6 @@ void Frame::removeData(bool all) {
         f.autoMeter = false;
         f.keepWifi = false;
         f.disableKeepAlive = false;
-        f.disconnectOnSleep = false;
         f.automation = {};
         f.flags = {};
         f.warning = Profile{}.warning;

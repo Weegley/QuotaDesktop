@@ -103,10 +103,21 @@ struct Session {
     Notice connectionNotice(const Snapshot& old, const Snapshot& current);
     explicit Session(const Profile& p) : http(p.server, p.adapter, p.ssid, p.disableKeepAlive) {}
 };
+struct ProfileRemoval {
+    int index;
+    Device expected;
+    bool confirmed(int active, const std::string& ip, const Snapshot& s) const {
+        return index == active && expected.id && expected.id == s.acceptedStop && !expected.ip.empty() &&
+               expected.ip == ip && !s.error && s.reachable && s.trusted && s.authenticated &&
+               s.ownerKnown && !s.foreign && !s.connected;
+    }
+};
 struct Result {
+    std::optional<ProfileRemoval> removal;
     std::shared_ptr<Session> source;
     Snapshot snap;
     std::string ip, remote, reason, network, physicalAdapter;
+    bool connectAfterLogin = false;
     bool resumed = false, adapterUnavailable = false, sleepWork = false;
     TrafficCounters counters;
     Id trafficUtc = 0, trafficElapsed = 0;
@@ -157,7 +168,7 @@ class Frame : public wxFrame {
     void collectorSettings(wxWindow* parent);
     int collectorConsent(wxWindow* parent, TaskMode action, bool offerDirect=false);
     bool applyMonitoring(wxWindow* parent, const std::string& rules, bool enable, bool excludeLocal);
-    bool collectorResult(wxWindow* parent, unsigned long error);
+    bool collectorResult(wxWindow* parent, unsigned long error, bool updating = false);
     void offerCollectorUpdate();
     void monitorTick();
     void monitorApps(bool stop=false, bool elevate=false);
@@ -197,7 +208,7 @@ class Frame : public wxFrame {
     void alertDevices(const std::vector<Device>& additions);
     void trafficError();
     bool refreshPending = false;
-    bool demo, testing, ru = false, closing = false, modal = false, dirty = false, requestLogin = false;
+    bool demo, testing, ru = false, closing = false, modal = false, dirty = false;
     wxTimer timer{this};
     wxRect placedRect;
     std::unique_ptr<Tray> tray;
@@ -241,10 +252,10 @@ class Frame : public wxFrame {
     wxPanel *gauge{}, *smallGauge{};
     wxColour fillColor;
     double fill = -1;
-    wxCheckBox *pin{}, *remember{}, *autoScroll{};
+    wxCheckBox *pin{}, *autoScroll{};
     wxButton *mode{}, *connect{}, *disconnect{}, *renew{}, *quick{}, *miniRenew{}, *loginButton{}, *logout{}, *change{},
         *wallet{}, *mail{}, *kick{}, *refresh{}, *readStats{};
-    wxTextCtrl *host{}, *user{}, *pass{}, *logView{};
+    wxTextCtrl *profileSummary{}, *logView{};
     wxChoice *profiles{}, *filter{};
     wxListCtrl *devices{}, *totals{}, *days{};
     struct LogEntry {
@@ -306,13 +317,11 @@ class Frame : public wxFrame {
     void tell(wxString msg) { wxMessageBox(msg, "Quota Desktop", wxOK | wxICON_INFORMATION, this); }
     void save();
     void cancelSession();
-    Clock::time_point draftDue{};
-    bool stashLogin();
     void bindProfileFields();
     void build();
     void loadProfile(bool manual = true);
     enum class ProfileAction { Create, Copy, Edit };
-    void profileDialog(ProfileAction action);
+    bool profileDialog(ProfileAction action);
     void finishProfileCheck();
     void position(bool keepLocation = false);
     void layoutTests();
@@ -328,7 +337,9 @@ class Frame : public wxFrame {
     void updateTray(wxString title, int percent, wxColour color, const wxString& quota);
     void prefsDialog(int page = 0);
     void removeData(bool all);
-    void testServer(bool login);
+    void testServer(bool login, bool connectAfterLogin = false);
+    void deleteProfile();
+    void eraseProfile();
     void signOut();
     void confirmLogout(Device expected, bool stop, bool forget);
     void dispatchLogout();
@@ -349,11 +360,13 @@ class Frame : public wxFrame {
     void portal(bool webmail);
     void copy(wxString text);
     void writeFile(bool csv);
-    void run(Action a, Device target = {}, bool stop = true);
+    enum class FollowUp { None, Connect, DeleteProfile };
+    void run(Action a, Device target = {}, bool stop = true, FollowUp follow = FollowUp::None);
     void poll();
     void apply(Result result);
     void scanNetwork(bool initial);
-    void simulate(Action a, Device target, bool stop);
+    std::string demoConnectedUser;
+    void simulate(Action a, Device target, bool stop, bool connectAfterLogin = false);
     void quit();
     wxString sizeText(double mb, int gbDecimals = 3);
     wxPanel* quotaBar(wxWindow*, int);

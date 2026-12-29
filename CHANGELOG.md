@@ -1,3 +1,19 @@
+## v1.1.29
+
+### What's new
+
+- Manage replaces More. Edit the server and credentials in the profile editor. Switching or saving profiles keeps the current tab open.
+- Connect signs you in when needed. When deleting a profile, you can disconnect this PC first. If Dualog cannot confirm disconnection, the profile is kept.
+- Disconnect before sleep is now a general setting shared by all profiles. The active profile’s setting carries over on upgrade.
+- The application log now reports traffic collector updates.
+
+### Что нового
+
+- Вкладка «Ещё» переименована в «Управление». Сервер и данные входа редактируются в профиле. При смене или сохранении профиля текущая вкладка остаётся открытой.
+- «Подключить» при необходимости выполняет вход. При удалении профиля можно сначала отключить интернет на этом ПК. Если Dualog не подтвердит отключение, профиль сохранится.
+- Отключение перед сном перенесено в общие настройки. При обновлении для всех профилей применяется значение активного профиля.
+- Результат обновления сборщика трафика теперь виден в журнале программы.
+
 ## v1.1.28.34
 
 > [v1.1.28.34](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.28.34)

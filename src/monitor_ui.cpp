@@ -422,7 +422,15 @@ int Frame::collectorConsent(wxWindow* parent, TaskMode action, bool offerDirect)
     auto choice = prompt.ShowModal();
     return choice == wxID_YES ? wxID_OK : choice;
 }
-bool Frame::collectorResult(wxWindow* parent, DWORD error) {
+bool Frame::collectorResult(wxWindow* parent, DWORD error, bool updating) {
+    if (updating) {
+        if (!error)
+            record(1, T("Traffic collector updated", "Сборщик трафика обновлён"));
+        else if (error == ERROR_CANCELLED)
+            record(0, T("Traffic collector update cancelled", "Обновление сборщика трафика отменено"));
+        else
+            record(3, T("Traffic collector update failed: ", "Ошибка обновления сборщика трафика: ") + winError(error));
+    }
     if (!error)
         return true;
     auto message =
@@ -570,17 +578,20 @@ void Frame::offerCollectorUpdate() {
     TaskStatus status{};
     bool changed = false;
     if (auto error = collectorTaskStatus(status, &changed)) {
-        debugLog->add("collector update check error=" + std::to_string(error));
+        record(2, T("Cannot check traffic collector version: ", "Не удалось проверить версию сборщика трафика: ") + winError(error));
         return;
     }
+    if (status == TaskStatus::Enabled && !changed)
+        record(0, T("Traffic collector is up to date", "Сборщик трафика уже актуален"));
     if (status != TaskStatus::Enabled || !allowCollectorAction(TaskMode::Update, status, appsEnabled(), changed))
         return;
     monitorBusy = true;
     if (collectorConsent(this, TaskMode::Update) == wxID_OK) {
         if (scheduledCollector)
             monitorApps(true);
-        collectorResult(this, changeCollectorTask(TaskMode::Update, GetHandle()));
-    }
+        collectorResult(this, changeCollectorTask(TaskMode::Update, GetHandle()), true);
+    } else
+        record(0, T("Traffic collector update declined", "Пользователь отказался обновлять сборщик трафика"));
     monitorBusy = false;
     nextApps = {};
 }
@@ -630,6 +641,8 @@ void Frame::collectorSettings(wxWindow* parent) {
             return;
         monitorBusy = true;
         if (collectorConsent(&dlg, action) != wxID_OK) {
+            if (action == TaskMode::Update)
+                record(0, T("Traffic collector update declined", "Пользователь отказался обновлять сборщик трафика"));
             monitorBusy = false;
             return;
         }
@@ -644,7 +657,7 @@ void Frame::collectorSettings(wxWindow* parent) {
         if ((!result || release) && !closing && prefs.appLog)
             monitorApps();
         refreshTask();
-        collectorResult(&dlg, result);
+        collectorResult(&dlg, result, action == TaskMode::Update);
     };
     auto installTask = button(&dlg, buttons, T("Install", "Установить"), [&] { applyTask(TaskMode::Install); }, 1);
     auto toggle = button(

@@ -259,7 +259,8 @@ void Frame::refreshView() {
     renewTime->SetLabelText(T("Next renewal   ", "До продления   ") + duration(s.nextRenew));
     last->SetLabelText(T("Last renewal   ", "Последнее продление   ") + value(s.lastRenew));
     bool ok = !busy(), can = ok && own(), open = can && s.connected;
-    connect->Enable(can && !s.connected && s.quotaKnown && !s.quotaBlocked);
+    connect->Enable(ok && !s.connected && !s.foreign &&
+                    (!s.authenticated || (can && s.quotaKnown && !s.quotaBlocked)));
     disconnect->Enable(open);
     renew->Enable(open && s.quotaKnown && !s.quotaBlocked);
     miniRenew->Enable(renew->IsEnabled());
@@ -277,9 +278,13 @@ void Frame::refreshView() {
                             : usagePending ? (s.authenticated ? T("Waiting to refresh…", "Ожидание обновления…")
                                                               : T("Waiting for sign-in", "Ожидание входа"))
                                            : dailyMessage);
-    for (auto w : {host, user, pass})
-        w->Enable(ok || pending == Action::Tick);
-    remember->Enable(ok);
+    auto summary = W(profile().server);
+    if (!profile().username.empty())
+        summary += W("   ·   ") + W(profile().username);
+    if (profileSummary->GetValue() != summary) {
+        profileSummary->ChangeValue(summary);
+        profileSummary->SetToolTip(summary);
+    }
     profiles->Enable(ok);
     auto msg = busy() && pending != Action::Tick ? T("Working…", "Выполняется…")
                : !s.message.empty()              ? W(s.message)
