@@ -669,7 +669,7 @@ void Frame::apply(Result result) {
         z->Add(dialog->CreateButtonSizer(wxOK), 0, wxALL | wxALIGN_RIGHT, 8);
         const bool previousModal = modal;
         modal = false;
-        dialog->ShowModal();
+        showResizable(*dialog, "wallet");
         dialog->Destroy();
         modal = previousModal;
     }

@@ -1,3 +1,15 @@
+## v1.1.26
+
+### What's new
+
+- Monitoring and eight other resizable dialogs now remember their size and position. They adjust to the display scale and stay on an available screen if a monitor is disconnected.
+- Fixed Windows error 87 when restoring a metered Ethernet connection. Quota Desktop checks the active network and verifies the new setting after applying it.
+
+### Что нового
+
+- «Мониторинг» и ещё восемь окон запоминают свой размер и положение. При открытии учитывается масштаб экрана. Если монитор отключён, окно возвращается на доступный экран.
+- Исправлена ошибка Windows 87 при восстановлении лимитного режима Ethernet. Программа проверяет активную сеть и результат изменения настройки.
+
 ## v1.1.25.28
 
 > [v1.1.25.28](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.25.28)

@@ -123,7 +123,9 @@ struct Tray : wxTaskBarIcon {
     explicit Tray(Frame&);
     wxMenu* CreatePopupMenu() override;
 };
+int showResizable(wxDialog& dialog, const char* key);
 class Frame : public wxFrame {
+    friend int showResizable(wxDialog&, const char*);
     friend struct Tray;
 #ifdef QUOTA_GUI_UPGRADE_TEST
     friend class UpgradeTestApp;

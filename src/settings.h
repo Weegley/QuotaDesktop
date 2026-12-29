@@ -34,6 +34,11 @@ struct WindowCenter {
     int x = 0, y = 0;
     bool valid = false;
 };
+struct DialogPlacement {
+    int x = 0, y = 0; // Centre in virtual desktop pixels, including negative coordinates.
+    int width = 0, height = 0, dpi = 0;
+    bool operator==(const DialogPlacement&) const = default;
+};
 struct Preferences {
     std::vector<Profile> profiles{Profile{}};
     int active = 0, language = 0, unit = 0, tray = 0, frequency = 1;
@@ -51,6 +56,7 @@ struct Preferences {
     std::map<std::string, Whitelist> whitelists;
     std::int64_t checked = 0;
     WindowCenter center;
+    std::map<std::string, DialogPlacement> dialogs;
     std::array<int, 3> thresholds{25, 50, 75};
     std::array<std::string, 4> colors{"#DB4545", "#DB8311", "#2982CE", "#008866"};
     Profile& current() { return profiles.at(active); }

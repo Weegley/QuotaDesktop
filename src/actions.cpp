@@ -183,6 +183,7 @@ void Frame::prefsDialog(int page) {
         nextProfileProbe = scan = {};
     }
 
+    next.dialogs = prefs.dialogs;
     next.checked = prefs.checked;
     next.availableVersion = prefs.availableVersion;
     next.hideUpdateDialog = prefs.hideUpdateDialog;
@@ -521,7 +522,7 @@ void Frame::showAbout() {
         layout->Add(viewer.CreateButtonSizer(wxOK), 0, wxALIGN_RIGHT | wxRIGHT | wxBOTTOM, gap);
         viewer.SetSizer(layout);
         viewer.CentreOnParent();
-        viewer.ShowModal();
+        showResizable(viewer, "licenses");
     });
     buttons->Add(licenses);
     buttons->AddStretchSpacer();
@@ -787,7 +788,7 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
             d.EndModal(wxID_CANCEL);
     }, 1);
     d.SetMinSize(d.FromDIP(wxSize(460, 250)));
-    const int choice = d.ShowModal();
+    const int choice = showResizable(d, "update");
     progress.Stop();
     if (prefs.hideUpdateDialog != suppress->GetValue()) {
         prefs.hideUpdateDialog = suppress->GetValue();

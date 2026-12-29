@@ -137,7 +137,7 @@ void Frame::build() {
                                      T("Add to whitelist", "Добавить в белый список"));
             dialog.SetMaxLength(256);
             dialog.FindWindow(wxID_CANCEL)->SetLabel(T("Cancel", "Отмена"));
-            if (dialog.ShowModal() != wxID_OK)
+            if (showResizable(dialog, "whitelistDescription") != wxID_OK)
                 return;
             description = dialog.GetValue().Trim().Trim(false);
         }

@@ -79,10 +79,14 @@ void Frame::meterCheck() {
             return;
         auto [err, current] = meterRead.get();
         if (p.autoMeter && p.meterOriginal == meterRequest && p.meterOriginal.adapter == monitorAdapter()) {
+            if (err && err != meterError)
+                debugLog->add("metered initialQuery=" + std::to_string(err));
             if (!err && !sameMeteredNetwork(meterRequest, current))
                 err = ERROR_NETWORK_UNREACHABLE;
             if (!err && !isMetered(current)) {
-                err = setMetered(meterRequest, true);
+                std::string trace;
+                err = setMetered(meterRequest, true, &trace);
+                debugLog->add("metered enable" + trace + " result=" + std::to_string(err));
                 if (!err) {
                     p.meterRestored = std::time(nullptr);
                     save();
@@ -1308,7 +1312,10 @@ void Frame::monitorDialog() {
                          &dlg);
             return;
         }
-        if (auto err = setMetered(p.meterOriginal, false)) {
+        std::string trace;
+        const auto err = setMetered(p.meterOriginal, false, &trace);
+        debugLog->add("metered restore" + trace + " result=" + std::to_string(err));
+        if (err) {
             wxMessageBox(winError(err), "Quota Desktop", wxOK, &dlg);
             return;
         }
@@ -1443,7 +1450,7 @@ void Frame::monitorDialog() {
     dlg.CentreOnParent();
     live();
     display();
-    dlg.ShowModal();
+    showResizable(dlg, "monitor");
     timerLocal.Stop();
     reportTimer.Stop();
     cancelRead.request_stop();

@@ -116,14 +116,49 @@ DWORD readConnection(const GUID& id, MeteredState& state) {
     return level == (state.cost & 0xffff) ? ERROR_SUCCESS : ERROR_RETRY;
 }
 
-DWORD writeCost(const MeteredState& target) {
-    GUID id{};
-    if (!parseGuid(target.adapter, id))
-        return ERROR_INVALID_PARAMETER;
+// Ethernet uses the user-cost selector used by Windows Settings. The public
+// connection-cost write can be routed to operator cost and rejected with 87.
+// These exports are private: resolve them at runtime and require WCM version 1.
+DWORD writeEthernet(const GUID& id, const MeteredState& target, DWORD currentSource, bool retry,
+                    std::string* trace) {
+    using Open = DWORD(WINAPI*)(DWORD, void*, DWORD*, HANDLE*);
+    using Set = DWORD(WINAPI*)(HANDLE, const GUID*, LPCWSTR, DWORD, void*, DWORD, const BYTE*);
+    using Close = DWORD(WINAPI*)(HANDLE, void*);
+    const auto module = GetModuleHandleW(L"wcmapi.dll"); // imported for WcmQueryProperty
+    if (!module)
+        return ERROR_NOT_SUPPORTED;
+    const auto open = reinterpret_cast<Open>(GetProcAddress(module, "WcmOpenHandle"));
+    const auto set = reinterpret_cast<Set>(GetProcAddress(module, "WcmSetParameter"));
+    const auto close = reinterpret_cast<Close>(GetProcAddress(module, "WcmCloseHandle"));
+    if (!open || !set || !close)
+        return ERROR_NOT_SUPPORTED;
     const auto name = winrt::to_hstring(target.profile);
-    const WCM_CONNECTION_COST_DATA data{target.cost, static_cast<WCM_CONNECTION_COST_SOURCE>(target.source)};
-    return WcmSetProperty(&id, name.c_str(), wcm_intf_property_connection_cost, nullptr, sizeof(data),
-                          reinterpret_cast<const BYTE*>(&data));
+    const auto [cost, source] = metered_detail::ethernetCost(target, currentSource, retry);
+    if (trace)
+        *trace += " lanCost=" + std::to_string(cost) + " lanSource=" + std::to_string(source);
+    const WCM_CONNECTION_COST_DATA data{cost, static_cast<WCM_CONNECTION_COST_SOURCE>(source)};
+    constexpr DWORD userCost = 0x104;
+    HANDLE handle = nullptr;
+    DWORD version = 1;
+    if (auto error = open(1, nullptr, &version, &handle))
+        return error;
+    const DWORD error = version == 1
+        ? set(handle, &id, name.c_str(), userCost, nullptr, sizeof(data), reinterpret_cast<const BYTE*>(&data))
+        : ERROR_NOT_SUPPORTED;
+    close(handle, nullptr);
+    return error;
+}
+
+DWORD adapterType(const GUID& id, DWORD& type) {
+    MIB_IF_ROW2 row{};
+    if (ConvertInterfaceGuidToLuid(&id, &row.InterfaceLuid) || GetIfEntry2(&row) ||
+        row.InterfaceGuid != id || row.OperStatus != IfOperStatusUp)
+        return ERROR_NOT_CONNECTED;
+    if (!row.InterfaceAndOperStatusFlags.HardwareInterface ||
+        (row.Type != IF_TYPE_ETHERNET_CSMACD && row.Type != IF_TYPE_IEEE80211))
+        return ERROR_NOT_SUPPORTED;
+    type = row.Type;
+    return ERROR_SUCCESS;
 }
 
 bool writable(const MeteredState& state) {
@@ -231,6 +266,17 @@ static DWORD writeWifiCost(const MeteredState& target) {
     return error;
 }
 
+std::pair<DWORD, DWORD> metered_detail::ethernetCost(const MeteredState& target, DWORD currentSource,
+                                                      bool retry) {
+    // Only clear an override when restoring a saved Windows default.
+    // Keep explicit user settings explicit even during a change of cost.
+    if (target.source == WCM_CONNECTION_COST_SOURCE_DEFAULT)
+        return {0, currentSource};
+    if (retry)
+        return {target.cost, WCM_CONNECTION_COST_SOURCE_USER};
+    return {target.cost, currentSource};
+}
+
 DWORD metered_detail::update(const MeteredState& original, bool enable, const Read& read, const Write& write,
                              const Write& fallback) {
     MeteredState current;
@@ -258,7 +304,7 @@ DWORD metered_detail::update(const MeteredState& original, bool enable, const Re
     auto applied = [&] { return enable ? isMetered(after) : after == target; };
     if (applied())
         return ERROR_SUCCESS;
-    // WCM can report success without changing the saved WLAN profile. Only retry
+    // WCM can report success without changing the effective cost. Only retry
     // an unchanged, writable binding. Never override a policy, denial or network change.
     if (!fallback || after != current)
         return ERROR_RETRY;
@@ -271,7 +317,49 @@ DWORD metered_detail::update(const MeteredState& original, bool enable, const Re
     return applied() ? ERROR_SUCCESS : ERROR_RETRY;
 }
 
-DWORD setMetered(const MeteredState& original, bool enable) {
-    return metered_detail::update(original, enable, queryMetered, writeCost, writeWifiCost);
+DWORD setMetered(const MeteredState& original, bool enable, std::string* trace) {
+    const char* stage = "precheck";
+    auto log = [&](const char* operation, DWORD error, const MeteredState& state) {
+        if (trace)
+            *trace += std::string(" ") + operation + "=" + std::to_string(error) +
+                      " cost=" + std::to_string(state.cost) + " source=" + std::to_string(state.source);
+        return error;
+    };
+    DWORD currentSource = 0, type = 0;
+    auto read = [&](const std::string& adapter, MeteredState& state) {
+        const auto error = queryMetered(adapter, state);
+        currentSource = state.source;
+        return log(stage, error, state);
+    };
+    auto write = [&](const MeteredState& state) -> DWORD {
+        GUID id{};
+        if (!parseGuid(state.adapter, id))
+            return ERROR_INVALID_PARAMETER;
+        if (auto error = adapterType(id, type))
+            return log("adapter", error, state);
+        stage = "verify";
+        if (type == IF_TYPE_ETHERNET_CSMACD)
+            return log("WcmSetParameter.user", writeEthernet(id, state, currentSource, false, trace), state);
+        const auto name = winrt::to_hstring(state.profile);
+        const WCM_CONNECTION_COST_DATA data{state.cost, static_cast<WCM_CONNECTION_COST_SOURCE>(state.source)};
+        const DWORD result = WcmSetProperty(&id, name.c_str(), wcm_intf_property_connection_cost, nullptr,
+                                            sizeof(data), reinterpret_cast<const BYTE*>(&data));
+        return log("WcmSetProperty.wifi", result, state);
+    };
+    auto retry = [&](const MeteredState& state) -> DWORD {
+        if (type == IF_TYPE_IEEE80211) {
+            stage = "verifyWifi";
+            return log("wifiFallback", writeWifiCost(state), state);
+        }
+        if (state.source == WCM_CONNECTION_COST_SOURCE_DEFAULT || currentSource == WCM_CONNECTION_COST_SOURCE_USER)
+            return ERROR_RETRY;
+        GUID id{};
+        DWORD verified = 0;
+        if (!parseGuid(state.adapter, id) || adapterType(id, verified) || verified != IF_TYPE_ETHERNET_CSMACD)
+            return ERROR_NETWORK_UNREACHABLE;
+        stage = "verifyLan";
+        return log("WcmSetParameter.retry", writeEthernet(id, state, currentSource, true, trace), state);
+    };
+    return metered_detail::update(original, enable, read, write, retry);
 }
 } // namespace quota

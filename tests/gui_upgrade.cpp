@@ -234,6 +234,8 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             require(frame->prefs.appRules.empty());
         }
         struct ChartTest final : wxModalDialogHook {
+            wxRect expected;
+            bool reopened = false;
             int Enter(wxDialog* dialog) override {
                 if (dialog->GetTitle() == "Add exclusion") {
                     wxChoice* networks = nullptr;
@@ -248,7 +250,13 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                     return wxID_NO;
                 }
                 require(dialog->GetTitle() == "Monitoring");
-                dialog->CallAfter([dialog] {
+                dialog->CallAfter([this, dialog] {
+                    if (!expected.IsEmpty()) {
+                        require(dialog->GetRect() == expected);
+                        reopened = true;
+                        dialog->EndModal(wxID_CLOSE);
+                        return;
+                    }
                     auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
                     require(tabs);
                     wxChoice* mode = nullptr;
@@ -329,6 +337,11 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                         event.SetEventObject(mode);
                         mode->GetEventHandler()->ProcessEvent(event);
                     }
+                    const auto area = wxDisplay(dialog).GetClientArea();
+                    auto size = dialog->GetMinSize() + dialog->FromDIP(wxSize(42, 26));
+                    size.DecTo(area.GetSize());
+                    dialog->SetSize(wxRect(area.GetPosition() + wxPoint(12, 9), size));
+                    expected = dialog->GetRect();
                     click(close);
                 });
                 return wxID_NONE;
@@ -341,7 +354,26 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         frame->profile().meterOriginal = {"adapter", "{22222222-2222-2222-2222-222222222222}", "Ship", 1, 2};
         chart.Register();
         frame->monitorDialog();
+        frame->prefs.dialogs = loadSettings(configPath()).dialogs;
+        require(frame->prefs.dialogs.contains("monitor"));
+        frame->monitorDialog();
         chart.Unregister();
+        require(chart.reopened);
+        // A disconnected monitor and a scale change must not leave the dialog off-screen.
+        frame->prefs.dialogs["probe"] = {-90000, -90000, 1600, 1000, 192};
+        {
+            wxDialog probe(frame, wxID_ANY, "Probe", wxDefaultPosition, wxDefaultSize,
+                           wxDEFAULT_DIALOG_STYLE | wxRESIZE_BORDER);
+            probe.CallAfter([&] {
+                const auto area = wxDisplay(&probe).GetClientArea();
+                auto size = probe.FromDIP(wxSize(800, 500));
+                size.DecTo(area.GetSize());
+                require(area.Contains(probe.GetRect()) && probe.GetSize() == size);
+                probe.EndModal(wxID_CANCEL);
+            });
+            require(showResizable(probe, "probe") == wxID_CANCEL);
+            require(loadSettings(configPath()).dialogs.at("probe").x != -90000);
+        }
         frame->profile() = originalProfile;
         // Exercise the real activation/rollback path with denied ETW permission and simulated UAC refusal.
         struct PermissionDialog final : wxModalDialogHook {
@@ -653,10 +685,19 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             require(!compact && tabs && tabs->GetSelection() == 0);
             dialog->CallAfter([this, dialog, tabs] {
                 require(dialog->IsModal() && dialog->IsShown());
+                auto bounds = wxDisplay(dialog).GetClientArea();
+                auto size = dialog->FromDIP(wxSize(575, 440));
+                size.DecTo(bounds.GetSize());
+                const wxRect expected(bounds.GetPosition() + wxPoint((bounds.width - size.x) / 3,
+                                                                      (bounds.height - size.y) / 3), size);
                 if (restarted) {
+                    require(frame->prefs.dialogs.contains("update"));
+                    require(frame->prefs.dialogs.contains("settings"));
+                    require(dialog->GetRect() == expected);
                     dialog->EndModal(wxID_CANCEL);
                     frame->CallAfter([this] { success(); });
                 } else {
+                    dialog->SetSize(expected, wxSIZE_ALLOW_MINUS_ONE);
                     click(findButton(tabs->GetPage(0), "Check now"));
                     require(dialog->IsModal());
                 }

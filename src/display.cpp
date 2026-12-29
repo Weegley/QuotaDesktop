@@ -3,6 +3,7 @@
 #undef small // rpcndr.h defines this as a type alias.
 #include <wx/dcmemory.h>
 #include <wx/dcbuffer.h>
+#include <wx/weakref.h>
 namespace quota {
 wxPanel* Frame::quotaBar(wxWindow* parent, int height) {
     // The entire filled region changes with the width, even at a constant quota.
@@ -326,6 +327,74 @@ static wxRect centeredRect(WindowCenter center, wxSize size, const wxRect& area)
     int y = std::clamp(center.y - size.y / 2, area.y, area.y + area.height - size.y);
     return {x, y, size.x, size.y};
 }
+static void restoreDialog(wxDialog& dialog, const DialogPlacement& saved) {
+    if (saved.width <= 0 || saved.height <= 0 || saved.width > 65535 || saved.height > 65535 ||
+        saved.dpi < 48 || saved.dpi > 960)
+        return;
+    WindowCenter center{saved.x, saved.y, true};
+    int id = wxDisplay::GetFromPoint({center.x, center.y});
+    const bool missing = id == wxNOT_FOUND;
+    if (missing)
+        id = wxDisplay::GetFromWindow(dialog.GetParent());
+    const auto area = wxDisplay(id == wxNOT_FOUND ? 0u : unsigned(id)).GetClientArea();
+    if (area.IsEmpty())
+        return;
+    if (missing)
+        center = {area.x + area.width / 2, area.y + area.height / 2, true};
+    // Move onto the target display before querying the dialog's DPI and minimum size.
+    if (wxDisplay::GetFromWindow(&dialog) != id) {
+        auto initial = dialog.GetSize();
+        initial.DecTo(area.GetSize());
+        dialog.SetSize(centeredRect(center, initial, area), wxSIZE_ALLOW_MINUS_ONE);
+    }
+    const int dpi = dialog.GetDPI().x;
+    wxSize size(MulDiv(saved.width, dpi, saved.dpi), MulDiv(saved.height, dpi, saved.dpi));
+    size.IncTo(dialog.GetMinSize());
+    size.DecTo(area.GetSize());
+    dialog.SetSize(centeredRect(center, size, area), wxSIZE_ALLOW_MINUS_ONE);
+    dialog.Layout();
+}
+
+int showResizable(wxDialog& dialog, const char* key) {
+    // Nested dialogs belong to the live frame, never to a settings draft.
+    wxWindow* owner = dialog.GetParent();
+    while (owner && !dynamic_cast<Frame*>(owner))
+        owner = owner->GetParent();
+    auto* frame = dynamic_cast<Frame*>(owner);
+    if (!frame || frame->demo || !dialog.HasFlag(wxRESIZE_BORDER))
+        return dialog.ShowModal();
+    wxWeakRef<Frame> live(frame);
+    DialogPlacement before;
+    if (auto it = frame->prefs.dialogs.find(key); it != frame->prefs.dialogs.end()) {
+        before = it->second;
+        restoreDialog(dialog, before);
+    }
+    // Keep the in-memory copy current for Windows shutdown. Write on close, not during a drag.
+    auto remember = [live, &dialog, name = std::string(key)] {
+        if (!live || live->closing || dialog.IsIconized() || dialog.IsMaximized())
+            return;
+        const auto rect = dialog.GetRect();
+        if (!rect.IsEmpty() && wxDisplay::GetFromWindow(&dialog) != wxNOT_FOUND)
+            live->prefs.dialogs[name] = {rect.x + rect.width / 2, rect.y + rect.height / 2,
+                                         rect.width, rect.height, dialog.GetDPI().x};
+    };
+    auto capture = [remember, &dialog](wxEvent& event) {
+        event.Skip();
+        if (dialog.IsShown())
+            remember();
+    };
+    dialog.Bind(wxEVT_MOVE, capture);
+    dialog.Bind(wxEVT_SIZE, capture);
+    const int result = dialog.ShowModal();
+    if (live && !live->closing) {
+        remember();
+        const auto it = live->prefs.dialogs.find(key);
+        if (it != live->prefs.dialogs.end() && it->second != before)
+            live->save();
+    }
+    return result;
+}
+
 void Frame::position(bool keepLocation) {
     if (IsIconized())
         return;

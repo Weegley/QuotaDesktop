@@ -300,7 +300,7 @@ inline void addExclusion(wxWindow* parent, wxTextCtrl* rules, bool ru, const std
         }
         wxSingleChoiceDialog choose(&dlg, tr("Choose an application", "Выберите программу"),
                                     tr("Running processes", "Запущенные процессы"), names);
-        if (choose.ShowModal() == wxID_OK)
+        if (showResizable(choose, "processes") == wxID_OK)
             app->SetValue(choose.GetStringSelection());
     });
     auto any = check(&dlg, row(body), tr("Any application", "Все программы"), false);
@@ -327,7 +327,7 @@ inline void addExclusion(wxWindow* parent, wxTextCtrl* rules, bool ru, const std
                                    tr("Leave empty for all accounts.", "Пустой выбор означает все аккаунты."),
                                    tr("Accounts", "Аккаунты"), accountNames);
         choose.SetSelections(selected);
-        if (choose.ShowModal() != wxID_OK)
+        if (showResizable(choose, "accounts") != wxID_OK)
             return;
         selected = choose.GetSelections();
         if (selected.empty())

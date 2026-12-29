@@ -21,12 +21,13 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Profile, draft, automation, flag
                                                 loggedOut, disableKeepAlive, meterOriginal, autoMeter, meterNotify, meterRestored,
                                                 verifiedAccountKey)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(WindowCenter, x, y, valid)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(DialogPlacement, x, y, width, height, dpi)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(Preferences, profiles, active, language, unit, tray, frequency,
                                                 autoProfile, compact, pin, startup, startHidden, minimizeToTray,
                                                 closeToTray, logFile, notify, notifications, checked, center,
                                                 thresholds, colors, hideUpdateDialog, availableVersion,
                                                 resumeVersion, resumeTab, resumeSettings, trafficLog, notifyDevices,
-                                                whitelists, appLog, appRules, excludeLocalServiceTraffic)
+                                                whitelists, appLog, appRules, excludeLocalServiceTraffic, dialogs)
 
 fs::path configPath() {
 #ifdef QUOTA_GUI_UPGRADE_TEST
@@ -372,6 +373,8 @@ void settingsTests() {
         }
     }
     p.center = migrated.center;
+    p.dialogs["monitor"] = {-900, 450, 910, 690, 144};
+    p.dialogs["settings"] = {600, 320, 630, 510, 96};
     p.current().username = "test";
     p.current().ssid = "Сеть";
     p.current().trusted = "mock ship";
@@ -388,6 +391,7 @@ void settingsTests() {
     auto v = loadSettings(file);
     check(v.current().disableKeepAlive);
     check(v.center.valid && v.center.x == -700 && v.center.y == 145);
+    check(v.dialogs == p.dialogs);
     check(!v.current().paused && !v.current().pausedSession && v.current().automation.autoConnect);
     check(!v.current().loginBlocked() && v.current().automation.autoLogin);
     check(unprotect(v.current().encrypted) == "Test-не секрет");

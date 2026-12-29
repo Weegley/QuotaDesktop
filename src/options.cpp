@@ -174,7 +174,7 @@ void editWhitelist(wxWindow* parent, Whitelist& entries, const std::vector<Devic
     edit->Bind(wxEVT_BUTTON, [&](wxCommandEvent&) { entry(selected(), false); });
     table->Bind(wxEVT_LIST_ITEM_ACTIVATED, [&](wxListEvent&) { entry(selected(), false); });
     refresh();
-    if (dialog.ShowModal() == wxID_OK)
+    if (showResizable(dialog, "whitelist") == wxID_OK)
         entries = std::move(draft);
 }
 
@@ -751,7 +751,7 @@ bool editOptions(wxWindow* parent, Preferences& p, bool russian, SettingsUpdates
     });
     if (page > 0 && size_t(page) < tabs->GetPageCount())
         tabs->ChangeSelection(page);
-    return dialog.ShowModal() == wxID_OK;
+    return showResizable(dialog, "settings") == wxID_OK;
 }
 
 } // namespace quota

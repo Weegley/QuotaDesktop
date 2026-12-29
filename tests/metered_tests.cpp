@@ -128,6 +128,16 @@ void tests() {
         return ERROR_SUCCESS;
     };
     check(f.run(true) == ERROR_NETWORK_UNREACHABLE, "verify network after fallback");
+    f = {};
+    f.writeError = ERROR_INVALID_PARAMETER;
+    check(f.run(true) == ERROR_INVALID_PARAMETER && f.reads == 1, "no implicit retry");
+    using metered_detail::ethernetCost;
+    using Cost = std::pair<DWORD, DWORD>;
+    check(ethernetCost(fixed, 0, false) == Cost{2, 0}, "LAN enable from Windows default");
+    check(ethernetCost(fixed, 0, true) == Cost{2, 2}, "LAN retry using explicit cost");
+    check(ethernetCost(original, 2, false) == Cost{0, 2}, "LAN return to Windows default");
+    check(ethernetCost(variable, 0, false) == Cost{4, 0}, "LAN variable cost");
+    check(ethernetCost(fixed, 2, false) == Cost{2, 2}, "LAN preserve explicit user setting");
     auto bridge = fixed;
     bridge.profile = "Bridge One";
     using metered_detail::wifiCostArguments;
