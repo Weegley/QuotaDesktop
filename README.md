@@ -6,7 +6,7 @@
 
 **English** · [Русский](README_RU.md) · [Website](https://weegley.github.io/QuotaDesktop/)
 
-An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x64. See how much data and session time you have left, renew your connection and track usage by provider and day.
+An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x64. Check your remaining quota and session time, renew sessions automatically and track usage by provider and day. Get alerts when a new device connects. Optional [traffic monitoring](#monitoring-this-pc) lets you compare this PC’s application traffic with usage across all devices on the account.
 
 **[Download portable ZIP for Windows x64](https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip)** · [Changelog](CHANGELOG.md) · [All releases](https://github.com/Weegley/QuotaDesktop/releases)
 
@@ -41,7 +41,7 @@ Screenshots show the offline demo with fictional data.
 
 Extract `Quota Desktop.exe` to a writable folder and run it. The ZIP contains a single executable. No installer or administrator privileges are required. To explore the interface offline, run `& ".\Quota Desktop.exe" --demo` in PowerShell. The demo runs separately and leaves your profile alone.
 
-1. Open **Manage** and create or edit a profile to set the server, login and password. The summary on **Manage** is read-only and can be copied. The default server is `dualog.pc`. Use **Test connection** to query the ship information without signing in. If WinHTTP error 12030 recurs, try **Disable HTTP Keep-Alive** on the profile’s **Network** tab. Connections are reused by default. After a reset, the client retries a GET once on the same verified route and logs the result in DEBUG. The option does not disable session renewal.
+1. Open **Manage** and create or edit a profile to set the server, login and password. The summary on **Manage** is read-only and can be copied. The default server is `dualog.pc`. Use **Test connection** to query the ship information without signing in. If WinHTTP error 12030 recurs, try **Disable HTTP Keep-Alive** on the profile’s **Network** tab. Connections are reused by default. After a connection reset, the client can retry a GET once if the route is still verified. It logs the retry in DEBUG and never automatically repeats a POST at the transport layer. The option does not disable session renewal.
 2. Verify the server and ship before entering your credentials. **HTTP sends passwords in clear text.** Only use it on a trusted network.
 3. **Login** signs you into the account. **Connect** signs you in if needed, then starts an internet session after checking ownership and quota. Switching profiles on **Manage** keeps the tab open. Automatic connection is off initially. The client leaves sessions owned by another account alone.
 4. **Disconnect** pauses automatic connections until you reconnect on this PC with the same account in the app or browser. Minimizing to the tray keeps the pause. Restarting the app restores the **Auto connect** setting from the profile. **Keep session alive** controls renewal independently. **Logout** stops automatic login until the app restarts. Auto login requires saved credentials. A rejected login still requires manual sign-in. Exiting from the tray stops monitoring and leaves the session running.

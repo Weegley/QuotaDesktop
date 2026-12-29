@@ -61,7 +61,7 @@
       <div class="hero-copy">
         <p class="eyebrow">Windows · Бесплатно · Открытый код</p>
         <h1 id="intro-title">Quota Desktop <span>Dualog для экипажа.</span></h1>
-        <p class="lead">Следите за остатком трафика и автоматически продлевайте интернет-сессию на судне.</p>
+        <p class="lead">Следите за квотой Dualog, автоматически продлевайте сессию и узнавайте, какие программы расходуют трафик на этом ПК.</p>
         <p>Проверяйте, какой провайдер сейчас активен, сравнивайте расход по дням и получайте уведомления о подключении новых устройств к аккаунту.</p>
         <div class="actions"><a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Скачать ZIP для x64 <span aria-hidden="true">↓</span></a>
           <a class="button" href="https://github.com/Weegley/QuotaDesktop">Исходный код <span aria-hidden="true">↗</span></a>
@@ -143,6 +143,7 @@
     <section class="section faq">
       <div><p class="eyebrow">FAQ</p><h2>Сессии и учётные записи</h2></div>
       <div>
+        <details><summary>Почему расход приложений отличается от списаний Dualog?</summary><p>Dualog учитывает все устройства аккаунта. Счётчик адаптера включает и локальный трафик этого ПК. В столбце «Учтено» показан расход приложений за вычетом исключённого трафика. Они не меняют квоту на сервере. Для сравнения выберите один аккаунт и один период в UTC.</p></details>
         <details><summary>Можно ли продлевать сессию без автоподключения?</summary><p>Да. Включите «Поддерживать сессию» в профиле. Автоподключение отвечает за начало новой сессии. <a href="dualog-session/">Как настроить автопродление</a>.</p></details>
         <details><summary>Что произойдёт после нажатия «Отключить»?</summary><p>Программа приостановит автоподключение до следующего подключения на этом ПК или перезапуска. При сворачивании в трей пауза сохранится.</p></details>
         <details><summary>При продлении добавляется трафик?</summary><p>Нет. Меняется только время сессии. Размер квоты и дату обновления определяет судовой сервер. Когда трафик закончится, программа перестанет продлевать сессию.</p></details>
@@ -158,7 +159,7 @@
   <footer class="site-footer wrap">
     <span>Quota Desktop · MIT</span>
     <div><a href="https://weegley.github.io/ru/">Все программы Weegley</a><a href="https://github.com/Weegley/QuotaDesktop/releases">Релизы</a><a href="https://github.com/Weegley/QuotaDesktop/blob/main/README_RU.md">Документация</a><a class="language" href="../" lang="en" hreflang="en">English <span aria-hidden="true">↗</span></a></div>
-    <div><a href="https://weegley.github.io/Drop-Resize/ru/">Drop&amp;Resize</a><a href="https://weegley.github.io/Diskprep/ru/">DiskPrep</a><a href="https://weegley.github.io/NanoBin/ru/">NanoBin</a></div>
+    <div><a href="https://weegley.github.io/Drop-Resize/ru/">Drop&amp;Resize</a><a href="https://weegley.github.io/Diskprep/ru/">DiskPrep</a><a href="https://weegley.github.io/NanoBin/ru/">NanoBin</a><a href="https://weegley.github.io/TinyHotspot/ru/">TinyHotspot</a></div>
   </footer>
 </body>
 </html>

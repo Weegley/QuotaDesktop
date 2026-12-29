@@ -61,7 +61,7 @@
       <div class="hero-copy">
         <p class="eyebrow">Windows · Free · Open source</p>
         <h1 id="intro-title">Quota Desktop <span>Dualog for ship crews.</span></h1>
-        <p class="lead">See how much data you have left and renew your internet session automatically.</p>
+        <p class="lead">Track your Dualog quota, renew sessions automatically and see which apps use data on this PC.</p>
         <p>Check the current provider, compare daily usage and get notified when a new device connects to your account.</p>
         <div class="actions"><a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Download ZIP for x64 <span aria-hidden="true">↓</span></a>
           <a class="button" href="https://github.com/Weegley/QuotaDesktop">Source code <span aria-hidden="true">↗</span></a>
@@ -143,6 +143,7 @@
     <section class="section faq">
       <div><p class="eyebrow">FAQ</p><h2>Sessions and accounts</h2></div>
       <div>
+        <details><summary>Why does app usage differ from my Dualog total?</summary><p>Dualog counts all devices on the account. The adapter counter includes local traffic on this PC. App totals reflect your exclusions, which do not change the server quota. Compare the same account and time range in UTC.</p></details>
         <details><summary>Can I renew a session without Auto connect?</summary><p>Yes. Enable Keep session alive in the profile. Auto connect controls whether the app starts a new session. Renewal only needs an active session and available quota.</p></details>
         <details><summary>What happens when I disconnect?</summary><p>Disconnect pauses automatic connections until you reconnect on this PC or restart the app. Minimizing to the system tray keeps the app running.</p></details>
         <details><summary>Can renewal add data to my plan?</summary><p>No. Renewal extends the session timer. Your allowance and reset date come from the ship’s server. The app stops renewing when the quota is exhausted.</p></details>
@@ -158,7 +159,7 @@
   <footer class="site-footer wrap">
     <span>Quota Desktop · MIT</span>
     <div><a href="https://weegley.github.io/">All Weegley utilities</a><a href="https://github.com/Weegley/QuotaDesktop/releases">Releases</a><a href="https://github.com/Weegley/QuotaDesktop/blob/main/README.md">Documentation</a><a class="language" href="ru/" lang="ru" hreflang="ru">Русский <span aria-hidden="true">↗</span></a></div>
-    <div><a href="https://weegley.github.io/Drop-Resize/">Drop&amp;Resize</a><a href="https://weegley.github.io/Diskprep/">DiskPrep</a><a href="https://weegley.github.io/NanoBin/">NanoBin</a></div>
+    <div><a href="https://weegley.github.io/Drop-Resize/">Drop&amp;Resize</a><a href="https://weegley.github.io/Diskprep/">DiskPrep</a><a href="https://weegley.github.io/NanoBin/">NanoBin</a><a href="https://weegley.github.io/TinyHotspot/">TinyHotspot</a></div>
   </footer>
 </body>
 </html>
