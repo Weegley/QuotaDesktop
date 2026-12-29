@@ -791,8 +791,22 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
             r.trafficElapsed += 90000; // previous Windows boot
             r.trafficUtc -= 115;
         }
+        if (restarted && compact) {
+            s.loggedOut = false;
+            frame->prefs.appLog = true;
+        }
         frame->trafficUpdate(&r);
         require(!frame->restartSample && frame->traffic.checkpoint().has_value());
+        if (restarted && compact) {
+            require(frame->appWriter != nullptr);
+            frame->appWriter->finish();
+            require(!frame->appWriter->takeError());
+            frame->appWriter.reset();
+            frame->prefs.appLog = false;
+            const auto report = readApps(trafficLogDirectory(), {r.trafficUtc / 86400 * 86400},
+                                         frame->trafficAccountKey());
+            require(report.adapterKnown && report.quotaKnown && report.adapterMB == 2.618038 && report.quotaMB == 3);
+        }
         if (restarted && !compact) {
             r.trafficElapsed += 60;
             r.trafficUtc += 60;

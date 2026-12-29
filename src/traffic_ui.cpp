@@ -231,8 +231,11 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 trafficInterrupted = true;
             trafficAdapter = result->physicalAdapter;
         }
+        bool comparisonActive = false;
         if (appsEnabled()) {
             const bool sameAdapter = appAdapter.empty() || appAdapter == monitorAdapter();
+            comparisonActive = sameAdapter && own() && state.connected && !appAccount.key.empty() &&
+                               !trafficAdapter.empty() && trafficAdapter == monitorAdapter();
             appTimeline.select(std::time(nullptr), sameAdapter && own() && state.connected ? appAccount : AppAccount{});
         }
         // Profile changes must be visible even before authentication. The whitelist
@@ -261,6 +264,7 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                     input.computerNames.emplace(d.id, it->second.name);
             }
         }
+        input.comparisonActive = comparisonActive;
         input.resumed = result ? result->resumed : fallback && session && session->wake;
         if (logging && paired)
             input.counters = result->counters;
@@ -290,7 +294,10 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
             for (auto& row : output.rows) {
                 if (prefs.appLog && logging && row[1] == "Sample") {
                     const auto scope = key.empty() ? AppAccount{} : AppAccount{key, verifiedAccount};
-                    for (const auto& [part, owner] : splitComparison(row, scope, appTimeline, input.utc))
+                    if (output.restartAccountConfirmed)
+                        debugLog->add("traffic comparison account=restored sampleUtc=" + std::to_string(input.utc));
+                    for (const auto& [part, owner] :
+                         splitComparison(row, scope, appTimeline, input.utc, output.restartAccountConfirmed))
                         compareApps(part, owner);
                 }
                 trafficWriter->enqueue(std::move(row));

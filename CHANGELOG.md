@@ -1,3 +1,13 @@
+## v1.1.29
+
+### What's new
+
+- After a restart, Monitoring now attributes adapter traffic across sign-in to the verified account when the same session and adapter are confirmed.
+
+### Что нового
+
+- После перезапуска мониторинг относит трафик адаптера на границе входа к подтверждённому аккаунту, если сохранились сессия и сетевой адаптер.
+
 ## v1.1.29.35
 
 > [v1.1.29.35](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.29.35)

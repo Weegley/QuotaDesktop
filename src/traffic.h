@@ -34,6 +34,7 @@ struct TrafficInput {
     std::string accountKey;
     Id sleepMs = -1;
     bool resumed = false; // Check the live adapter before the next scheduled sample.
+    bool comparisonActive = false; // Application monitoring is tracking this account and adapter.
 };
 // Static reason codes only. A null reason means the corresponding checks passed.
 struct CheckpointDecision {
@@ -44,6 +45,7 @@ struct TrafficOutput {
     CheckpointDecision restoration;
     std::vector<TrafficRow> rows;
     std::vector<Device> alerts;
+    bool restartAccountConfirmed = false;
 };
 class TrafficMonitor {
 public:
@@ -58,7 +60,7 @@ private:
         std::string ip, accountKey;
         Id session, utc, sleepMs;
         std::uint64_t lastReceived = counters.received, lastSent = counters.sent;
-        bool interrupted = false;
+        bool interrupted = false, restartAnchor = false;
     };
     struct QuotaSample {
         Id elapsed, carrier;

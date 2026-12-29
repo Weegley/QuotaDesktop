@@ -271,10 +271,11 @@ TrafficRow AppMinute::encode(const std::string& adapter) const {
 // Dualog deltas cover the account, including its other devices. A Windows
 // counter interval crossing a session boundary belongs only in the PC total.
 std::vector<std::pair<TrafficRow, AppAccount>> splitComparison(const TrafficRow& row, const AppAccount& account,
-                                                               const AppTimeline& timeline, Id utc) {
+                                                               const AppTimeline& timeline, Id utc,
+                                                               bool restartAccountConfirmed) {
     if (row.size() < 22 || row[1] != "Sample")
         return {};
-    if (row[19].empty() || account.key.empty())
+    if (row[19].empty() || account.key.empty() || restartAccountConfirmed)
         return {{row, account}};
     Id seconds = 0;
     const auto& text = row[21];

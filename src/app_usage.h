@@ -76,7 +76,8 @@ struct AppReport {
 };
 std::string utcTime(Id utc);
 std::vector<std::pair<TrafficRow, AppAccount>> splitComparison(const TrafficRow& row, const AppAccount& account,
-                                                               const AppTimeline& timeline, Id utc);
+                                                               const AppTimeline& timeline, Id utc,
+                                                               bool restartAccountConfirmed = false);
 TrafficRow appComparison(const TrafficRow& sample, const AppAccount& account = {});
 AppReport readApps(const std::filesystem::path& dir, AppRange range, std::optional<std::string> filter = {},
                    std::stop_token stop = {});

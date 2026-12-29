@@ -360,6 +360,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         counters.received = p.received;
         counters.sent = p.sent;
         previous = Sample{counters, ip, p.accountKey, p.session, p.utc, p.sleepMs};
+        previous->restartAnchor = true;
         previousQuota = QuotaSample{p.quotaElapsed, p.carrier, p.accountKey, p.resetUtc, p.period,
                                     p.used, p.limit, p.lastUsed, false, p.pendingBytes};
         sampledAt = p.elapsed;
@@ -370,6 +371,15 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         auto& old = *previous;
         if (in.poll && (s.sessionId != old.session || in.accountKey != old.accountKey))
             old.session = 0;
+        // The collector timeline starts at sign-in. Only bridge its missing history for
+        // the restored delta and the interval starting at that first verified reading.
+        if (old.restartAnchor &&
+            (!in.comparisonActive || !old.session || s.sessionId != old.session || in.accountKey != old.accountKey ||
+             !s.reachable || !s.trusted || !s.authenticated || s.loggedOut || !s.ownerKnown || s.foreign ||
+             !s.connected || in.resumed || in.discontinuity || ip != old.ip || in.utc < old.utc ||
+             in.elapsed < sampledAt || std::abs((in.utc - old.utc) - (in.elapsed - sampledAt)) > 2 ||
+             in.sleepMs < 0 || std::abs(in.sleepMs - old.sleepMs) > 1000))
+            old.restartAnchor = false;
         // Sleep alone does not reset Windows counters. Require positive evidence of the
         // same address lifetime on wake, even when the next CSV row is not due yet.
         if (in.discontinuity || (in.poll && !ip.empty() && ip != old.ip) ||
@@ -439,6 +449,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
                 row[TotalDeltaBytes] = std::to_string(total);
                 row[TotalDeltaMB] = mb(local);
                 intervalBytes = total;
+                out.restartAccountConfirmed = old.restartAnchor && in.poll;
             } else
                 append(row[Notes], "total counter overflow");
         }
@@ -474,6 +485,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
                                     s.period, s.used, s.limit};
     previous = Sample{c, ip, in.accountKey, s.connected && s.ownerKnown && !s.foreign ? s.sessionId : 0,
                       in.utc, in.sleepMs};
+    previous->restartAnchor = restoreBoth && out.restartAccountConfirmed;
     sampledAt = in.elapsed;
     return out;
 }

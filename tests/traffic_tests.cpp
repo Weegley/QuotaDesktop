@@ -1,4 +1,7 @@
 #include "traffic.h"
+#include "app_usage.h"
+#include <windows.h>
+#include <cmath>
 #include <algorithm>
 #include <iostream>
 #include <limits>
@@ -261,6 +264,70 @@ void stale() {
     CHECK(resumed[8] == "10" && resumed[18] == "0" && resumed[20] == "9.99996");
     f.s.used += 5;
     CHECK(event(f.run(130), "Sample")[8] == "5");
+}
+void restartComparison() {
+    const AppAccount account{std::string(64, 'a'), "Master"};
+    Fixture f;
+    f.in.accountKey = account.key;
+    f.in.comparisonActive = true;
+    f.in.sleepMs = 500;
+    f.run(100);
+    const auto saved = f.monitor.checkpoint();
+    CHECK(saved);
+    f.monitor = {};
+    f.in.counters.received += 5'616'088;
+    f.s.used += 2.02;
+    auto first = f.run(158, &*saved);
+    AppTimeline timeline;
+    timeline.select(f.in.utc + 1, account); // UI confirms login after the paired reading.
+    CHECK(timeline.at(f.in.utc, 1).key.empty());
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("quota-restart-" + std::to_string(GetCurrentProcessId()));
+    CHECK(std::filesystem::create_directory(dir));
+    TrafficWriter writer(dir, true);
+    auto write = [&](const TrafficOutput& result, bool recovered) {
+        CHECK(result.restartAccountConfirmed == recovered);
+        auto row = event(result, "Sample");
+        auto parts = splitComparison(row, account, timeline, f.in.utc, result.restartAccountConfirmed);
+        CHECK(parts.size() == 1 && parts.front().first == row && parts.front().second == account);
+        writer.enqueue(appComparison(parts.front().first, parts.front().second));
+    };
+    write(first, true);
+    CHECK(f.run(173).rows.empty());
+    f.in.counters.sent += 1'348'566;
+    f.s.used += 4.53;
+    write(f.run(219), true);
+    write(f.run(279), false);
+    writer.finish();
+    CHECK(!writer.takeError());
+    for (const auto& report : {readApps(dir, {1704067200}), readApps(dir, {1704067200}, account.key)}) {
+        CHECK(report.adapterKnown && report.quotaKnown);
+        CHECK(std::abs(report.adapterMB - 6.964654) < 1e-8);
+        CHECK(std::abs(report.quotaMB - 6.55) < 1e-8);
+    }
+    auto unknown = readApps(dir, {1704067200}, std::string{});
+    CHECK(!unknown.adapterKnown && !unknown.quotaKnown);
+    std::filesystem::remove_all(dir);
+
+    auto interrupted = [&](auto change) {
+        f.monitor = {};
+        CHECK(f.run(158, &*saved).restartAccountConfirmed);
+        change(true);
+        f.run(173);
+        change(false);
+        CHECK(!f.run(219).restartAccountConfirmed);
+    };
+    interrupted([&](bool on) { f.s.ownerKnown = !on; });
+    interrupted([&](bool on) { f.s.sessionId = on ? phone.id : pc.id; });
+    interrupted([&](bool on) { f.in.comparisonActive = !on; });
+    interrupted([&](bool on) { f.in.resumed = on; });
+    interrupted([&](bool on) { f.in.ip = on ? phone.ip : pc.ip; });
+    interrupted([&](bool on) { f.in.accountKey = on ? "other" : account.key; });
+    f.monitor = {};
+    f.in.counters.guid = "{B}";
+    auto partial = f.run(158, &*saved);
+    CHECK(partial.restoration.adapterError && !partial.restartAccountConfirmed);
+    CHECK(!f.run(219).restartAccountConfirmed);
 }
 void restarts() {
     Fixture f;
@@ -549,6 +616,7 @@ int main() {
         resetsBetweenSamples();
         stale();
         quotaGaps();
+        restartComparison();
         restarts();
         reboot();
         sleepResume();
