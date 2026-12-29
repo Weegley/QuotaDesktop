@@ -41,9 +41,71 @@ constexpr std::size_t packageLimit = 64 * 1024 * 1024;
 constexpr std::size_t executableLimit = 64 * 1024 * 1024;
 constexpr std::size_t metadataLimit = 2 * 1024 * 1024;
 
-[[noreturn]] void WindowsError(const char* operation) {
-    auto code = GetLastError();
-    throw std::runtime_error(std::string(operation) + " (" + std::to_string(code) + ")");
+struct UpdateFailure : std::runtime_error {
+    enum class Kind { Windows, Http, Incomplete, Verification, Range, HelperStart, HelperExit };
+    Kind kind;
+    DWORD code;
+    UpdateFailure(Kind type, DWORD number, std::string detail)
+        : std::runtime_error(std::move(detail)), kind(type), code(number) {}
+    bool transient() const {
+        if (kind == Kind::Incomplete)
+            return true;
+        if (kind == Kind::Http)
+            return code == 408 || code == 500 || code == 502 || code == 503 || code == 504;
+        return kind == Kind::Windows &&
+               (code == ERROR_WINHTTP_TIMEOUT || code == ERROR_WINHTTP_CANNOT_CONNECT ||
+                code == ERROR_WINHTTP_CONNECTION_ERROR || code == ERROR_WINHTTP_RESEND_REQUEST ||
+                code == ERROR_WINHTTP_NAME_NOT_RESOLVED);
+    }
+};
+
+[[noreturn]] void WindowsError(const char* operation, DWORD code = GetLastError()) {
+    throw UpdateFailure(UpdateFailure::Kind::Windows, code,
+                        std::string(operation) + " (" + std::to_string(code) + ")");
+}
+
+int Remaining(ULONGLONG deadline) {
+    const auto now = GetTickCount64();
+    if (now >= deadline)
+        WindowsError("GitHub request deadline", ERROR_WINHTTP_TIMEOUT);
+    return static_cast<int>(std::min<ULONGLONG>(deadline - now, INT_MAX));
+}
+
+// Keep a prefix only for a known package. Metadata must be parsed as a single response.
+template<class Attempt, class Delay>
+std::string FetchWithRetry(Attempt attempt, Delay delay, bool allowRetry, ULONGLONG deadline,
+                           const UpdateRetry& retry, const DownloadProgress& progress,
+                           std::size_t packageSize, PartialUpdate* partial) {
+    std::string body;
+    if (partial)
+        body.swap(partial->bytes);
+    for (int pass = 0;; ++pass) {
+        try {
+            Remaining(deadline);
+            attempt(body);
+            return body;
+        } catch (const UpdateFailure& e) {
+            if (!e.transient())
+                throw;
+            if (!packageSize)
+                body.clear();
+            if (!allowRetry || pass || (packageSize && body.size() >= packageSize) ||
+                GetTickCount64() + 2000 >= deadline) {
+                if (partial && body.size() < packageSize)
+                    partial->bytes.swap(body);
+                throw;
+            }
+            if (progress)
+                progress(body.size());
+            if (retry)
+                retry(e.what());
+        }
+        for (int i = 0; i < 10; ++i) {
+            delay();
+            if (progress)
+                progress(body.size());
+        }
+    }
 }
 
 struct CloseHandleDeleter {
@@ -217,16 +279,44 @@ std::wstring RedirectLocation(HINTERNET request) {
     return result;
 }
 
-std::string Download(std::wstring url, std::size_t limit, bool api, const DownloadProgress& progress = {},
-                     bool rawFile = false) {
+std::wstring Header(HINTERNET request, DWORD field) {
+    wchar_t value[128]{};
+    DWORD length = sizeof(value);
+    if (!WinHttpQueryHeaders(request, field, WINHTTP_HEADER_NAME_BY_INDEX, value, &length, WINHTTP_NO_HEADER_INDEX)) {
+        if (GetLastError() == ERROR_WINHTTP_HEADER_NOT_FOUND)
+            return {};
+        WindowsError("Cannot read update header");
+    }
+    return std::wstring(value, length / sizeof(wchar_t));
+}
+
+void CheckPackageResponse(DWORD status, std::size_t offset, std::size_t total, const std::wstring& range,
+                          const std::wstring& length, const std::wstring& encoding) {
+    if (offset >= total || status != (offset ? 206u : 200u) ||
+        (!length.empty() && length != std::to_wstring(total - offset)) ||
+        (!encoding.empty() && _wcsicmp(encoding.c_str(), L"identity") != 0) ||
+        (offset ? range != L"bytes " + std::to_wstring(offset) + L"-" + std::to_wstring(total - 1) +
+                           L"/" + std::to_wstring(total) : !range.empty()))
+        throw UpdateFailure(UpdateFailure::Kind::Range, status, "Unexpected package range or size");
+}
+
+void DownloadOnce(std::wstring url, std::size_t limit, bool api, const DownloadProgress& progress,
+                         bool rawFile, ULONGLONG deadline, std::string& body) {
+    Remaining(deadline);
     InternetHandle session(WinHttpOpen(L"QuotaDesktop", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                                        WINHTTP_NO_PROXY_BYPASS, 0));
     if (!session)
         WindowsError("Cannot open update connection");
-    if (!WinHttpSetTimeouts(session.get(), 5000, 5000, 10000, 15000))
-        WindowsError("Cannot set update timeouts");
-    const auto start = GetTickCount64();
+    auto timeouts = [&](HINTERNET handle) {
+        const int left = Remaining(deadline);
+        if (!WinHttpSetTimeouts(handle, std::min(5000, left), std::min(5000, left),
+                                std::min(10000, left), std::min(15000, left)))
+            WindowsError("Cannot set update timeouts");
+    };
     for (int redirects = 0; redirects < 5; ++redirects) {
+        if (progress)
+            progress(body.size());
+        timeouts(session.get());
         const auto parsed = ParseHttps(url);
         const bool validHost = api ? parsed.host == L"api.github.com"
                                    : parsed.host == L"github.com" ||
@@ -251,10 +341,21 @@ std::string Download(std::wstring url, std::size_t limit, bool api, const Downlo
             WindowsError("Cannot isolate update request");
         const wchar_t* headers = rawFile ? L"Accept: application/vnd.github.raw+json\r\n"
                                  : api ? L"Accept: application/vnd.github+json\r\n" : WINHTTP_NO_ADDITIONAL_HEADERS;
-        if (!WinHttpSendRequest(request.get(), headers, api ? static_cast<DWORD>(-1) : 0, WINHTTP_NO_REQUEST_DATA,
-                                0, 0, 0) ||
-            !WinHttpReceiveResponse(request.get(), nullptr))
-            WindowsError("GitHub update request failed");
+        timeouts(request.get());
+        std::wstring packageHeaders;
+        if (!api) {
+            packageHeaders = L"Accept-Encoding: identity\r\n";
+            if (!body.empty())
+                packageHeaders += L"Range: bytes=" + std::to_wstring(body.size()) + L"-\r\n";
+            headers = packageHeaders.c_str();
+        }
+        if (!WinHttpSendRequest(request.get(), headers, static_cast<DWORD>(-1), WINHTTP_NO_REQUEST_DATA,
+                                0, 0, 0))
+            WindowsError("GitHub send");
+        timeouts(request.get());
+        if (!WinHttpReceiveResponse(request.get(), nullptr))
+            WindowsError("GitHub receive");
+        Remaining(deadline);
         DWORD status{}, size = sizeof(status);
         if (!WinHttpQueryHeaders(request.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                                  WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX))
@@ -263,18 +364,24 @@ std::string Download(std::wstring url, std::size_t limit, bool api, const Downlo
             url = RedirectLocation(request.get());
             continue;
         }
-        if (status != 200)
-            throw std::runtime_error("GitHub returned HTTP " + std::to_string(status));
-        std::string body;
+        if (!api && (status == 200 || status == 206 || status == 416))
+            CheckPackageResponse(status, body.size(), limit, Header(request.get(), WINHTTP_QUERY_CONTENT_RANGE),
+                                 Header(request.get(), WINHTTP_QUERY_CONTENT_LENGTH),
+                                 Header(request.get(), WINHTTP_QUERY_CONTENT_ENCODING));
+        else if (status != 200)
+            throw UpdateFailure(UpdateFailure::Kind::Http, status, "GitHub HTTP " + std::to_string(status));
         std::array<char, 32768> buffer{};
         for (;;) {
-            if (GetTickCount64() - start > (api ? 30000ULL : 300000ULL))
-                throw std::runtime_error("GitHub download timed out");
+            timeouts(request.get());
             DWORD received{};
             if (!WinHttpReadData(request.get(), buffer.data(), static_cast<DWORD>(buffer.size()), &received))
                 WindowsError("Cannot read update response");
-            if (!received)
-                return body;
+            if (!received) {
+                Remaining(deadline);
+                if (!api && body.size() != limit)
+                    throw UpdateFailure(UpdateFailure::Kind::Incomplete, 0, "Incomplete update package");
+                return;
+            }
             if (received > limit - body.size())
                 throw std::runtime_error("Update response exceeds size limit");
             body.append(buffer.data(), received);
@@ -283,6 +390,14 @@ std::string Download(std::wstring url, std::size_t limit, bool api, const Downlo
         }
     }
     throw std::runtime_error("Too many release redirects");
+}
+
+std::string Download(const std::wstring& url, std::size_t limit, bool api, ULONGLONG deadline,
+                     const UpdateRetry& retry, const DownloadProgress& progress = {}, bool rawFile = false,
+                     bool allowRetry = true, PartialUpdate* partial = nullptr) {
+    return FetchWithRetry([&](std::string& bytes) {
+        return DownloadOnce(url, limit, api, progress, rawFile, deadline, bytes);
+    }, [] { Sleep(100); }, allowRetry, deadline, retry, progress, api ? 0 : limit, partial);
 }
 
 std::string JsonText(const Json& object, const char* key) {
@@ -295,14 +410,16 @@ bool JsonTrue(const Json& object, const char* key) {
     return item != object.end() && item->is_boolean() && item->get<bool>();
 }
 
-Json GithubJson(std::string_view repo, std::string_view path) {
+Json GithubJson(std::string_view repo, std::string_view path, ULONGLONG deadline, const UpdateRetry& retry) {
 #ifdef QUOTA_GUI_UPGRADE_TEST
     (void)repo;
+    (void)deadline;
+    (void)retry;
     auto value = Json::parse(std::ifstream(path == "/latest" ? "latest.json" : "history.json"), nullptr, false);
 #else
     auto value = Json::parse(
         Download(Widen("https://api.github.com/repos/" + std::string(repo) + "/releases" + std::string(path)),
-                 metadataLimit, true),
+                 metadataLimit, true, deadline, retry, {}, false, path == "/latest"),
         nullptr, false);
 #endif
     if (value.is_discarded())
@@ -428,15 +545,16 @@ ReleaseHistory TaggedHistory(std::string_view text, const Version& installed, co
     return history;
 }
 
-std::string TaggedChangelog(std::string_view repository, const Version& published) {
+std::string TaggedChangelog(std::string_view repository, const Version& published, ULONGLONG deadline) {
 #ifdef QUOTA_GUI_UPGRADE_TEST
     (void)repository;
     (void)published;
+    (void)deadline;
     std::ifstream input("history.md", std::ios::binary);
     return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
 #else
     return Download(Widen("https://api.github.com/repos/" + std::string(repository) +
-                          "/contents/CHANGELOG.md?ref=v" + VersionText(published)), metadataLimit, true, {}, true);
+                          "/contents/CHANGELOG.md?ref=v" + VersionText(published)), metadataLimit, true, deadline, {}, {}, true, false);
 #endif
 }
 
@@ -760,7 +878,7 @@ void StartWithParentHandle(const fs::path& image, std::wstring_view operation,
         // A helper that never announced readiness cannot safely take over later.
         TerminateProcess(child.get(), 1);
         WaitForSingleObject(child.get(), 5000);
-        throw std::runtime_error("Update helper did not start");
+        throw UpdateFailure(UpdateFailure::Kind::HelperStart, 0, "Update helper did not start");
     }
 }
 
@@ -775,7 +893,7 @@ Handle ParseInheritedHandle(std::wstring_view value) {
 
 void WaitForParent(HANDLE parent, DWORD timeout) {
     if (WaitForSingleObject(parent, timeout) != WAIT_OBJECT_0)
-        throw std::runtime_error("The running Quota Desktop instance could not exit for the update");
+        throw UpdateFailure(UpdateFailure::Kind::HelperExit, 0, "The running Quota Desktop instance could not exit for the update");
 }
 
 void RestartAndCleanup(const fs::path& destination, bool cleanupOnly) {
@@ -856,8 +974,10 @@ void ShowUpdateError(const std::exception& exception) noexcept {
     return;
 #endif
     try {
-        const std::wstring message = Widen(exception.what());
-        MessageBoxW(nullptr, message.c_str(), L"Quota Desktop update", MB_OK | MB_ICONERROR);
+        const bool ru = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_RUSSIAN;
+        const auto message = Widen(UpdateErrorMessage(exception, ru));
+        MessageBoxW(nullptr, message.c_str(), ru ? L"Обновление Quota Desktop" : L"Quota Desktop update",
+                    MB_OK | MB_ICONERROR);
     } catch (...) {
         MessageBoxW(nullptr, L"The update could not be completed.", L"Quota Desktop update", MB_OK | MB_ICONERROR);
     }
@@ -865,17 +985,79 @@ void ShowUpdateError(const std::exception& exception) noexcept {
 
 } // namespace
 
+std::string UpdateErrorMessage(const std::exception& error, bool ru) {
+    const auto* failure = dynamic_cast<const UpdateFailure*>(&error);
+    if (!failure)
+        return error.what();
+    const auto code = failure->code;
+    if (failure->kind == UpdateFailure::Kind::HelperStart)
+        return ru ? "Не удалось запустить помощник обновления." : error.what();
+    if (failure->kind == UpdateFailure::Kind::HelperExit)
+        return ru ? "Программа не закрылась вовремя для установки обновления." : error.what();
+    if (failure->kind == UpdateFailure::Kind::Range)
+        return ru ? "Сервер вернул неверный диапазон или размер файла. Загрузка остановлена."
+                  : "Unexpected file range or size. Download stopped.";
+    if (failure->kind == UpdateFailure::Kind::Verification)
+        return ru ? "Проверка пакета не пройдена. Установка отменена."
+                  : "Package verification failed. Installation cancelled.";
+    if (failure->kind == UpdateFailure::Kind::Incomplete)
+        return ru ? "Архив получен не полностью. Повторите загрузку."
+                  : "Incomplete package. Try downloading again.";
+    if (failure->kind == UpdateFailure::Kind::Http) {
+        const auto prefix = "GitHub HTTP " + std::to_string(code) + ". ";
+        if (code == 429)
+            return prefix + (ru ? "Слишком много запросов. Повторите позже." : "Too many requests. Try later.");
+        if (code == 403)
+            return prefix + (ru ? "Доступ ограничен." : "Access restricted.");
+        if (code == 404)
+            return prefix + (ru ? "Выпуск или файл не найден." : "Release or file not found.");
+        return prefix + (ru ? "Повторите позже." : "Try again later.");
+    }
+    std::string message;
+    switch (code) {
+    case ERROR_WINHTTP_TIMEOUT:
+        message = ru ? "Истекло время ожидания ответа GitHub." : "GitHub request timed out.";
+        break;
+    case ERROR_WINHTTP_CANNOT_CONNECT:
+    case ERROR_WINHTTP_CONNECTION_ERROR:
+    case ERROR_WINHTTP_RESEND_REQUEST:
+        message = ru ? "Нет связи с GitHub. Проверьте подключение." : "Cannot reach GitHub. Check your connection.";
+        break;
+    case ERROR_WINHTTP_NAME_NOT_RESOLVED:
+        message = ru ? "DNS не смог определить адрес сервера." : "Could not resolve the server address.";
+        break;
+    case ERROR_WINHTTP_SECURE_FAILURE:
+        message = ru ? "Не удалось проверить защищённое соединение с GitHub." : "GitHub TLS verification failed.";
+        break;
+    case ERROR_ACCESS_DENIED:
+        message = ru ? "Windows отказала в доступе к файлу обновления." : "Windows denied access to the update file.";
+        break;
+    case ERROR_SHARING_VIOLATION:
+    case ERROR_LOCK_VIOLATION:
+        message = ru ? "Файл занят другой программой." : "Another application is using the file.";
+        break;
+    case ERROR_DISK_FULL:
+    case ERROR_HANDLE_DISK_FULL:
+        message = ru ? "Недостаточно места на диске." : "Not enough disk space.";
+        break;
+    default:
+        return error.what();
+    }
+    return message + " (" + std::to_string(code) + ")";
+}
+
 bool IsNewerVersion(std::string_view candidate, std::string_view installed) {
     auto a = ParseVersion(candidate), b = ParseVersion(installed);
     return a && b && *a > *b;
 }
 
 std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion, std::string_view repository,
-                                         bool russian) {
+                                         bool russian, const UpdateRetry& retry) {
+    const auto deadline = GetTickCount64() + 30000;
     const auto installed = ParseVersion(currentVersion);
     if (!installed || !ValidRepository(repository))
         throw std::runtime_error("Invalid update configuration");
-    auto latest = GithubJson(repository, "/latest");
+    auto latest = GithubJson(repository, "/latest", deadline, retry);
     const auto tag = JsonText(latest, "tag_name");
     const auto published = ParseVersion(tag);
     if (!published || !tag.starts_with('v') || JsonTrue(latest, "draft") || JsonTrue(latest, "prerelease"))
@@ -886,19 +1068,20 @@ std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion, std::s
 
     ReleaseHistory history;
     try {
-        history = TaggedHistory(TaggedChangelog(repository, *published), *installed, *published);
+        history = TaggedHistory(TaggedChangelog(repository, *published, deadline), *installed, *published);
     } catch (const std::runtime_error&) {
         // Tags created before the numbered changelog may not contain the file.
     }
     // A tag can precede the previous workflow's changelog commit. Supplement
     // its snapshot with stable releases, without replacing authored sections.
     result.notes = ReleaseNotes(latest, *installed, *published, russian, [&](unsigned page) {
-        return GithubJson(repository, "?per_page=25&page=" + std::to_string(page));
+        return GithubJson(repository, "?per_page=25&page=" + std::to_string(page), deadline, {});
     }, std::move(history));
     return result;
 }
 
-std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProgress& progress) {
+std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProgress& progress,
+                                    const UpdateRetry& retry, PartialUpdate* partial) {
     const auto version = ParseVersion(update.version);
     // The worker checks this path through QueryFullProcessImageName too.
     const fs::path current(ImageFromProcess(GetCurrentProcess()));
@@ -912,18 +1095,23 @@ std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProg
     const auto candidate = workspace->path / candidateName;
     const auto helper = workspace->path / helperName;
 #ifdef QUOTA_UPDATE_FIXTURE
+    (void)partial;
+    (void)retry;
     auto bytes = LoadFile(current.parent_path() / L"fixture.zip");
     if (progress)
         progress(bytes.size());
 #else
-    auto bytes = Download(Widen(update.assetUrl), static_cast<std::size_t>(update.size), false, progress);
+    if (partial && (partial->sha256 != update.sha256 || partial->bytes.size() >= update.size))
+        *partial = {update.sha256, {}};
+    auto bytes = Download(Widen(update.assetUrl), static_cast<std::size_t>(update.size), false,
+                          GetTickCount64() + 300000, retry, progress, false, true, partial);
 #endif
     if (bytes.size() != update.size || Sha256(bytes) != update.sha256)
-        throw std::runtime_error("Portable ZIP checksum verification failed");
+        throw UpdateFailure(UpdateFailure::Kind::Verification, 0, "Portable ZIP checksum verification failed");
     SaveFile(archive, bytes);
     ReadArchive(archive, candidate);
     if (ExecutableVersion(candidate) != *version)
-        throw std::runtime_error("Portable EXE version mismatch");
+        throw UpdateFailure(UpdateFailure::Kind::Verification, 0, "Portable EXE version mismatch");
     auto candidateHash = Sha256(LoadFile(candidate));
     if (!CopyFileW(current.c_str(), helper.c_str(), TRUE))
         WindowsError("Cannot copy the temporary update executable");
@@ -1023,6 +1211,71 @@ void RunUpdateSelfTests() {
         }
         require(false);
     };
+    {
+        using Kind = UpdateFailure::Kind;
+        const UpdateFailure timeout(Kind::Windows, ERROR_WINHTTP_TIMEOUT, "receive");
+        require(UpdateErrorMessage(timeout, true).find("12002") != std::string::npos);
+        expectReject([] { Remaining(GetTickCount64()); });
+        const auto deadline = GetTickCount64() + 30000;
+        PartialUpdate prefix;
+        int calls = 0, waits = 0, retries = 0;
+        auto fetch = [&](auto attempt, bool allow = true, std::size_t size = 6,
+                         const DownloadProgress& progress = {}) {
+            return FetchWithRetry([&](std::string& data) { ++calls; attempt(data); },
+                                  [&] { ++waits; }, allow, deadline,
+                                  [&](std::string_view) { ++retries; }, progress, size, size ? &prefix : nullptr);
+        };
+        require(fetch([&](std::string& data) {
+            if (calls == 1) {
+                data = "abc";
+                throw timeout;
+            }
+            require(data == "abc");
+            CheckPackageResponse(206, data.size(), 6, L"bytes 3-5/6", L"3", L"");
+            data += "def";
+        }, true, 6, [&](auto n) { require(n == 3); }) == "abcdef");
+        require(calls == 2 && waits == 10 && retries == 1);
+        calls = 0;
+        expectReject([&] { fetch([&](std::string& data) {
+            data += "a";
+            throw UpdateFailure(Kind::Incomplete, 0, "short");
+        }); });
+        require(calls == 2 && prefix.bytes == "aa");
+        require(fetch([](std::string& data) { data += "bcde"; }) == "aabcde" && prefix.bytes.empty());
+        calls = 0;
+        require(fetch([&](std::string& data) {
+            if (calls == 1) {
+                data = "broken";
+                throw UpdateFailure(Kind::Http, 503, "unavailable");
+            }
+            require(data.empty());
+            data = "ok";
+        }, true, 0) == "ok");
+        for (const auto& failure : {UpdateFailure(Kind::Http, 429, "rate limit"),
+                                    UpdateFailure(Kind::Http, 403, "denied"),
+                                    UpdateFailure(Kind::Windows, ERROR_WINHTTP_SECURE_FAILURE, "TLS"),
+                                    UpdateFailure(Kind::Verification, 0, "checksum")}) {
+            calls = 0;
+            expectReject([&] { fetch([&](auto&) { throw failure; }); });
+            require(calls == 1);
+        }
+        calls = 0;
+        expectReject([&] { fetch([&](auto&) { throw timeout; }, false); });
+        require(calls == 1);
+        waits = 0;
+        expectReject([&] { fetch([&](auto&) { throw timeout; }, true, 6, [&](auto) {
+            if (waits) throw std::runtime_error("cancelled");
+        }); });
+        require(calls == 2 && waits == 1);
+        CheckPackageResponse(200, 0, 6, L"", L"6", L"identity");
+        expectReject([] { CheckPackageResponse(200, 3, 6, L"", L"6", L""); });
+        expectReject([] { CheckPackageResponse(206, 0, 6, L"bytes 0-5/6", L"6", L""); });
+        expectReject([] { CheckPackageResponse(206, 3, 6, L"bytes 2-5/6", L"4", L""); });
+        expectReject([] { CheckPackageResponse(206, 3, 6, L"bytes 3-5/7", L"3", L""); });
+        expectReject([] { CheckPackageResponse(206, 3, 6, L"bytes 3-5/6", L"4", L""); });
+        expectReject([] { CheckPackageResponse(206, 3, 6, L"bytes 3-5/6", L"3", L"gzip"); });
+        expectReject([] { CheckPackageResponse(416, 3, 6, L"", L"", L""); });
+    }
     require(ParseVersion("v1.2.3.10") > ParseVersion("1.2.3.9"));
     for (auto value : {"1.2.3", "1.2.3.4.5", "1.02.3.4", "1.2.3.-1", "1.2.3.65536", "1.2.3.4-rc"})
         require(!ParseVersion(value));

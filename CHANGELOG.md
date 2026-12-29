@@ -1,3 +1,17 @@
+## v1.1.27
+
+### What's new
+
+- Monitoring shows program names when available. Hover for the current executable path, company and version. Right-click to open the file location or copy details.
+- Update checks and downloads retry once after temporary network errors. Interrupted downloads can resume while the app stays open. The client verifies the byte range and the complete package before installing.
+- When the selected adapter disconnects, the client waits for the network and gives Windows time to identify it before reporting a metered connection mismatch.
+
+### Что нового
+
+- Мониторинг показывает названия программ, если они доступны. Наведите курсор на строку, чтобы увидеть текущий путь к EXE, компанию и версию. Правой кнопкой можно открыть расположение файла или скопировать сведения.
+- При временных сетевых ошибках проверка и загрузка обновления повторяются один раз. Прерванную загрузку можно продолжить до закрытия программы. Перед установкой проверяются диапазон полученных байтов и целостность всего архива.
+- При отключении адаптера программа ждёт возвращения сети и даёт Windows время определить её перед предупреждением о несовпадении сети для лимитного подключения.
+
 ## v1.1.26.29
 
 > [v1.1.26.29](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.26.29)

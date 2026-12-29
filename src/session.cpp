@@ -206,6 +206,8 @@ void Frame::loadProfile(bool manual) {
     nextMeter = nextApps = {};
     meterStatus.clear();
     meterError = 0;
+    meterWaiting = false;
+    meterMismatchUntil = {};
     checkingProfile = -1;
     startupCheck = false;
     manualProfile = manual;
@@ -414,6 +416,7 @@ void Frame::run(Action a, Device target, bool stop) {
                 reconnectWifi(f.adapter, f.ssid, ctx->cancelled);
             }
             out.snap.error = true;
+            out.adapterUnavailable = http.error() == "Selected network adapter unavailable";
             out.snap.message = networkMessage(http.error(), r.russian);
             return out;
         }
@@ -616,11 +619,14 @@ void Frame::apply(Result result) {
         name.Replace("\n", " ");
         record(0, T("Server channel changed: ", "Канал сервера изменился: ") + name);
     }
+    const bool waiting = result.adapterUnavailable && a == Action::Tick;
+    if (waiting)
+        s.message = S(T("Waiting for the selected network adapter", "Ожидание выбранного сетевого адаптера"));
     const auto notice = session->connectionNotice(old, s);
     if (notice == Session::Notice::Connected || notice == Session::Notice::Restored)
         notify(notice == Session::Notice::Restored ? 2 : 0, T("Connected", "Подключено"));
     else if (notice == Session::Notice::Lost)
-        notify(1, !s.ownerKnown && s.error && !s.loggedOut
+        notify(1, waiting ? W(s.message) : !s.ownerKnown && s.error && !s.loggedOut
                       ? T("Could not verify the session with Dualog", "Не удалось проверить сессию в Dualog")
                       : T("Connection lost", "Связь потеряна"));
     else if (notice == Session::Notice::Pending)
@@ -640,8 +646,9 @@ void Frame::apply(Result result) {
         notify(7, T("Quota available", "Квота доступна"));
     if (s.loginFailed && !old.loginFailed)
         notify(8, W(s.message));
-    if (!s.message.empty() && (a != Action::Tick || s.message != old.message))
-        record(s.error ? 3 : 0, W(s.message));
+    if (!s.message.empty() && (a != Action::Tick || s.message != old.message) &&
+        !(waiting && (notice == Session::Notice::Pending || notice == Session::Notice::Lost)))
+        record(s.error && !waiting ? 3 : 0, W(s.message));
     if (!result.reason.empty() && s.message != old.message)
         record(2, W(result.reason));
     if (result.resumed || result.physicalAdapter != trafficAdapter || (!old.connected && s.connected))

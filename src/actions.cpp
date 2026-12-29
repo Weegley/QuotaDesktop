@@ -3,6 +3,17 @@
 #include <wx/hyperlink.h>
 #include <wx/statline.h>
 namespace quota {
+namespace {
+wxString checkFailure(bool ru) {
+    try {
+        throw;
+    } catch (const std::exception& error) {
+        return W(UpdateErrorMessage(error, ru));
+    } catch (...) {
+        return W(ru ? "Сервис обновлений недоступен" : "Update service unavailable");
+    }
+}
+} // namespace
 void Frame::signOut() {
     if (!ready() || !state.authenticated)
         return;
@@ -152,7 +163,7 @@ void Frame::prefsDialog(int page) {
                 return result;
             } catch (...) {
                 settingsCheck = false;
-                auto error = T("Update service unavailable", "Сервис обновлений недоступен");
+                auto error = checkFailure(ru);
                 record(2, error);
                 return error;
             }
@@ -559,8 +570,11 @@ void Frame::updates(bool manual) {
     checkStarted = Clock::now();
     debugLog->add(std::string("update check installed=") + QUOTA_VERSION + " manual=" + std::to_string(manual));
     retryCheck = Clock::now() + 1h;
-    checking = std::async(std::launch::async,
-                          [lang = ru] { return CheckForUpdate(QUOTA_VERSION, updateRepository, lang); });
+    checking = std::async(std::launch::async, [lang = ru, log = debugLog] {
+        return CheckForUpdate(QUOTA_VERSION, updateRepository, lang, [log](std::string_view reason) {
+            log->add("update check retry=1 reason=" + std::string(reason));
+        });
+    });
     record(0, T("Checking for updates", "Проверка обновлений"));
 }
 
@@ -569,6 +583,9 @@ std::optional<UpdateInfo> Frame::finishUpdateCheck() {
     std::optional<UpdateInfo> info;
     try {
         info = checking.get();
+    } catch (const std::runtime_error& e) {
+        debugLog->add("update check failed ms=" + std::to_string(elapsed.count()) + " reason=" + e.what());
+        throw;
     } catch (...) {
         debugLog->add("update check failed ms=" + std::to_string(elapsed.count()));
         throw;
@@ -605,6 +622,7 @@ void Frame::updatePoll() {
     if (downloading.valid() && downloading.wait_for(0s) == std::future_status::ready) {
         if (discardUpdate) {
             downloading = {};
+            *partialUpdate = {};
             discardUpdate = false;
             showUpdateStatus();
             record(0, T("Update cancelled", "Обновление отменено"));
@@ -637,7 +655,10 @@ void Frame::updatePoll() {
             stage = T("Closing the application", "Завершение приложения");
             quit();
         } catch (const std::runtime_error& error) {
-            failed(W(error.what()));
+            debugLog->add("update failed ms=" + std::to_string(
+                std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - downloadStarted).count()) +
+                " reason=" + error.what());
+            failed(W(UpdateErrorMessage(error, ru)));
         } catch (...) {
             failed(T("Unexpected error", "Непредвиденная ошибка"));
         }
@@ -670,7 +691,7 @@ void Frame::updatePoll() {
         }
         offerUpdate(this, *info);
     } catch (...) {
-        auto error = T("Update service unavailable", "Сервис обновлений недоступен");
+        auto error = checkFailure(ru);
         record(2, error);
         if (manualCheck && !settingsCheck)
             tell(error);
@@ -695,8 +716,12 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
     suppress->SetToolTip(T("Keep scheduled checks and show updates only in the main window.",
                            "Сохранить проверки по расписанию и показывать обновления только на главном окне."));
     auto r = row(z);
-    auto received = std::make_shared<std::atomic_uint64_t>(0);
+    // The background worker owns the prefix until its future has been consumed.
+    const bool resume = !downloading.valid() && partialUpdate->sha256 == info.sha256 &&
+                        !partialUpdate->bytes.empty() && partialUpdate->bytes.size() < info.size;
+    auto received = std::make_shared<std::atomic_uint64_t>(resume ? partialUpdate->bytes.size() : 0);
     auto cancelled = std::make_shared<std::atomic_bool>(false);
+    auto retrying = std::make_shared<std::atomic_bool>(false);
     auto downloadBar = new wxGauge(&d, wxID_ANY, 100);
     z->Insert(z->GetItemCount() - 1, downloadBar, 0, wxEXPAND | wxLEFT | wxRIGHT, 10);
     downloadBar->Hide();
@@ -706,7 +731,8 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
     auto renderProgress = [&] {
         auto bytes = received->load();
         downloadBar->SetValue(int(bytes * 100 / info.size));
-        status->SetLabel(downloadStatus(bytes, info.size, ru));
+        status->SetLabel(retrying->load() ? T("Reconnecting to GitHub…", "Повторное подключение к GitHub…")
+                                                     : downloadStatus(bytes, info.size, ru));
     };
     d.Bind(wxEVT_TIMER, [&](wxTimerEvent&) {
         renderProgress();
@@ -718,7 +744,8 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
     auto later = button(&d, r, T("Later", "Позже"), [&] { d.EndModal(wxID_NO); });
     later->SetDefault();
     wxButton* start = nullptr;
-    start = button(&d, r, T("Download and restart", "Скачать и перезапустить"), [&] {
+    start = button(&d, r, resume ? T("Resume and restart", "Докачать и перезапустить")
+                                 : T("Download and restart", "Скачать и перезапустить"), [&] {
         if (closing || downloading.valid())
             return;
         if (unsaved &&
@@ -729,9 +756,10 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
         bool confirmed = false;
         if (downloadGate() == DownloadGate::ConfirmTraffic) {
             debugLog->add("update download requires confirmation: quota unknown");
-            const auto warning = T("Remaining quota is unknown. Traffic may be billed. Download ",
-                                   "Остаток квоты неизвестен. Трафик может быть платным. Скачать ") +
-                                 wxString::Format("%.2f MB?", info.size / 1000000.);
+            const auto warning = T("Remaining quota is unknown. Traffic may be billed. ",
+                                   "Остаток квоты неизвестен. Трафик может быть платным. ") +
+                                 (resume ? T("Resume downloading ", "Докачать ") : T("Download ", "Скачать ")) +
+                                 wxString::Format("%.2f MB?", (info.size - received->load()) / 1000000.);
             if (wxMessageBox(warning, d.GetTitle(), wxYES_NO | wxNO_DEFAULT | wxICON_WARNING, &d) != wxYES)
                 return;
             confirmed = true;
@@ -761,12 +789,32 @@ void Frame::offerUpdate(wxWindow* parent, const UpdateInfo& info, int page, bool
             downloadStarted = Clock::now();
             debugLog->add("update download version=" + info.version + " bytes=" + std::to_string(info.size) +
                           " trafficConfirmed=" + std::to_string(confirmed));
-            downloading = std::async(std::launch::async, [v = info, received, cancelled] {
-                return PrepareUpdate(v, [received, cancelled](auto n) {
-                    if (cancelled->load())
-                        throw std::runtime_error("Download cancelled");
-                    received->store(n);
-                });
+            downloading = std::async(std::launch::async, [v = info, received, cancelled, retrying, log = debugLog, lang = ru, partial = partialUpdate] {
+                try {
+                    return PrepareUpdate(v, [received, cancelled, retrying](auto n) {
+                        if (cancelled->load())
+                            throw std::runtime_error("Download cancelled");
+                        if (received->exchange(n) < n)
+                            retrying->store(false);
+                    }, [retrying, log, received](std::string_view reason) {
+                        retrying->store(true);
+                        log->add("update download retry=1 offset=" + std::to_string(received->load()) +
+                                 " reason=" + std::string(reason));
+                    }, partial.get());
+                } catch (const std::runtime_error& e) {
+                    const auto bytes = received->load();
+                    log->add("update download received=" + std::to_string(bytes) + " reason=" + e.what());
+                    if (bytes && bytes < v.size && !cancelled->load()) {
+                        const auto amount = std::to_string(bytes) + " / " + std::to_string(v.size);
+                        const auto message = partial->bytes.empty()
+                            ? (lang ? " байт. Повторная загрузка начнётся сначала." :
+                                      " bytes. A new download will start from the beginning.")
+                            : (lang ? " байт. Можно докачать до закрытия программы." :
+                                      " bytes. You can resume before closing the app.");
+                        throw std::runtime_error(UpdateErrorMessage(e, lang) + " " + amount + message);
+                    }
+                    throw;
+                }
             });
         } catch (...) {
             d.EndModal(wxID_ABORT);

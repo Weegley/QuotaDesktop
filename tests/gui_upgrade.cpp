@@ -251,6 +251,28 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
                 }
                 require(dialog->GetTitle() == "Monitoring");
                 dialog->CallAfter([this, dialog] {
+                    if (reopened) {
+                        auto tabs = wxDynamicCast(dialog->GetChildren().GetFirst()->GetData(), wxNotebook);
+                        require(tabs);
+                        wxListCtrl* report = nullptr;
+                        for (auto child : tabs->GetPage(0)->GetChildren())
+                            if (auto table = wxDynamicCast(child, wxListCtrl))
+                                report = table;
+                        require(report && report->GetItemCount() == 5);
+                        for (int row : {0, 1}) {
+                            wxRect rect;
+                            require(report->GetItemRect(row, rect));
+                            wxMouseEvent hover(wxEVT_MOTION);
+                            hover.SetPosition(rect.GetPosition() + wxPoint(12, rect.height / 2));
+                            report->GetEventHandler()->ProcessEvent(hover);
+                            require(report->GetToolTipText().StartsWith(report->GetItemText(row) + "\n"));
+                        }
+                        wxMouseEvent leave(wxEVT_LEAVE_WINDOW);
+                        report->GetEventHandler()->ProcessEvent(leave);
+                        require(report->GetToolTipText().empty());
+                        dialog->EndModal(wxID_CLOSE);
+                        return;
+                    }
                     if (!expected.IsEmpty()) {
                         require(dialog->GetRect() == expected);
                         reopened = true;
@@ -352,13 +374,54 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         frame->profile().network = "adapter|server|{11111111-1111-1111-1111-111111111111}|Ship";
         frame->profile().ssid = "Ship";
         frame->profile().meterOriginal = {"adapter", "{22222222-2222-2222-2222-222222222222}", "Ship", 1, 2};
+        // Feed completed read-only probes without changing the host network.
+        frame->profile().autoMeter = true;
+        frame->meterRequest = frame->profile().meterOriginal;
+        const auto meterProbe = [&](DWORD error, MeteredState value) {
+            frame->nextMeterNetwork = frame->nextMeter = Clock::now() + std::chrono::seconds(30);
+            std::promise<std::pair<DWORD, MeteredState>> result;
+            frame->meterRead = result.get_future();
+            result.set_value({error, value});
+            frame->meterCheck();
+            require(!frame->meterRead.valid());
+        };
+        const auto warnings = [&] {
+            return std::count_if(frame->history.begin(), frame->history.end(),
+                                 [](const auto& row) { return row.level == 2; });
+        };
+        const auto records = warnings();
+        meterProbe(ERROR_NOT_CONNECTED, {});
+        meterProbe(ERROR_NOT_CONNECTED, {});
+        require(frame->meterWaiting && warnings() == records);
+        auto otherNetwork = frame->meterRequest;
+        otherNetwork.network = "different";
+        meterProbe(0, otherNetwork);
+        require(frame->meterWaiting && warnings() == records &&
+                frame->nextMeter <= Clock::now() + std::chrono::seconds(3));
+        const auto deadline = frame->meterMismatchUntil;
+        meterProbe(0, otherNetwork);
+        require(frame->meterWaiting && frame->nextMeter == deadline && warnings() == records);
+        frame->meterMismatchUntil = Clock::now() - std::chrono::seconds(1);
+        meterProbe(0, otherNetwork);
+        require(!frame->meterWaiting && warnings() == records + 1);
+        meterProbe(ERROR_INVALID_PARAMETER, {});
+        require(!frame->meterWaiting && warnings() == records + 2);
+        auto connected = frame->meterRequest;
+        connected.cost = 2;
+        meterProbe(0, connected);
+        require(!frame->meterWaiting && !frame->meterError && frame->meterStatus == "Metered");
+        frame->profile().autoMeter = false;
         chart.Register();
         frame->monitorDialog();
         frame->prefs.dialogs = loadSettings(configPath()).dialogs;
         require(frame->prefs.dialogs.contains("monitor"));
         frame->monitorDialog();
-        chart.Unregister();
         require(chart.reopened);
+        // Use deterministic demo rows for hover and leave, independent of the async history reader.
+        frame->demo = true;
+        frame->monitorDialog();
+        frame->demo = false;
+        chart.Unregister();
         // A disconnected monitor and a scale change must not leave the dialog off-screen.
         frame->prefs.dialogs["probe"] = {-90000, -90000, 1600, 1000, 192};
         {
@@ -580,6 +643,22 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         launchPrefs.autoProfile = launchPrefs.notify = false;
         launchPrefs.current().adapter = "{01234567-89AB-CDEF-0123-456789ABCDEF}";
         frame = new Frame(std::move(launchPrefs), false, true);
+        frame->session = std::make_shared<Session>(frame->profile());
+        frame->pending = Action::Tick;
+        frame->state.connected = frame->state.ownerKnown = true;
+        frame->state.sessionId = 123;
+        Result unplugged;
+        unplugged.source = frame->session;
+        unplugged.adapterUnavailable = unplugged.snap.error = true;
+        unplugged.snap.message = "Selected network adapter unavailable";
+        const auto beforeCable = warnings();
+        frame->apply(unplugged);
+        require(frame->state.message == "Waiting for the selected network adapter" && warnings() == beforeCable);
+        frame->apply(unplugged);
+        frame->apply(unplugged);
+        require(warnings() == beforeCable + 1);
+        frame->state = {};
+        frame->cancelSession();
         permission.Register();
         const auto savedPrefs = frame->prefs;
         auto checkLaunch = [&](TaskStatus task, DWORD directError, int prompts, int attempts,

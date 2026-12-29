@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <optional>
 #include <functional>
 #include <string>
@@ -24,13 +25,22 @@ struct UpdateInfo {
     std::string repository;
 };
 
+struct PartialUpdate {
+    std::string sha256;
+    std::string bytes;
+};
+
+using UpdateRetry = std::function<void(std::string_view reason)>;
+std::string UpdateErrorMessage(const std::exception& error, bool russian);
 std::optional<UpdateInfo> CheckForUpdate(std::string_view currentVersion,
-                                         std::string_view repository = updateRepository, bool russian = false);
+                                         std::string_view repository = updateRepository, bool russian = false,
+                                         const UpdateRetry& retry = {});
 
 // Prepare in background. Invoke returned function only when session work is idle,
 // then exit normally. Dropping it instead cancels and removes the staged files.
 using DownloadProgress = std::function<void(std::uint64_t received)>;
-std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProgress& progress = {});
+std::function<void()> PrepareUpdate(const UpdateInfo& update, const DownloadProgress& progress = {},
+                                    const UpdateRetry& retry = {}, PartialUpdate* partial = nullptr);
 
 // Call before opening the main window or starting any network activity.
 // A value is the exit code of an internal update operation.

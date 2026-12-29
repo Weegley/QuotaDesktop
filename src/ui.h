@@ -103,7 +103,7 @@ struct Result {
     std::shared_ptr<Session> source;
     Snapshot snap;
     std::string ip, remote, reason, network, physicalAdapter;
-    bool resumed = false;
+    bool resumed = false, adapterUnavailable = false;
     TrafficCounters counters;
     Id trafficUtc = 0, trafficElapsed = 0;
 };
@@ -175,10 +175,11 @@ class Frame : public wxFrame {
     AppAccount appAccount;
     std::unique_ptr<TrafficWriter> appWriter;
     unsigned long appError=0, meterError=0;
+    bool meterWaiting = false;
     bool appRunning=false,monitorBusy=false,scheduledCollector=false, elevatedCollector=false;
     std::future<std::pair<unsigned long,MeteredState>> meterRead;
     MeteredState meterRequest;
-    Clock::time_point nextMeterNetwork{};
+    Clock::time_point nextMeterNetwork{}, meterMismatchUntil{};
     std::string meterNetwork;
     std::optional<TrafficCheckpoint> restartSample;
     void finishTraffic();
@@ -209,6 +210,7 @@ class Frame : public wxFrame {
     int checkingProfile = -1;
     Clock::time_point nextProfileProbe{};
     std::future<std::optional<UpdateInfo>> checking;
+    std::shared_ptr<PartialUpdate> partialUpdate = std::make_shared<PartialUpdate>();
     std::future<std::function<void()>> downloading;
     bool offerOpen = false, discardUpdate = false;
     bool manualCheck = false;

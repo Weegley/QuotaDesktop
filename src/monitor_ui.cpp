@@ -4,6 +4,7 @@
 #include <winsvc.h>
 #include <iphlpapi.h>
 #include "ui.h"
+#include "app_details.h"
 #include <wx/msgdlg.h>
 #include <objbase.h>
 #include <ctime>
@@ -83,6 +84,13 @@ void Frame::meterCheck() {
                 debugLog->add("metered initialQuery=" + std::to_string(err));
             if (!err && !sameMeteredNetwork(meterRequest, current))
                 err = ERROR_NETWORK_UNREACHABLE;
+            // Network and session notifications can trigger extra probes during identification.
+            // Give Windows a fixed grace period independent of the number of probes.
+            if (err != ERROR_NETWORK_UNREACHABLE)
+                meterMismatchUntil = {};
+            else if (meterMismatchUntil == Clock::time_point{})
+                meterMismatchUntil = time + 3s;
+            const bool waiting = err == ERROR_NOT_CONNECTED || time < meterMismatchUntil;
             if (!err && !isMetered(current)) {
                 std::string trace;
                 err = setMetered(meterRequest, true, &trace);
@@ -96,9 +104,15 @@ void Frame::meterCheck() {
                         tray->ShowBalloon("Quota Desktop", message);
                 }
             }
-            meterStatus = err ? winError(err) : T("Metered", "Лимитное");
-            if (err && err != meterError)
+            if (time < meterMismatchUntil)
+                nextMeter = meterMismatchUntil;
+            if (waiting != meterWaiting || err != meterError)
+                debugLog->add("metered check result=" + std::to_string(err) + " waiting=" + std::to_string(waiting));
+            meterStatus = waiting ? T("Waiting for the selected network", "Ожидание выбранной сети")
+                                  : err ? winError(err) : T("Metered", "Лимитное");
+            if (err && !waiting && (err != meterError || meterWaiting))
                 record(2, T("Metered connection: ", "Лимитное подключение: ") + meterStatus);
+            meterWaiting = waiting;
             meterError = err;
         }
     }
@@ -755,7 +769,8 @@ void Frame::monitorDialog() {
            "Время UTC. Нажмите на день для просмотра по часам. Повторный щелчок по часу снимает выбор. "
            "Службы с отдельным процессом svchost.exe показаны по именам. Dualog учитывает все устройства."));
     AppReport summary;
-    std::future<AppReport> reading;
+    AppImages images;
+    std::future<std::pair<AppReport, AppImages>> reading;
     std::stop_source cancelRead;
     bool readPending = false;
     wxTimer reportTimer(&dlg);
@@ -803,6 +818,109 @@ void Frame::monitorDialog() {
         }
         return it->second;
     };
+    struct ImageRow {
+        wxString tip;
+        std::vector<std::wstring> paths;
+    };
+    std::vector<ImageRow> imageRows;
+    long hovered = -1;
+    auto resetTip = [&] {
+        hovered = -1;
+        list->UnsetToolTip();
+    };
+    auto clearRows = [&] {
+        resetTip();
+        imageRows.clear();
+        list->DeleteAllItems();
+    };
+    auto describeRow = [&](const std::string& name) {
+        auto label = applicationLabel(name);
+        auto& row = imageRows.emplace_back();
+        const bool service = name.starts_with("svchost.exe:");
+        const auto exe = service ? std::string("svchost.exe") : name;
+        row.tip = service ? label + "\n" + W(exe) : W(exe);
+        auto found = images.find(exe);
+        if (found != images.end()) {
+            for (const auto& image : found->second) {
+                if (service) {
+                    wchar_t dir[MAX_PATH]{};
+                    const auto n = GetSystemDirectoryW(dir, MAX_PATH);
+                    if (!n || n >= MAX_PATH ||
+                        _wcsicmp(image.path.c_str(), (std::wstring(dir) + L"\\svchost.exe").c_str()))
+                        continue;
+                }
+                if (row.paths.empty())
+                    row.tip += "\n" + T("Running processes at refresh", "Запущенные процессы на момент обновления");
+                row.paths.push_back(image.path);
+                row.tip += "\n" + wxString(image.path);
+                if (!image.title.empty()) {
+                    row.tip += "\n" + wxString(image.title);
+                    if (found->second.size() == 1 && exe != "svchost.exe")
+                        label = wxString(image.title);
+                }
+                if (!image.company.empty())
+                    row.tip += "\n" + wxString(image.company);
+                if (!image.version.empty())
+                    row.tip += "\n" + T("Version ", "Версия ") + wxString(image.version);
+            }
+        }
+        if (row.paths.empty() && !name.empty())
+            row.tip += "\n" + T("No accessible running image", "Путь к запущенному процессу недоступен");
+        return label;
+    };
+    list->Bind(wxEVT_MOTION, [&](wxMouseEvent& event) {
+        int flags{};
+        const auto index = list->HitTest(event.GetPosition(), flags);
+        if (index != hovered) {
+            resetTip();
+            if (index >= 0 && size_t(index) < imageRows.size()) {
+                hovered = index;
+                if (!imageRows[index].tip.empty())
+                    list->SetToolTip(imageRows[index].tip);
+            }
+        }
+        event.Skip();
+    });
+    list->Bind(wxEVT_LEAVE_WINDOW, [&](wxMouseEvent& event) { resetTip(); event.Skip(); });
+    list->Bind(wxEVT_MOUSEWHEEL, [&](wxMouseEvent& event) { resetTip(); event.Skip(); });
+    list->Bind(wxEVT_CONTEXT_MENU, [&](wxContextMenuEvent& event) {
+        int flags{};
+        const auto point = event.GetPosition();
+        const auto index = point == wxDefaultPosition
+            ? list->GetNextItem(-1, wxLIST_NEXT_ALL, wxLIST_STATE_SELECTED)
+            : list->HitTest(list->ScreenToClient(point), flags);
+        if (index < 0 || size_t(index) >= imageRows.size())
+            return;
+        resetTip();
+        const auto item = imageRows[index];
+        list->SetItemState(index, wxLIST_STATE_SELECTED, wxLIST_STATE_SELECTED);
+        wxMenu menu;
+        auto open = menu.Append(wxID_ANY, T("Open file location", "Открыть расположение файла"));
+        open->Enable(!item.paths.empty());
+        auto copy = menu.Append(wxID_ANY, T("Copy details", "Копировать сведения"));
+        copy->Enable(!item.tip.empty());
+        const int choice = list->GetPopupMenuSelectionFromUser(menu);
+        if (choice == copy->GetId() && wxTheClipboard->Open()) {
+            wxTheClipboard->SetData(new wxTextDataObject(item.tip));
+            wxTheClipboard->Close();
+        }
+        if (choice != open->GetId() || item.paths.empty())
+            return;
+        size_t selected = 0;
+        if (item.paths.size() > 1) {
+            wxArrayString paths;
+            for (const auto& path : item.paths)
+                paths.Add(wxString(path));
+            wxSingleChoiceDialog pick(&dlg, T("Choose a running executable", "Выберите запущенный файл"),
+                                      open->GetItemLabelText(), paths);
+            if (pick.ShowModal() != wxID_OK || pick.GetSelection() < 0)
+                return;
+            selected = size_t(pick.GetSelection());
+        }
+        if (!revealImage(item.paths[selected]))
+            wxMessageBox(T("Cannot locate the file. Refresh the report.",
+                           "Не удалось найти файл. Обновите отчёт."), dlg.GetTitle(), wxOK | wxICON_WARNING, &dlg);
+    });
     auto renderReport = [&] {
         if (!activeAccount.key.empty())
             summary.accounts[activeAccount.key] = activeAccount.label;
@@ -830,13 +948,13 @@ void Frame::monitorDialog() {
         accounts->Thaw();
         graph->Refresh();
         list->Freeze();
-        list->DeleteAllItems();
+        clearRows();
         std::vector<std::pair<std::string, AppBytes>> items(summary.totals.begin(), summary.totals.end());
         std::sort(items.begin(), items.end(),
                   [](const auto& a, const auto& b) { return a.second.counted() > b.second.counted(); });
         uint64_t total = 0;
         for (const auto& [name, a] : items) {
-            auto index = list->InsertItem(list->GetItemCount(), applicationLabel(name));
+            auto index = list->InsertItem(list->GetItemCount(), describeRow(name));
             list->SetItem(index, 1, mbText(a.rx));
             list->SetItem(index, 2, mbText(a.tx));
             list->SetItem(index, 3, mbText(a.excluded));
@@ -849,7 +967,7 @@ void Frame::monitorDialog() {
             total += a.counted();
         }
         list->SetColumnWidth(6, FromDIP(summary.range.days ? 108 : 64));
-        list->SetColumnWidth(0, FromDIP(serviceLabels.empty() ? 148 : 260));
+        list->SetColumnWidth(0, FromDIP(images.empty() && serviceLabels.empty() ? 148 : 260));
         list->Thaw();
         auto number = [](bool known, double amount) { return known ? wxString::Format("%.2f", amount) : W("—"); };
         const auto h = summary.range.selected < 0 ? -1 : summary.range.selected - summary.range.first;
@@ -881,8 +999,17 @@ void Frame::monitorDialog() {
         }
         try {
             if (!demo) {
-                reading = std::async(std::launch::async, readApps, trafficLogDirectory(), range, accountFilter,
-                                     cancelRead.get_token());
+                reading = std::async(std::launch::async, [dir = trafficLogDirectory(), range, accountFilter,
+                                                           stop = cancelRead.get_token()] {
+                    auto report = readApps(dir, range, accountFilter, stop);
+                    AppImages details;
+                    try {
+                        details = runningImages(report, stop);
+                    } catch (...) {
+                        // Optional file metadata must not hide a valid traffic report.
+                    }
+                    return std::make_pair(std::move(report), std::move(details));
+                });
                 reportTimer.Start(50);
                 return;
             }
@@ -926,7 +1053,8 @@ void Frame::monitorDialog() {
     };
     auto display = [&] {
         summary = {};
-        list->DeleteAllItems();
+        images.clear();
+        clearRows();
         appTotals->SetLabel(T("Loading…", "Загрузка…"));
         appDetail->SetLabel("");
         graph->Refresh(false);
@@ -944,8 +1072,10 @@ void Frame::monitorDialog() {
             reportTimer.Stop();
             try {
                 auto result = reading.get();
-                if (!readPending)
-                    summary = std::move(result);
+                if (!readPending) {
+                    summary = std::move(result.first);
+                    images = std::move(result.second);
+                }
             } catch (...) {
                 summary.incomplete = true;
             }
@@ -1292,6 +1422,8 @@ void Frame::monitorDialog() {
         prefs = std::move(next);
         nextMeter = {};
         meterError = 0;
+        meterWaiting = false;
+        meterMismatchUntil = {};
         query();
     };
     auto restoreCost = button(net, netRow, T("Restore original", "Вернуть исходный режим"), [&] {
@@ -1418,7 +1550,9 @@ void Frame::monitorDialog() {
         auto& p = profile();
         current->SetLabel("Windows  " + value(shown.profile) + "    " + meterStatus);
         if (p.autoMeter && meterError)
-            current->SetLabel("Windows  " + value(shown.profile) + "    " + winError(meterError));
+            current->SetLabel("Windows  " + value(shown.profile) + "    " +
+                              (meterWaiting ? T("Waiting for the selected network", "Ожидание выбранной сети")
+                                            : winError(meterError)));
         current->SetToolTip(current->GetLabel());
         original->SetLabel(T("Original  ", "Исходный режим  ") +
                            (p.meterOriginal.adapter.empty()
