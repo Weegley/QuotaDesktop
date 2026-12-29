@@ -31,6 +31,7 @@ namespace quota {
 #ifdef QUOTA_TEST_NO_WLAN
 extern std::vector<std::wstring> (*testSsids)(const std::string&);
 extern decltype(&DnsQueryEx) testDnsQuery;
+extern int testReceiveTimeoutMs;
 #endif
 namespace {
 
@@ -952,7 +953,7 @@ struct Client::Impl {
         bool transfer = false;
     };
     Response requestOnce(const std::string& method, const std::string& path, const std::string& body,
-                         const std::function<bool()>& cancelled, RequestError& error);
+                         const std::function<bool()>& cancelled, RequestError& error, bool quotaRetry);
 
     bool fail(std::string error) {
         lastError = std::move(error);
@@ -1097,9 +1098,13 @@ Response Client::request(const std::string& method, const std::string& path, con
         s.lastError = "Invalid API request";
         return {};
     }
+    constexpr std::string_view usage = "/api/v1/Internet/Traffic/Me/Quota?methodId=";
+    const bool quotaGet = method == "GET" && body.empty() && path.starts_with(usage) &&
+                          path.size() > usage.size() && path.find_first_not_of("0123456789", usage.size()) == path.npos;
+    const auto started = GetTickCount64();
     for (unsigned attempt = 0;; ++attempt) {
         Impl::RequestError error;
-        auto result = s.requestOnce(method, path, body, cancelled, error);
+        auto result = s.requestOnce(method, path, body, cancelled, error, quotaGet && attempt);
         if (attempt && diagnostic)
             diagnostic("winhttp retry_result=" + std::to_string(result.status));
         if (!error.phase)
@@ -1118,18 +1123,23 @@ Response Client::request(const std::string& method, const std::string& path, con
         } else
             s.fail(std::move(message));
 
-        const bool retry = retain && !attempt && error.code == ERROR_WINHTTP_CONNECTION_ERROR &&
-                           method == "GET" && body.empty() && !(cancelled && cancelled());
+        const bool timeout = retain && error.code == ERROR_WINHTTP_TIMEOUT && !(cancelled && cancelled());
+        // Share one retry with connection resets. Do not replay a slow quota
+        // read after a long stall, or broaden the policy to other requests.
+        const bool retry = retain && !attempt && method == "GET" && body.empty() &&
+                           (error.code == ERROR_WINHTTP_CONNECTION_ERROR ||
+                            (quotaGet && timeout && GetTickCount64() - started < 15000)) &&
+                           !(cancelled && cancelled());
         if (diagnostic)
             diagnostic(std::string("winhttp phase=") + error.phase + " error=" + std::to_string(error.code) +
                        " retry=" + (retry ? "1" : "0") + " cookies=" + (retain ? "retained" : "cleared"));
         if (!retry)
-            return {};
+            return {0, {}, timeout};
     }
 }
 
 Response Client::Impl::requestOnce(const std::string& method, const std::string& path, const std::string& body,
-                                   const std::function<bool()>& cancelled, RequestError& error) {
+                                   const std::function<bool()>& cancelled, RequestError& error, bool quotaRetry) {
     if (!open())
         return {};
     const std::wstring resource(path.begin(), path.end());
@@ -1147,8 +1157,15 @@ Response Client::Impl::requestOnce(const std::string& method, const std::string&
     if (!request)
         return httpError("open");
     DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-    if (disableKeepAlive)
+    if (disableKeepAlive || quotaRetry)
         disable |= WINHTTP_DISABLE_KEEP_ALIVE;
+    int receiveMs = quotaRetry ? 3000 : 0;
+#ifdef QUOTA_TEST_NO_WLAN
+    if (testReceiveTimeoutMs)
+        receiveMs = testReceiveTimeoutMs;
+#endif
+    if (receiveMs && !WinHttpSetTimeouts(request.get(), 1000, 1500, 1500, receiveMs))
+        return httpError("timeouts");
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
         return httpError("configure");
 

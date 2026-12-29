@@ -9,6 +9,7 @@
 #include <ctime>
 #include <limits>
 #include <locale>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -176,13 +177,14 @@ bool hasDevice(const std::vector<Device>& rows, Id id, const std::string& ip) {
 
 // Do not infer ownership from IsLoggedIn alone. Another account may use the
 // same local IP while the profile's own Active list is empty.
-Id observe(const Api& api, Snapshot& s, const std::string& ip) {
+Id observe(const Api& api, Snapshot& s, const std::string& ip, auto onSample) {
     s.ownerKnown = s.foreign = s.connected = s.devicesKnown = false;
     s.sessionId = 0;
     s.remaining = s.nextRenew = -1;
     s.devices.clear();
     const auto mine = api.get("Internet/Login/IsLoggedIn");
     const auto local = api.get("Internet/Login/IsSomeoneLoggedIn");
+    onSample(); // remainingTimeSec belongs to this response, before the device list.
     s.devices = activeDevices(api);
     s.devicesRead = s.devicesKnown = true;
     if (!validIP(ip))
@@ -218,7 +220,7 @@ struct Period {
         return previousEnd >= 0 && start >= previousEnd && now >= start && end > now;
     }
 };
-int readQuota(const Api& api, Snapshot& s, const Json& current, int reserve, int& duration, Period& period,
+std::optional<int> readQuota(const Api& api, Snapshot& s, const Json& current, int reserve, int& duration, Period& period,
               std::ostream& debug) {
     auto reject = [&](const char* reason, int interval) {
         debug << "quotaCheck=" << reason << ' ';
@@ -244,7 +246,10 @@ int readQuota(const Api& api, Snapshot& s, const Json& current, int reserve, int
     if (s.volumeEnabled) {
         auto key = std::to_string(s.carrierId);
         const auto q = api.get("Internet/Quota/Carrier?carrierId=" + key);
-        const auto used = api.get("Internet/Traffic/Me/Quota?methodId=" + key);
+        auto response = api.send("GET", "Internet/Traffic/Me/Quota?methodId=" + key);
+        if (!response.status && response.timedOut)
+            return std::nullopt;
+        const auto used = parse(response);
         if (field(q, "carrierId") != s.carrierId || field(used, "carrierId") != s.carrierId) {
             debug << "limitCarrier=" << idOf(field(q, "carrierId"))
                   << " usageCarrier=" << idOf(field(used, "carrierId")) << ' ';
@@ -459,7 +464,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
     const auto action = r.action;
     const auto& o = r.options;
     const bool tick = action == Action::Tick;
-    const Id now = timeNow();
+    Id now = timeNow();
     if (lastUser != r.username || lastShip != r.trustedShip) {
         *this = Core(clock_);
         lastUser = r.username;
@@ -492,7 +497,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.error = error;
         if (blockedLogin)
             s.loggedOut = true;
-        auto result = snapshotAt(now);
+        // A slow quota read can consume several seconds of the observed session.
+        auto result = snapshotAt(timeNow());
         if (s.changed) {
             // Manual requests may return before the quota branch (e.g. denied
             // wallet history). Keep the pending logout for this session only.
@@ -668,8 +674,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.authenticated = true;
         s.webmail = field(field(me, "webmailAccess"), "access") == true;
         s.loginFailed = s.changeRequired = false;
-        auto binding = observe(api, s, r.localIp);
-        measured = now;
+        auto observeSession = [&] {
+            return observe(api, s, r.localIp, [&] { measured = timeNow(); });
+        };
+        auto binding = observeSession();
         debug << "session="
               << (s.foreign       ? "foreign"
                   : !s.ownerKnown ? "unknown"
@@ -683,7 +691,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         if (localCommand && r.deviceId != 0 && (!s.connected || s.sessionId != r.deviceId))
             return fail("Device or session changed", "Устройство или сессия изменились");
         if (s.connected)
-            sessionExpires = s.remaining >= 0 ? now + s.remaining : -1;
+            sessionExpires = s.remaining >= 0 ? measured + s.remaining : -1;
         if (action == Action::Logout || action == Action::Disconnect || action == Action::DisconnectDevice) {
             bool device = action == Action::DisconnectDevice && r.deviceIp != r.localIp;
             if (!device)
@@ -699,7 +707,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     return fail("Disconnect not confirmed", "Отключение не подтверждено");
                 if (!device)
                     seenSession = 0;
-                observe(api, s, r.localIp);
+                observeSession();
                 if (hasDevice(s.devices, expected, ip))
                     return fail("Waiting for disconnect", "Ожидание отключения");
             }
@@ -795,10 +803,25 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                                   newSession;
         Period period;
         if (refreshQuota) {
-            const int interval = readQuota(api, s, current, o.protectWallet ? (std::max)(0, o.reserveMB) : -1,
-                                           duration, period, debug);
+            const auto interval = readQuota(api, s, current, o.protectWallet ? (std::max)(0, o.reserveMB) : -1,
+                                            duration, period, debug);
+            if (!interval) {
+                // This poll verified the session. Only usage is missing. Do not
+                // reconnect, renew or act on a previous balance while waiting.
+                now = timeNow();
+                debug << "quotaCheck=usage_timeout ";
+                s.usageLoaded = false;
+                s.carriers.clear();
+                s.transactions.clear();
+                if (s.connected)
+                    renewal = "quota_unknown";
+                backoff();
+                nextQuota = nextPoll;
+                return fail("Quota request timed out. Usage is temporarily unknown",
+                            "Истекло время ожидания квоты. Расход временно неизвестен");
+            }
             s.quotaRead = s.quotaKnown;
-            nextQuota = now + interval;
+            nextQuota = now + *interval;
             quotaMeasured = now;
         } else
             debug << "quotaCheck=cached ";
@@ -887,7 +910,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             }
             if (s.connected && tick && o.protectWallet && !pendingDisconnect) {
                 const auto id = s.sessionId;
-                const Id verified = observe(api, s, r.localIp);
+                const Id verified = observeSession();
                 if (!s.connected || s.sessionId != id || (verified && verified != s.carrierId) ||
                     idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                     return fail("Session changed", "Сессия изменилась");
@@ -902,7 +925,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 refusedEnd = utc(s.resetUtc);
                 resume = o.afterReset;
                 seenSession = 0;
-                observe(api, s, r.localIp);
+                observeSession();
                 if (s.connected) {
                     backoff();
                     return fail("Waiting for disconnect", "Ожидание отключения");
@@ -922,7 +945,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             s.nextRenew = o.keepAlive ? (std::max)(0, s.remaining - threshold) : -1;
             renewal = !o.keepAlive ? "disabled" : s.nextRenew > 0 ? "scheduled" : "due";
             if (s.nextRenew > 0)
-                nextPoll = (std::min)(nextPoll, now + s.nextRenew);
+                nextPoll = (std::min)(nextPoll, measured + s.nextRenew);
             return threshold;
         };
         if (!s.connected) {
@@ -944,7 +967,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     return fail("Previous connection unconfirmed", "Предыдущее подключение не подтверждено");
                 // Revalidate ownership after the quota requests. A different
                 // account could have connected while the display was stale.
-                observe(api, s, r.localIp);
+                observeSession();
                 if (!s.ownerKnown || s.foreign || s.connected ||
                     idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                     return fail("Session changed", "Сессия изменилась");
@@ -979,7 +1002,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     }
                     return fail("Connection rejected", "Подключение отклонено");
                 }
-                auto onlineCarrier = observe(api, s, r.localIp);
+                auto onlineCarrier = observeSession();
                 if (!s.connected) {
                     nextPoll = now + 5;
                     return finish(text("Waiting for connection", "Ожидание подключения"));
@@ -987,7 +1010,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 awaitingLogin = false;
                 s.paused = false;
                 seenSession = s.sessionId;
-                sessionExpires = s.remaining >= 0 ? now + s.remaining : -1;
+                sessionExpires = s.remaining >= 0 ? measured + s.remaining : -1;
                 sessionIp = r.localIp;
                 explicitCarrier = onlineCarrier != 0;
                 sessionCarrier = onlineCarrier ? onlineCarrier : s.carrierId;
@@ -1026,7 +1049,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         }
         const int threshold = scheduleRenewal();
         debug << "renewLeadSec=" << threshold << ' ';
-        if (renewBaseline >= 0 && s.remaining > renewBaseline - (now - lastRenewPost) + 2) {
+        if (renewBaseline >= 0 && s.remaining > renewBaseline - (measured - renewBaselineAt) + 2) {
             renewal = "confirmed";
             s.lastRenew = formatNow("%H:%M:%S");
             renewAttempts = 0;
@@ -1047,7 +1070,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             }
             renewal = "rechecking";
             auto id = s.sessionId;
-            auto verifiedCarrier = observe(api, s, r.localIp);
+            auto verifiedCarrier = observeSession();
             if (!s.connected || s.sessionId != id || s.remaining <= 0 ||
                 (verifiedCarrier && verifiedCarrier != s.carrierId) ||
                 idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
@@ -1061,9 +1084,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             debug << "renewAttempt=" << renewAttempts << ' ';
             renewal = "posting";
             renewBaseline = s.remaining;
-            lastRenewPost = now;
-            renewAt = now + 15;
-            nextPoll = now + 5;
+            renewBaselineAt = measured;
+            const auto postAt = timeNow();
+            renewAt = postAt + 15;
+            nextPoll = postAt + 5;
             auto reply = api.post("Internet/Login/Renew", {{"ipAddress", r.localIp}});
             if (!accepted(reply)) {
                 if (reply.status <= 0 || reply.status >= 500)

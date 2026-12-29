@@ -27,6 +27,8 @@ struct Fixture {
     bool auth = true, online = true, foreign = false, missing = false, switchId = false;
     bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
     int shipRequests = 0, quotaRequests = 0;
+    bool usageTimeout = false;
+    int usageDelay = 0, activeDelay = 0, usageStatus = 200;
     std::string additionalIp;
     bool wrongPost = false, emptyProviders = false, rejectDisconnect = false;
     Response daily{200, R"({"carrierUsage":{"310001":[{"date":"2026-12-21T00:00:00Z","megabyteUsage":2.5}]}})"};
@@ -107,6 +109,7 @@ struct Fixture {
                        {"userInfo", {{"email", foreign ? "other@example.invalid" : req.username}}}});
         }
         if (path == "Internet/Login/Active") {
+            now += activeDelay;
             auto list = online && !foreign ? Json::array({device}) : Json::array();
             if (!additionalIp.empty()) {
                 device["ipAddress"] = additionalIp;
@@ -144,8 +147,14 @@ struct Fixture {
                        {"periodName", "Day"},
                        {"periodDetails",
                         {{"periodStart", periodStart}, {"currentTime", serverNow}, {"periodEnd", periodEnd}}}});
-        if (path == "Internet/Traffic/Me/Quota?methodId=" + std::to_string(current))
+        if (path == "Internet/Traffic/Me/Quota?methodId=" + std::to_string(current)) {
+            now += usageDelay;
+            if (usageTimeout)
+                return {0, {}, true};
+            if (usageStatus != 200)
+                return {usageStatus, {}};
             return ok({{"carrierId", current}, {"freeQuotaUsed", mb}, {"userBalance", 0}});
+        }
         if (path == "Internet/Traffic/Me/DailyUsage")
             return daily;
         if (path.starts_with("Internet/Quota/Transactions?fromDate=") && walletDenied)
@@ -716,6 +725,83 @@ void testHire() {
     CHECK(hireRequest("2026-03-01T00:00:+1Z", "2026-04-01T00:00:00Z").empty());
     CHECK(!hireRequest("2028-02-29T00:00:00Z", "2028-03-01T00:00:00Z").empty());
 }
+void testQuotaTimeout() {
+    Fixture f;
+    CHECK(f.run(Action::Usage).usageLoaded);
+    CHECK(!f.run(Action::Wallet).transactions.empty());
+    f.usageTimeout = true;
+    f.usageDelay = 11;
+    f.seconds = 180;
+    f.now += 15;
+    const auto s = f.run(Action::Tick);
+    CHECK(s.error && s.reachable && s.authenticated && s.connected && s.ownerKnown && s.devicesKnown);
+    CHECK(s.sessionId == f.session && s.remaining == 169 && s.carrierId == f.current && s.nextRenew == -1);
+    CHECK(!s.quotaKnown && !s.quotaRead && !s.quotaBlocked && s.used < 0 && s.limit < 0 && s.balance < 0);
+    CHECK(s.resetSeconds < 0 && s.period.empty() && !s.usageLoaded && s.carriers.empty() && s.transactions.empty());
+    CHECK(s.debug.find("quotaCheck=usage_timeout") != std::string::npos && f.posts.empty());
+    f.now += 4;
+    CHECK(!f.core.due() && !f.run(Action::Tick).changed);
+    ++f.now;
+    CHECK(f.core.due() && !f.run(Action::Tick).quotaKnown && f.posts.empty());
+    f.now += 15;
+    f.usageTimeout = false;
+    auto restored = f.run(Action::Tick);
+    CHECK(restored.quotaRead && restored.quotaKnown && restored.connected && f.posts.size() == 1 &&
+          f.posts.front() == "Internet/Login/Renew");
+
+    CHECK(restored.remaining == f.seconds && !f.core.due()); // Rechecked just before Renew.
+    Fixture slow;
+    slow.usageDelay = 11;
+    auto delayed = slow.run(Action::Tick);
+    CHECK(delayed.remaining == slow.seconds - 11 && delayed.nextRenew == slow.seconds - 311);
+    CHECK(delayed.remaining == slow.core.countdown().remaining);
+    Fixture pending;
+    pending.started = "2026-12-22T02:03:00Z";
+    pending.seconds = 180;
+    CHECK(pending.run(Action::Tick).connected && pending.posts.size() == 1);
+    pending.now += 5;
+    pending.seconds -= 5;
+    pending.activeDelay = 4;
+    auto check = pending.run(Action::Tick);
+    CHECK(check.lastRenew.empty() && check.remaining == 171 && pending.posts.size() == 1);
+    CHECK(check.debug.find("renew=checking") != std::string::npos);
+    for (int status : {0, 401, 500}) {
+        Fixture error;
+        CHECK(error.run(Action::Tick).connected);
+        error.usageStatus = status;
+        const auto failed = error.run(Action::Refresh);
+        CHECK(failed.error && !failed.ownerKnown && !failed.quotaKnown && error.posts.empty());
+        CHECK(status == 401 ? !failed.authenticated : !failed.reachable);
+    }
+
+    Fixture lost;
+    CHECK(lost.run(Action::Tick).connected);
+    lost.usageTimeout = true;
+    CHECK(lost.run(Action::Refresh).connected);
+    lost.online = lost.usageTimeout = false;
+    lost.stopReason = 5;
+    lost.now += 5;
+    const auto offline = lost.run(Action::Tick);
+    CHECK(offline.debug.find("stopReason=5 outage=0") != std::string::npos && lost.posts.empty());
+
+    Fixture blocked;
+    blocked.usageTimeout = true;
+    blocked.mb = blocked.limit;
+    CHECK(blocked.run(Action::Tick).connected && blocked.posts.empty());
+    blocked.usageTimeout = false;
+    blocked.now += 5;
+    CHECK(!blocked.run(Action::Tick).connected && blocked.posts.size() == 1);
+
+    Fixture manual;
+    manual.online = false;
+    manual.usageTimeout = true;
+    CHECK(manual.run(Action::Connect).error && manual.posts.empty());
+    manual.online = true;
+    CHECK(manual.run(Action::Renew).error && manual.posts.empty());
+    manual.unavailable = true;
+    auto down = manual.run(Action::Refresh);
+    CHECK(!down.reachable && !down.ownerKnown && !down.quotaKnown);
+}
 void testProtection() {
     Fixture f;
     f.foreignAfterQuota = true;
@@ -940,6 +1026,7 @@ int main(int argc, char** argv) {
         testDebugTrace();
         testAuth();
         testHire();
+        testQuotaTimeout();
         testProtection();
         testWakeRecovery();
         testRecovery();

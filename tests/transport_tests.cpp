@@ -14,6 +14,7 @@
 #include <cctype>
 #include <iostream>
 #include <future>
+#include <deque>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -21,6 +22,7 @@
 namespace quota {
 std::vector<std::wstring> (*testSsids)(const std::string&) = nullptr;
 decltype(&DnsQueryEx) testDnsQuery = nullptr;
+int testReceiveTimeoutMs = 0;
 void testWifiEvent(WLAN_NOTIFICATION_DATA& event);
 std::string workstationName(std::string_view packet, unsigned transaction);
 } // namespace quota
@@ -96,11 +98,14 @@ class Loopback {
     Socket server{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
     std::atomic<unsigned> received{}, mutations{}, resets{};
     std::atomic_bool another{true};
+    std::atomic<int> stalls{};
+    std::deque<Socket> stalled;
     bool connected = false;
     std::string port;
     std::jthread worker;
 
-    void reply(SOCKET socket, bool reused = false) {
+    void reply(Socket& peer, bool reused = false) {
+        const auto socket = peer.value;
         DWORD timeout = 2500;
         setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
         setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
@@ -110,6 +115,15 @@ class Loopback {
         ++received;
         if (input.starts_with("POST "))
             ++mutations;
+        if (int remaining = stalls.load()) {
+            if (remaining < 0)
+                sendAll(socket, "HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n{");
+            stalls = remaining + (remaining < 0 ? 1 : -1);
+            // Keep this socket open without blocking acceptance of a fresh connection.
+            stalled.emplace_back().value = socket;
+            peer.value = INVALID_SOCKET;
+            return;
+        }
         if (resets) {
             --resets;
             // The request reached the server. Abort before any response, including for POST.
@@ -119,7 +133,7 @@ class Loopback {
         }
         if (!reused && input.starts_with("GET /api/v1/KeepAlive ")) {
             if (sendAll(socket, "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 4\r\n\r\nping"))
-                reply(socket, true);
+                reply(peer, true);
             return;
         }
         const bool cookie = input.find("QuotaMock=isolated") != std::string::npos;
@@ -222,7 +236,7 @@ public:
                     continue;
                 Socket peer{accept(server.value, nullptr, nullptr)};
                 if (peer.value != INVALID_SOCKET)
-                    reply(peer.value);
+                    reply(peer);
             }
         });
     }
@@ -232,6 +246,7 @@ public:
     }
     unsigned count() const { return received.load(); }
     unsigned posts() const { return mutations.load(); }
+    void stallNext(int count, bool body = false) { stalls = body ? -count : count; }
     void resetNext(unsigned count) { resets = count; }
     void freeLocalAddress() { another = false; }
 };
@@ -247,6 +262,54 @@ void expect(quota::Client& client, const std::string& resource, int code, const 
     auto response = client.request(data.empty() ? "GET" : "POST", "/api/v1/" + resource, data);
     require(response.status == code && response.body == result,
             resource + ": HTTP " + std::to_string(response.status) + ", " + client.error());
+}
+
+constexpr auto usagePath = "/api/v1/Internet/Traffic/Me/Quota?methodId=25";
+
+void exerciseQuotaTimeouts(bool disable, int scenario) {
+    Loopback server;
+    quota::Client client(server.origin(), {}, {}, disable);
+    prepare(client);
+    expect(client, "Authentication/Login", 200, "true", R"({"mock":true})");
+    if (scenario < 2) {
+        const bool body = scenario == 1;
+        std::string events;
+        auto log = [&](const std::string& line) { events += line + '\n'; };
+        auto before = server.count();
+        server.stallNext(1, body);
+        auto result = client.request("GET", usagePath, {}, {}, log);
+        require(result.status == 200 && !result.timedOut && result.body.starts_with(R"({"carrierId":25)") &&
+                server.count() == before + 2 && client.error().empty() &&
+                events.find(std::string("phase=") + (body ? "read" : "receive") +
+                        " error=12002 retry=1 cookies=retained") != std::string::npos &&
+                events.find("retry_result=200") != std::string::npos,
+                "quota timeout recovery: " + events + client.error());
+
+        before = server.count();
+        events.clear();
+        server.stallNext(2, body);
+        result = client.request("GET", usagePath, {}, {}, log);
+        require(!result.status && result.timedOut && result.body.empty() && server.count() == before + 2 &&
+                events.find("error=12002 retry=0") != std::string::npos &&
+                client.error() == "WinHTTP error 12002", "quota timeout retry budget: " + events);
+        expect(client, "Authentication/IsLoggedIn", 200, "true");
+        return;
+    }
+    bool cancelled = false;
+    auto before = server.count();
+    server.stallNext(1);
+    auto result = client.request("GET", usagePath, {}, [&] { return cancelled; },
+                                 [&](const auto&) { cancelled = true; });
+    require(cancelled && !result.status && !result.timedOut && server.count() == before + 1,
+            "cancel/wake should suppress retry");
+    before = server.count();
+    server.stallNext(1);
+    result = client.request("GET", "/api/v1/Ship", {});
+    require(!result.status && server.count() == before + 1, "unrelated timeout retried");
+    const auto posts = server.posts();
+    server.stallNext(1);
+    result = client.request("POST", usagePath, "{}");
+    require(!result.status && server.posts() == posts + 1, "POST replayed after timeout");
 }
 
 void exerciseRecovery(Loopback& server) {
@@ -522,6 +585,13 @@ void exercise() {
     activeSsids = {L"DemoNet"};
     prepare(wifi);
     expect(wifi, "Authentication/IsLoggedIn", 200, "false");
+    before = server.count();
+    quota::testReceiveTimeoutMs = 250;
+    server.stallNext(1);
+    changed = wifi.request("GET", usagePath, {}, {}, [&](const std::string&) { activeSsids = {L"Other"}; });
+    quota::testReceiveTimeoutMs = 0;
+    require(!changed.status && !changed.timedOut && server.count() == before + 1,
+            "changed SSID must invalidate ownership and block quota retry");
     activeSsids = {L"Сеть"};
     quota::Client utf8Wifi(server.origin(), loopback, "Сеть");
     prepare(utf8Wifi);
@@ -580,6 +650,18 @@ void exercise() {
 int main(int argc, char** argv) {
     try {
         Winsock winsock;
+        if (argc == 2 && std::string_view(argv[1]) == "--quota-timeouts") {
+            // WinHTTP may round a short timeout up to several seconds. Isolate
+            // independent cases on their own ports and keep real socket I/O.
+            quota::testReceiveTimeoutMs = 250;
+            std::vector<std::future<void>> cases;
+            for (bool disable : {false, true})
+                for (int scenario = 0; scenario < 3; ++scenario)
+                    cases.push_back(std::async(std::launch::async, exerciseQuotaTimeouts, disable, scenario));
+            for (auto& result : cases)
+                result.get();
+            return 0;
+        }
         using quota::hiddenAdapter;
         require(!quota::localComputerName().empty(), "local NetBIOS name");
         // Synthetic node status response with an active group and a workstation.

@@ -9,6 +9,7 @@ using Id = std::int64_t;
 struct Response {
     int status = 0;
     std::string body;
+    bool timedOut = false; // Transfer timeout with the original network still verified.
 };
 using Transport = std::function<Response(const std::string&, const std::string&, const std::string&)>;
 enum class HireState { Unknown, Form, Pending, Accepted, Rejected, Expired, Login };
@@ -116,7 +117,7 @@ private:
     Reconnect reconnect = Reconnect::None;
     bool startup = true, outage = false, resume = false, blockedLogin = false;
     std::string lastIp, lastShip, lastUser;
-    Id refusedCarrier = 0, refusedEnd = -1, lastRenewPost = 0;
+    Id refusedCarrier = 0, refusedEnd = -1, renewBaselineAt = 0;
     bool awaitingLogin = false;
     std::string sessionIp;
 };

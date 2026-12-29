@@ -1,3 +1,15 @@
+## v1.1.27
+
+### What's new
+
+- Quota Desktop retries a timed-out usage request once on a new connection if the network is still verified. If the timeout persists, the confirmed session stays visible. Connecting and renewing wait for fresh quota data.
+- Fixed the session countdown and renewal confirmation when quota or device list responses are slow.
+
+### Что нового
+
+- При тайм-ауте запроса расхода Quota Desktop повторяет его один раз через новое соединение, если сеть по-прежнему подтверждена. При повторном тайм-ауте программа продолжает показывать подтверждённую сессию. Подключение и продление ждут свежих данных квоты.
+- Исправлены обратный отсчёт сессии и подтверждение продления при задержках ответа с квотой или списком устройств.
+
 ## v1.1.27.30
 
 > [v1.1.27.30](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.27.30)
