@@ -27,6 +27,7 @@ inline wxString W(const std::string& s) {
 inline std::string S(const wxString& s) {
     return s.ToStdString(wxConvUTF8);
 }
+wxString winError(unsigned long code);
 inline wxString value(const std::string& s) {
     return s.empty() ? W("—") : W(s);
 }
@@ -78,8 +79,9 @@ inline wxCheckBox* check(wxWindow* p, wxSizer* z, wxString text, bool on) {
 std::string logTimestamp();
 struct DebugLog {
     std::mutex mutex;
-    std::deque<std::string> lines;
-    void add(std::string text);
+    using Batch = std::deque<std::pair<int, std::string>>;
+    Batch lines;
+    void add(std::string text, int level = 4);
     Response request(Client& client, const std::string& method, const std::string& path,
                      const std::string& body = {}, const std::function<bool()>& cancelled = {});
 };
@@ -95,8 +97,9 @@ struct Session {
     Client http;
     Clock::time_point wifiRetry{};
     // Used only on the GUI thread, once per completed check.
-    enum class Notice { None, Connected, Restored, Pending, Lost };
+    enum class Notice { None, Connected, Restored, WakeRestored, Pending, Lost };
     Id pendingLoss = 0, pendingStop = 0;
+    bool wakeLoginPending = false;
     Notice connectionNotice(const Snapshot& old, const Snapshot& current);
     explicit Session(const Profile& p) : http(p.server, p.adapter, p.ssid, p.disableKeepAlive) {}
 };
@@ -207,6 +210,12 @@ class Frame : public wxFrame {
     std::shared_ptr<Session> session;
     std::future<Result> job;
     Clock::time_point suspendUntil{};
+    HPOWERNOTIFY powerEvents = nullptr;
+    bool sleepPending = false;
+    bool resumeSeen = false;
+    std::optional<ULONGLONG> lastResumeBias;
+    void beginSleep();
+    void resumeSleep(bool automatic);
     void suspendInternet();
     std::future<int> profileCheck;
     bool startupCheck = false, manualProfile = false;

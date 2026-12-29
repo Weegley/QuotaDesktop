@@ -753,10 +753,11 @@ void testSleepDisconnect() {
         f.unavailable = false;
         f.now += 60;
         auto s = f.run(Action::Tick);
-        CHECK(s.connected && s.quotaRead && s.debug.find("connect=wake") != std::string::npos);
+        CHECK(s.connected && s.quotaRead && s.wakeLoginAccepted && s.debug.find("connect=wake") != std::string::npos);
         CHECK(f.posts.size() == 2 && f.posts.back() == "Internet/Login");
         f.core.networkLost();
-        CHECK(f.run(Action::Tick).connected && f.posts.size() == 2);
+        auto again = f.run(Action::Tick);
+        CHECK(again.connected && !again.wakeLoginAccepted && f.posts.size() == 2);
     }
     for (int scenario = 0; scenario < 5; ++scenario) {
         Fixture f;

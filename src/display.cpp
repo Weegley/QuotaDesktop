@@ -621,24 +621,17 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
         restore();
         return 0;
     }
+    if (m == WM_DESTROY && powerEvents) {
+        UnregisterSuspendResumeNotification(powerEvents);
+        powerEvents = nullptr;
+    }
     if (m == WM_POWERBROADCAST && w == PBT_APMSUSPEND && !demo && !testing && !closing) {
-        suspendInternet();
+        beginSleep();
         return TRUE;
     }
-    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND)) {
-        suspendUntil = {};
-        nextMeter = nextApps = {};
-    }
-    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
-        session->wake = true;
-        cancelHistory(false);
-        forgetComputerNames();
-        state.remaining = state.nextRenew = -1;
-        state.ownerKnown = state.quotaKnown = false;
-        renderUsage();
-        tick = scan = Clock::now();
-        refreshView();
-    }
+    if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) &&
+        !demo && !testing && !closing)
+        resumeSleep(w == PBT_APMRESUMEAUTOMATIC);
     return wxFrame::MSWWindowProc(m, w, l);
 }
 } // namespace quota

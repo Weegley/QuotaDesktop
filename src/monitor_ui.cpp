@@ -13,6 +13,20 @@
 #include <cmath>
 
 namespace quota {
+wxString winError(unsigned long code) {
+    // Keep diagnostic text consistent across Windows display languages.
+    auto result = wxString::Format("Win32 %lu", code);
+    wchar_t message[2048]{};
+    constexpr DWORD flags = FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS | FORMAT_MESSAGE_MAX_WIDTH_MASK;
+    constexpr DWORD english = MAKELANGID(LANG_ENGLISH, SUBLANG_ENGLISH_US);
+    if (FormatMessageW(flags, nullptr, code, english, message, static_cast<DWORD>(std::size(message)), nullptr)) {
+        wxString detail(message);
+        if (!detail.Trim().Trim(false).empty())
+            result += "  " + detail;
+    }
+    return result;
+}
+
 namespace {
 std::string monitoredNetwork(const std::string& adapter) {
     MIB_IF_ROW2 row{};
@@ -24,9 +38,6 @@ std::string monitoredNetwork(const std::string& adapter) {
     id = row.NetworkGuid;
     wchar_t text[40]{};
     return id != GUID_NULL && StringFromGUID2(id, text, 40) ? S(text) : std::string{};
-}
-wxString winError(unsigned long code) {
-    return wxString::Format("Win32 %lu  ", code) + wxSysErrorMsg(code);
 }
 struct UsagePlot {
     int margin, width, top, bottom, divisions, count;

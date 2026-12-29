@@ -305,7 +305,7 @@ void Frame::addLog(int level, std::string line, Clock::time_point added) {
         logRows.push_back(&history.back());
 }
 void Frame::flushDebug() {
-    std::deque<std::string> batch;
+    DebugLog::Batch batch;
     {
         std::lock_guard lock(debugLog->mutex);
         batch.swap(debugLog->lines);
@@ -314,13 +314,13 @@ void Frame::flushDebug() {
         return;
     const auto previousRows = logRows.size();
     std::string file;
-    for (auto& line : batch) {
+    for (auto& [level, line] : batch) {
         if (!demo && prefs.logFile) {
             if (!file.empty())
                 file += "\r\n";
             file += line;
         }
-        addLog(4, std::move(line));
+        addLog(level, std::move(line));
     }
     if (!file.empty())
         try {

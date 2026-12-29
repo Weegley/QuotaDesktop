@@ -624,6 +624,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
     const char* renewal = nullptr;
     bool retryScheduled = false;
     auto text = [&](const char* en, const char* ru) { return std::string(r.russian ? ru : en); };
+    bool wakeLoginAccepted = false;
     Id acceptedStop = 0;
     auto finish = [&](std::string message = {}, bool error = false) {
         s.message = std::move(message);
@@ -632,6 +633,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             s.loggedOut = true;
         // A slow quota read can consume several seconds of the observed session.
         auto result = snapshotAt(timeNow());
+        result.wakeLoginAccepted = wakeLoginAccepted;
         result.acceptedStop = acceptedStop;
         if (s.changed) {
             // Manual requests may return before the quota branch (e.g. denied
@@ -1166,6 +1168,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 if (s.maxDevices > 0 && s.devices.size() >= static_cast<size_t>(s.maxDevices))
                     return fail("Device limit reached. Open My Devices",
                                 "Достигнут лимит устройств. Откройте My Devices");
+                const bool waking = reconnect == Reconnect::Sleep && tick;
                 reconnect = Reconnect::None;
                 startup = resume = false;
                 awaitingLogin = true;
@@ -1194,6 +1197,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     }
                     return fail("Connection rejected", "Подключение отклонено");
                 }
+                wakeLoginAccepted = waking;
                 auto onlineCarrier = observeSession();
                 if (!s.connected) {
                     nextPoll = now + 5;

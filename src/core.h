@@ -78,6 +78,7 @@ struct Transaction {
     double amount = 0;
 };
 struct Snapshot {
+    bool wakeLoginAccepted = false;
     Id acceptedStop = 0; // Local session acknowledged by this disconnect request only.
     bool reachable = false, trusted = false, authenticated = false, connected = false;
     bool foreign = false, ownerKnown = false, paused = false, loggedOut = false;

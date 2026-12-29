@@ -1,3 +1,15 @@
+## v1.1.28
+
+### What's new
+
+- Quota Desktop now registers for Modern Standby notifications. The regular log shows sleep, wake, accepted disconnect requests and confirmed reconnections. Duplicate wake notifications no longer restart the session check.
+- Monitoring shows Win32 error codes with English descriptions when available, regardless of the Windows display language.
+
+### Что нового
+
+- Quota Desktop теперь получает уведомления Modern Standby. В обычном журнале видны переход в сон, пробуждение, принятие запроса на отключение и восстановление подключения. Повторные уведомления о пробуждении больше не перезапускают проверку сессии.
+- В окне мониторинга рядом с кодом ошибки Win32 выводится английское описание, если оно доступно, независимо от языка Windows.
+
 ## v1.1.28.33
 
 > [v1.1.28.33](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.28.33)

@@ -169,6 +169,14 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
         e.Skip();
     });
     if (!testing) {
+        // Modern Standby only broadcasts desktop suspension to registered windows.
+        if (!demo) {
+            powerEvents = RegisterSuspendResumeNotification(HWND(GetHandle()), DEVICE_NOTIFY_WINDOW_HANDLE);
+            if (!powerEvents)
+                debugLog->add("power notification registration failed error=" + std::to_string(GetLastError()));
+            else
+                debugLog->add("power notifications registered");
+        }
         timer.Start(250);
         const bool startMinimized = !resume && prefs.startHidden && book->GetSelection() != 3;
         if (!startMinimized || !prefs.minimizeToTray || !tray->IsIconInstalled()) {
@@ -277,6 +285,9 @@ void Frame::selfTest() {
             throw std::runtime_error("UI smoke test");
     };
     check(GetTitle() == "Quota Desktop v" QUOTA_VERSION " [DEMO]");
+    const auto denied = winError(ERROR_ACCESS_DENIED);
+    check(denied == "Win32 5" || denied.StartsWith("Win32 5  Access"));
+    check(winError(0xE1234567UL) == "Win32 3777185127");
     {
         // Reproduce a launcher hiding the native window while wxWidgets considers it shown.
         auto hwnd = HWND(GetHandle());
@@ -335,6 +346,30 @@ void Frame::selfTest() {
         sleeping.wake = true;
         check(sleeping.consumeWake(std::nullopt) && !sleeping.wake);
         check(!sleeping.consumeWake(std::nullopt));
+        sleeping.wakeLoginPending = true;
+        failed.loggedOut = false;
+        check(sleeping.connectionNotice(disconnected, failed) == Notice::None);
+        check(sleeping.connectionNotice(failed, active) == Notice::WakeRestored);
+        check(sleeping.connectionNotice(active, active) == Notice::None);
+        sleeping.wakeLoginPending = true;
+        auto paused = disconnected;
+        paused.paused = true;
+        check(sleeping.connectionNotice(active, paused) == Notice::Lost);
+        check(sleeping.connectionNotice(paused, active) == Notice::Connected);
+        beginSleep();
+        check(suspendUntil != Clock::time_point{});
+        beginSleep();
+        debugLog->add("sleep detail");
+        resumeSleep(true);
+        resumeSleep(false);
+        resumeSleep(true);
+        flushDebug();
+        auto cycle = logText();
+        for (auto label : {ru ? "INFO   Переход в спящий режим" : "INFO   Entering sleep mode",
+                           ru ? "INFO   Выход из спящего режима" : "INFO   Resumed from sleep"}) {
+            check(cycle.find(label) != std::string::npos && cycle.find(label) == cycle.rfind(label));
+        }
+        check(cycle.find("sleep detail") == std::string::npos);
         Client offline("127.0.0.1");
         debugLog->request(offline, "POST", "/api/v1/Internet/Login/987654?ipAddress=192.0.2.99", "private-body");
         flushDebug();
