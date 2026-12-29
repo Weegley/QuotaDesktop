@@ -69,6 +69,8 @@ struct Carrier {
     std::vector<Day> days;
     DailyStatus dailyStatus = DailyStatus::Available;
     int dailyHttp = 0;
+    std::string dailyAsOf;
+    bool dailyStale = false;
 };
 struct Transaction {
     std::string date, type;
@@ -93,6 +95,14 @@ struct Snapshot {
     bool error = false, changed = true, hireRequired = false, termsRequired = false;
     std::string debug; // One poll's decisions. Never include account, device or session identifiers.
 };
+struct UsageReport {
+    std::vector<Carrier> carriers;
+    bool loaded = false, failed = false, timedOut = false, invalidAccount = false;
+    void merge(UsageReport fresh);
+};
+// Read-only report, independent of the session state machine.
+UsageReport fetchUsage(const Snapshot& verified, const Transport& transport);
+
 class Core {
 public:
     explicit Core(std::function<Id()> clock = {}) : clock_(clock) {}
@@ -118,6 +128,8 @@ private:
     bool startup = true, outage = false, resume = false, blockedLogin = false;
     std::string lastIp, lastShip, lastUser;
     Id refusedCarrier = 0, refusedEnd = -1, renewBaselineAt = 0;
+    // A NoQuota record after Ship returned 503 can contradict the live counters.
+    Id unavailableSession = 0, unavailableUntil = 0, quotaRecheckAt = 0, firstQuotaTime = 0;
     bool awaitingLogin = false;
     std::string sessionIp;
 };

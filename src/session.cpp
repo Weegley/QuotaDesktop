@@ -1,5 +1,6 @@
 #include "ui.h"
 #include <cstdio>
+#include <thread>
 namespace quota {
 std::optional<ULONGLONG> sleepTimeMs() {
     ULONGLONG awake = 0;
@@ -150,6 +151,7 @@ void Frame::save() {
 }
 void Frame::cancelSession() {
     forgetComputerNames();
+    cancelHistory(true);
     usagePending = false;
     selectedCarrier = 0;
     if (session)
@@ -331,8 +333,100 @@ void Frame::testServer(bool login) {
     save();
     run(Action::Probe);
 }
+void Frame::cancelHistory(bool forget) {
+    if (historyStop) {
+        historyStop->store(true);
+        historyJob = {};
+        historyStop.reset();
+    }
+    if (forget)
+        historyReport = {};
+    else if (historyReport.loaded)
+        historyReport.merge({});
+}
+
+void Frame::startHistory() {
+    if (!session || !state.authenticated || !state.trusted || historyJob.valid() || session->wake)
+        return;
+    if (!historyReport.loaded && state.carrierId) {
+        Carrier current;
+        current.id = state.carrierId;
+        current.name = state.provider;
+        current.dailyStatus = DailyStatus::Unavailable;
+        historyReport.carriers = {std::move(current)};
+    }
+    try {
+        auto reader = session->http.historyReader();
+        if (!reader)
+            throw std::runtime_error("No verified session");
+        Snapshot identity;
+        identity.email = state.email;
+        identity.authenticated = identity.trusted = true;
+        identity.volumeEnabled = state.volumeEnabled;
+        identity.carrierId = state.carrierId;
+        historyStop = std::make_shared<std::atomic_bool>(false);
+        debugLog->add("action=Usage start background=1");
+        // A synchronous WinHTTP receive cannot be interrupted by closing its handle
+        // on the UI thread. Only the worker owns the reader. Dropping the result
+        // on profile change or exit must never join a blocked receive.
+        std::packaged_task<UsageReport()> task([reader = std::move(reader), identity = std::move(identity),
+                                                stop = historyStop, log = debugLog, bias = sleepTimeMs()] {
+            const auto start = Clock::now();
+            const auto cancelled = [&] {
+                const auto current = sleepTimeMs();
+                if (!reader->historyValid() || (current && bias && *current > *bias + 1000))
+                    stop->store(true);
+                return stop->load();
+            };
+            const auto expired = [&] { return cancelled() || Clock::now() - start >= 90s; };
+            auto report = fetchUsage(identity, [&](const auto& method, const auto& path, const auto& body) {
+                if (expired())
+                    return Response{};
+                return log->request(*reader, method, path, body, expired);
+            });
+            if (cancelled())
+                return UsageReport{};
+            log->add("action=Usage background=1 loaded=" + std::to_string(report.loaded) +
+                     " dailyTimeout=" + std::to_string(report.timedOut) + " ms=" +
+                     std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count()));
+            return report;
+        });
+        auto result = task.get_future();
+        std::thread(std::move(task)).detach();
+        historyJob = std::move(result);
+    } catch (...) {
+        historyStop.reset();
+        historyReport.merge({});
+        record(2, T("History unavailable", "История недоступна"));
+    }
+    renderUsage();
+    refreshView();
+}
+
+void Frame::pollHistory() {
+    if (!historyJob.valid() || historyJob.wait_for(0s) != std::future_status::ready)
+        return;
+    UsageReport report;
+    try {
+        report = historyJob.get();
+    } catch (...) {
+        report.failed = true;
+    }
+    if (session && !session->wake && state.authenticated && state.trusted && !logoutIntent) {
+        if (historyStop->load())
+            report = {};
+        historyReport.merge(std::move(report));
+        if (historyReport.failed)
+            record(2, historyReport.timedOut ? T("Daily history timed out", "Истекло время ожидания истории по дням")
+                                             : T("History unavailable or incomplete", "История недоступна или неполна"));
+    }
+    historyStop.reset();
+    renderUsage();
+    refreshView();
+}
+
 bool Frame::dispatchUsage() {
-    if (!usagePending || busy() || !state.authenticated || !IsEnabled() || prefs.compact ||
+    if (!usagePending || busy() || historyJob.valid() || !state.authenticated || !IsEnabled() || prefs.compact ||
         book->GetSelection() != 2 || startupCheck)
         return false;
     run(Action::Usage);
@@ -346,6 +440,10 @@ void Frame::run(Action a, Device target, bool stop) {
     auto& f = profile();
     if (demo) {
         simulate(a, target, stop);
+        return;
+    }
+    if (a == Action::Usage) {
+        startHistory();
         return;
     }
     if (!session)
@@ -540,6 +638,11 @@ void Frame::apply(Result result) {
         refreshView();
         return;
     }
+    if (s.loggedOut || s.passwordChanged || (s.reachable && (!s.authenticated || !s.trusted)) ||
+        (s.authenticated && (s.email != state.email || s.shipKey != state.shipKey)))
+        cancelHistory(true);
+    else if (result.resumed || ip != result.ip || !s.reachable)
+        cancelHistory(false);
     if (ip != result.ip || result.resumed)
         forgetComputerNames();
     ip = result.ip;
@@ -764,6 +867,8 @@ void Frame::poll() {
             apply(std::move(result));
         }
         dispatchLogout();
+        if (!busy())
+            pollHistory();
         if (nameLookup.valid() || (!demo && (prefs.trafficLog || (book->GetSelection() == 1 && !prefs.compact))))
             updateDeviceNames();
         modal = false;

@@ -10,6 +10,7 @@
 #include <limits>
 #include <locale>
 #include <optional>
+#include <set>
 #include <sstream>
 #include <utility>
 
@@ -314,8 +315,16 @@ void readUsage(const Api& api, Snapshot& s) {
     s.usageLoaded = false;
     s.carriers.clear();
     auto channels = api.get("Carrier/Available");
-    if (!channels.is_array())
+    // Each additional provider can trigger two requests. Reject malformed
+    // lists before issuing any of those requests or replacing cached rows.
+    if (!channels.is_array() || channels.size() > 128)
         throw Failure{-1};
+    std::set<Id> ids;
+    for (const auto& channel : channels) {
+        const auto id = idOf(field(channel, "id"));
+        if (!id || !ids.insert(id).second)
+            throw Failure{-1};
+    }
     Json usage;
     // Daily history is optional. A malformed response must not invalidate session ownership or quota.
     int dailyHttp = 0;
@@ -361,7 +370,7 @@ void readUsage(const Api& api, Snapshot& s) {
             carrier.used = s.used;
             carrier.period = s.period;
             carrier.resetUtc = s.resetUtc;
-        } else if (s.volumeEnabled) {
+        } else if (s.volumeEnabled && s.carrierId != carrier.id) {
             auto qr = api.send("GET", "Internet/Quota/Carrier?carrierId=" + key);
             auto tr = api.send("GET", "Internet/Traffic/Me/Quota?methodId=" + key);
             if (success(qr.status) && success(tr.status)) {
@@ -388,6 +397,77 @@ void readWallet(const Api& api, Snapshot& s) {
         s.transactions.push_back({str(row, "timestamp"), str(row, "type"), amount(row, "topUpValue")});
 }
 } // namespace
+
+UsageReport fetchUsage(const Snapshot& verified, const Transport& transport) {
+    UsageReport result;
+    if (!verified.trusted || !verified.authenticated || verified.email.empty()) {
+        result.invalidAccount = true;
+        return result;
+    }
+    bool denied = false;
+    const Transport get = [&](const std::string& method, const std::string& path, const std::string& body) {
+        if (denied || method != "GET" || !body.empty())
+            return Response{};
+        auto response = transport(method, path, body);
+        denied = response.status == 401;
+        if (path == "/api/v1/Internet/Traffic/Me/DailyUsage")
+            result.timedOut = response.timedOut;
+        return response;
+    };
+    try {
+        Api api{get};
+        const auto email = str(api.get("Account/AccountInfo"), "email");
+        if (fold(email) != fold(verified.email)) {
+            result.invalidAccount = true;
+            return result;
+        }
+        Snapshot report;
+        report.volumeEnabled = verified.volumeEnabled;
+        report.carrierId = verified.carrierId;
+        readUsage(api, report);
+        result.carriers = std::move(report.carriers);
+        result.loaded = true;
+    } catch (const Failure&) {
+        result.failed = true;
+    }
+    result.invalidAccount = denied;
+    return result;
+}
+
+void UsageReport::merge(UsageReport fresh) {
+    if (fresh.invalidAccount) {
+        *this = {};
+        failed = true;
+        return;
+    }
+    if (!fresh.loaded) {
+        failed = true;
+        timedOut = fresh.timedOut;
+        for (auto& row : carriers) {
+            row.dailyStale = !row.dailyAsOf.empty();
+            row.used = row.limit = -1;
+        }
+        return;
+    }
+    const auto stamp = formatNow("%Y-%m-%d %H:%M:%S");
+    for (auto& row : fresh.carriers) {
+        if (row.dailyStatus == DailyStatus::Available || row.dailyStatus == DailyStatus::Empty ||
+            row.dailyStatus == DailyStatus::Missing) {
+            row.dailyAsOf = stamp;
+            continue;
+        }
+        fresh.failed = true;
+        auto previous = std::find_if(carriers.begin(), carriers.end(), [&](const Carrier& old) {
+            return old.id == row.id && !old.dailyAsOf.empty();
+        });
+        if (previous != carriers.end()) {
+            row.days = std::move(previous->days);
+            row.dailyAsOf = std::move(previous->dailyAsOf);
+            row.dailyStale = true;
+        }
+    }
+    *this = std::move(fresh);
+}
 
 std::string normalizeIp(const std::string& ip) {
     if (ip.empty() || ip.size() >= INET6_ADDRSTRLEN ||
@@ -432,6 +512,7 @@ std::string hireRequest(std::string fromUtc, std::string toUtc) {
 }
 
 void Core::networkLost() {
+    unavailableSession = quotaRecheckAt = 0;
     outage = seenSession != 0;
     nextPoll = nextQuota = retryAt = 0;
     state.ownerKnown = state.quotaKnown = state.devicesKnown = state.reachable = false;
@@ -557,6 +638,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         startup = resume = false;
         s.hireRequired = s.termsRequired = false;
     }
+    if (s.paused || s.loggedOut || !o.autoReconnect || action == Action::ChangePassword)
+        unavailableSession = quotaRecheckAt = 0;
     if (s.paused || s.loggedOut) {
         reconnect = Reconnect::None;
         resume = outage = false;
@@ -566,6 +649,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         s.changed = false;
         return finish(s.message, s.error);
     }
+    // Consume before any I/O so a failed check cannot authorize a later POST.
+    const auto recheckAt = std::exchange(quotaRecheckAt, Id{0});
     // A later transport failure must not revive an expired wallet retry.
     if (now >= retryAt)
         walletRetrySession = 0;
@@ -583,7 +668,13 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         failureCount = (std::min)(5, failureCount + 1);
     };
     try {
-        auto ship = api.get("Ship");
+        const auto shipResponse = api.send("GET", "Ship");
+        if (shipResponse.status == 503 && seenSession && sessionPeriodEnd > 0 && !s.quotaBlocked &&
+            !walletRetrySession && !s.paused && o.autoReconnect && sessionIp == r.localIp) {
+            unavailableSession = seenSession;
+            unavailableUntil = timeNow() + 360; // One maximum backoff interval plus time to verify.
+        }
+        auto ship = parse(shipResponse);
         if (str(ship, "name").empty() || !idOf(field(ship, "id")) || str(ship, "serial").empty())
             throw Failure{-1};
         s.vessel = str(ship, "name");
@@ -742,6 +833,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         // Record the first observed channel for this session. Changing the
         // system gateway alone cannot justify disconnecting a live device.
         bool sessionEnded = false;
+        bool checkNoQuota = false;
+        const auto interrupted = std::exchange(unavailableSession, Id{0});
         const bool newSession = s.connected && seenSession != s.sessionId;
         if (s.connected) {
             if (seenSession != s.sessionId) {
@@ -780,6 +873,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             seenSession = 0;
             sessionEnded = true;
             if (reason == 2 || reason == 3) {
+                // A wake or a cable event alone is not evidence of a server outage.
+                checkNoQuota = reason == 2 && timeNow() <= unavailableUntil && interrupted == idOf(field(old, "id")) &&
+                               sessionCarrier == s.carrierId && sessionIp == r.localIp &&
+                               sessionPeriodEnd > 0 && !walletRetrySession;
                 // Even an unbound stop must block a same-period manual retry.
                 refusedCarrier = explicitCarrier ? sessionCarrier : s.carrierId;
                 refusedEnd = refusedCarrier == sessionCarrier ? sessionPeriodEnd : -1;
@@ -875,8 +972,9 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             return fail("Session and server channels differ", "Канал сессии отличается от канала сервера");
         if (!s.quotaKnown)
             return fail("Quota or gateway not confirmed", "Квота или канал не подтверждены");
-        // Only server dates can release a quota stop. Revised usage in the
-        // same period and the quota of another channel are insufficient.
+        // A hard refusal stays in force until the period changes. Only the
+        // contradictory status of an interrupted session gets one extra check.
+        bool recoverNoQuota = false;
         if (refusedCarrier && !s.connected) {
             if (s.carrierId == refusedCarrier && refusedEnd < 0)
                 refusedEnd = period.end;
@@ -884,6 +982,25 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 s.volumeEnabled && s.limit > s.used) {
                 refusedCarrier = 0;
                 debug << "quotaReset=confirmed ";
+            } else if ((checkNoQuota || recheckAt) && s.quotaRead && s.carrierId == refusedCarrier &&
+                       sessionIp == r.localIp && o.autoReconnect && !s.paused && !awaitingLogin &&
+                       (o.keepAlive || timeNow() < sessionExpires) && s.volumeEnabled && !s.quotaBlocked &&
+                       s.limit - s.used > (std::max)(0, o.reserveMB) && period.end == refusedEnd &&
+                       period.start >= 0 && period.start <= period.now && period.now < period.end &&
+                       (recheckAt ? timeNow() <= recheckAt + 60 : timeNow() <= unavailableUntil)) {
+                if (!recheckAt || now < recheckAt || !tick) {
+                    if (!recheckAt)
+                        firstQuotaTime = period.now;
+                    quotaRecheckAt = recheckAt ? recheckAt : timeNow() + 5;
+                    nextQuota = nextPoll = quotaRecheckAt;
+                    s.quotaKnown = s.quotaRead = false;
+                    debug << "quotaConflict=recheck ";
+                    return finish(text("Rechecking quota after server outage",
+                                       "Перепроверка квоты после сбоя сервера"));
+                }
+                recoverNoQuota = period.now > firstQuotaTime;
+                s.quotaBlocked = !recoverNoQuota;
+                debug << "quotaConflict=" << (recoverNoQuota ? "verified " : "stale ");
             } else if (action != Action::Connect || s.carrierId == refusedCarrier) {
                 s.quotaBlocked = true;
                 debug << "quotaReset=pending refusedCarrier=" << refusedCarrier << ' ';
@@ -952,10 +1069,12 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             const bool connect =
                 action == Action::Connect ||
                 (tick && !s.paused && now >= retryAt &&
-                 ((startup && o.autoConnect) || reconnect != Reconnect::None || (resume && o.afterReset)));
+                 (recoverNoQuota || (startup && o.autoConnect) || reconnect != Reconnect::None ||
+                  (resume && o.afterReset)));
             if (connect) {
                 debug << "connect="
                       << (action == Action::Connect        ? "manual"
+                          : recoverNoQuota                ? "verified_quota"
                           : startup && o.autoConnect       ? "startup"
                           : reconnect == Reconnect::Outage ? "outage"
                           : reconnect == Reconnect::Server ? "server"
@@ -1010,6 +1129,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 awaitingLogin = false;
                 s.paused = false;
                 seenSession = s.sessionId;
+                refusedCarrier = 0;
                 sessionExpires = s.remaining >= 0 ? measured + s.remaining : -1;
                 sessionIp = r.localIp;
                 explicitCarrier = onlineCarrier != 0;

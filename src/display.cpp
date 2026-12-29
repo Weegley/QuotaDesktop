@@ -40,14 +40,17 @@ void Frame::renderDays(long n) {
     days->DeleteAllItems();
     const auto title = T("Daily usage", "По дням");
     dailyMessage.clear();
-    if (n < 0 || size_t(n) >= state.carriers.size()) {
+    dailyNote->UnsetToolTip();
+    if (n < 0 || size_t(n) >= usageRows().size()) {
         dailyTitle->SetLabelText(title);
-        if (state.usageLoaded)
+        if (!demo && historyReport.failed)
+            dailyMessage = T("History unavailable", "История недоступна");
+        else if (demo ? state.usageLoaded : historyReport.loaded)
             dailyMessage = T("No providers returned", "Сервер не вернул каналы");
         dailyNote->SetLabelText(dailyMessage);
         return;
     }
-    const auto& carrier = state.carriers[n];
+    const auto& carrier = usageRows()[n];
     dailyTitle->SetLabelText(title + W("   ·   ") + W(carrier.name));
     switch (carrier.dailyStatus) {
     case DailyStatus::Empty:
@@ -70,7 +73,12 @@ void Frame::renderDays(long n) {
     case DailyStatus::Available:
         break;
     }
+    if (carrier.dailyStale)
+        dailyMessage = T("Stale · ", "Устарело · ") + W(carrier.dailyAsOf);
+    else if (!demo && historyReport.timedOut && carrier.dailyStatus == DailyStatus::Unavailable)
+        dailyMessage = T("History timed out", "Тайм-аут истории");
     dailyNote->SetLabelText(dailyMessage);
+    dailyNote->SetToolTip(dailyMessage);
     const auto& data = carrier.days;
     double peak = 0;
     for (auto& d : data)
@@ -139,15 +147,18 @@ void Frame::renderUsage() {
     long chosen = wxNOT_FOUND, active = wxNOT_FOUND;
     totals->Freeze();
     totals->DeleteAllItems();
-    for (const auto& c : state.carriers) {
+    for (const auto& c : usageRows()) {
         auto j = totals->InsertItem(totals->GetItemCount(), W(c.name));
         if (c.id == selectedCarrier)
             chosen = j;
         if (c.id == state.carrierId)
             active = j;
-        totals->SetItem(j, 1, sizeText(c.used) + " / " + sizeText(c.limit));
-        if (c.limit > 0 && c.used >= 0)
-            totals->SetItem(j, 2, bar(c.used / c.limit) + wxString::Format(" %.0f%%", 100 * c.used / c.limit));
+        const bool current = !demo && c.id == state.carrierId;
+        const double used = current ? (state.quotaKnown ? state.used : -1) : c.used;
+        const double limit = current ? (state.quotaKnown ? state.limit : -1) : c.limit;
+        totals->SetItem(j, 1, sizeText(used) + " / " + sizeText(limit));
+        if (limit > 0 && used >= 0)
+            totals->SetItem(j, 2, bar(used / limit) + wxString::Format(" %.0f%%", 100 * used / limit));
     }
     if (chosen == wxNOT_FOUND)
         chosen = active;
@@ -258,8 +269,8 @@ void Frame::refreshView() {
     mail->Enable(s.trusted && s.webmail && !demo);
     kick->Enable(ok && s.devicesKnown && !s.devices.empty());
     refresh->Enable(ok && s.authenticated);
-    readStats->Enable(ok && s.authenticated);
-    dailyNote->SetLabelText(job.valid() && pending == Action::Usage ? T("Loading…", "Загрузка…")
+    readStats->Enable(ok && s.authenticated && !historyJob.valid());
+    dailyNote->SetLabelText(historyJob.valid() && !historyStop->load() ? T("Loading…", "Загрузка…")
                             : usagePending ? (s.authenticated ? T("Waiting to refresh…", "Ожидание обновления…")
                                                               : T("Waiting for sign-in", "Ожидание входа"))
                                            : dailyMessage);
@@ -611,9 +622,11 @@ WXLRESULT Frame::MSWWindowProc(WXUINT m, WXWPARAM w, WXLPARAM l) {
         nextMeter = nextApps = {};
     if (m == WM_POWERBROADCAST && (w == PBT_APMRESUMEAUTOMATIC || w == PBT_APMRESUMESUSPEND) && !demo && session) {
         session->wake = true;
+        cancelHistory(false);
         forgetComputerNames();
         state.remaining = state.nextRenew = -1;
         state.ownerKnown = state.quotaKnown = false;
+        renderUsage();
         tick = scan = Clock::now();
         refreshView();
     }

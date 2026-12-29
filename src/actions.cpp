@@ -31,6 +31,7 @@ void Frame::signOut() {
         confirmLogout(expected, stop->GetValue(), forget->GetValue());
 }
 void Frame::confirmLogout(Device expected, bool stop, bool forget) {
+    cancelHistory(true);
     usagePending = false;
     selectedCarrier = 0;
     checkingProfile = -1;
@@ -435,7 +436,7 @@ void Frame::writeFile(bool csv) {
             return text + "\"";
         };
         out << "Provider,Date,MB\r\n";
-        for (auto& c : state.carriers)
+        for (const auto& c : usageRows())
             for (auto& d : c.days)
                 out << quote(c.name) << "," << quote(d.date) << "," << d.mb << "\r\n";
     } else

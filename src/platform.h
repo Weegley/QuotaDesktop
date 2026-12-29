@@ -70,6 +70,10 @@ public:
     Client& operator=(Client&&) noexcept;
 
     bool prepare();
+    // Fork only while idle. The reader has a separate connection and cannot
+    // authenticate, change routes or send mutations.
+    std::unique_ptr<Client> historyReader();
+    bool historyValid() const;
     // Callbacks are synchronous. Diagnostics never contain credentials, URLs or response bodies.
     Response request(const std::string& method, const std::string& path, const std::string& body = {},
                      const std::function<bool()>& cancelled = {},

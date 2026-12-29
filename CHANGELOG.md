@@ -1,3 +1,15 @@
+## v1.1.27
+
+### What's new
+
+- Daily usage loads in the background while session checks and renewals continue. The client waits up to 30 seconds for a response and retries once on timeout. If a refresh fails, the last successful history stays in memory and is marked as stale with its timestamp.
+- After a Dualog outage (HTTP 503), the client rechecks a NoQuota session status when the same provider still reports free quota above the reserve. With automatic recovery enabled, two fresh readings five seconds apart allow one reconnect attempt. Confirmed quota and time limits remain in effect.
+
+### Что нового
+
+- История расхода по дням загружается в фоне, пока программа проверяет и продлевает сессию. Время ожидания ответа увеличено до 30 секунд. При тайм-ауте запрос повторяется один раз. Если обновить историю не удалось, программа показывает сохранённые в памяти данные с пометкой «Устарело» и временем загрузки.
+- После сбоя Dualog (HTTP 503) программа перепроверяет статус NoQuota, если на том же канале остаток бесплатной квоты выше резерва. При включённом восстановлении связи две успешные проверки с интервалом в пять секунд разрешают одну попытку переподключения. Подтверждённые ограничения трафика и времени сохраняются.
+
 ## v1.1.27.31
 
 > [v1.1.27.31](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.27.31)

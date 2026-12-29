@@ -944,7 +944,11 @@ struct Client::Impl {
     Origin origin;
     std::string adapter, ssid, lastError;
     Route route;
-    HttpHandle session, connection;
+    std::shared_ptr<void> session;
+    HttpHandle connection;
+    std::shared_ptr<int> generation;
+    std::weak_ptr<int> parent;
+    bool history = false;
     bool disableKeepAlive = false;
 
     struct RequestError {
@@ -958,6 +962,7 @@ struct Client::Impl {
     bool fail(std::string error) {
         lastError = std::move(error);
         route = {};
+        generation.reset();
         connection.reset();
         session.reset();
         return false;
@@ -972,7 +977,9 @@ struct Client::Impl {
     bool openSession() {
         if (session)
             return true;
-        session.reset(WinHttpOpen(L"Quota Desktop", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0));
+        if (history)
+            return false;
+        session = HttpHandle(WinHttpOpen(L"Quota Desktop", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0));
         DWORD attempts = 1;
         if (!session || !WinHttpSetTimeouts(session.get(), 4000, 5000, 7000, 8000) ||
             !WinHttpSetOption(session.get(), WINHTTP_OPTION_CONNECT_RETRIES, &attempts, sizeof(attempts)))
@@ -1026,7 +1033,26 @@ std::string Client::error() const {
 void Client::setDisableKeepAlive(bool disable) {
     impl->disableKeepAlive = disable;
 }
+std::unique_ptr<Client> Client::historyReader() {
+    auto& s = *impl;
+    if (!s.session || s.history || s.route.local.empty())
+        return {};
+    auto reader = std::make_unique<Client>("", s.adapter, s.ssid, s.disableKeepAlive);
+    auto& copy = *reader->impl;
+    copy.origin = s.origin;
+    copy.route = s.route;
+    copy.session = s.session;
+    copy.history = true;
+    if (!s.generation)
+        s.generation = std::make_shared<int>();
+    copy.parent = s.generation;
+    return reader;
+}
+bool Client::historyValid() const {
+    return impl->history && !impl->parent.expired();
+}
 void Client::clearCookies() {
+    impl->generation.reset();
     impl->connection.reset();
     impl->session.reset();
 }
@@ -1055,6 +1081,8 @@ ProbeResult probeServer(const std::string& server, const std::string& adapter, b
 
 bool Client::prepare() {
     auto& s = *impl;
+    if (s.history)
+        return false;
     if (s.origin.host.empty())
         return s.fail("Invalid server address");
     if (!socketSupport())
@@ -1098,6 +1126,11 @@ Response Client::request(const std::string& method, const std::string& path, con
         s.lastError = "Invalid API request";
         return {};
     }
+    if (s.history && (!historyValid() || method != "GET" || !body.empty()))
+        return {};
+    if (method == "POST" && path == "/api/v1/Authentication/Login" && s.generation)
+        clearCookies(); // Never share a new login with an earlier reader.
+    const bool daily = method == "GET" && body.empty() && path == "/api/v1/Internet/Traffic/Me/DailyUsage";
     constexpr std::string_view usage = "/api/v1/Internet/Traffic/Me/Quota?methodId=";
     const bool quotaGet = method == "GET" && body.empty() && path.starts_with(usage) &&
                           path.size() > usage.size() && path.find_first_not_of("0123456789", usage.size()) == path.npos;
@@ -1128,7 +1161,8 @@ Response Client::request(const std::string& method, const std::string& path, con
         // read after a long stall, or broaden the policy to other requests.
         const bool retry = retain && !attempt && method == "GET" && body.empty() &&
                            (error.code == ERROR_WINHTTP_CONNECTION_ERROR ||
-                            (quotaGet && timeout && GetTickCount64() - started < 15000)) &&
+                            (timeout && ((quotaGet && GetTickCount64() - started < 15000) ||
+                                         (daily && GetTickCount64() - started < 45000)))) &&
                            !(cancelled && cancelled());
         if (diagnostic)
             diagnostic(std::string("winhttp phase=") + error.phase + " error=" + std::to_string(error.code) +
@@ -1157,14 +1191,16 @@ Response Client::Impl::requestOnce(const std::string& method, const std::string&
     if (!request)
         return httpError("open");
     DWORD disable = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_AUTHENTICATION;
-    if (disableKeepAlive || quotaRetry)
+    if (disableKeepAlive || quotaRetry || history)
         disable |= WINHTTP_DISABLE_KEEP_ALIVE;
-    int receiveMs = quotaRetry ? 3000 : 0;
+    const bool daily = method == "GET" && path == "/api/v1/Internet/Traffic/Me/DailyUsage";
+    int receiveMs = daily ? 30000 : quotaRetry ? 3000 : 0;
 #ifdef QUOTA_TEST_NO_WLAN
     if (testReceiveTimeoutMs)
         receiveMs = testReceiveTimeoutMs;
 #endif
-    if (receiveMs && !WinHttpSetTimeouts(request.get(), 1000, 1500, 1500, receiveMs))
+    if (receiveMs && !WinHttpSetTimeouts(request.get(), daily ? 4000 : 1000, daily ? 5000 : 1500,
+                                          daily ? 7000 : 1500, receiveMs))
         return httpError("timeouts");
     if (!WinHttpSetOption(request.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disable, sizeof(disable)))
         return httpError("configure");
@@ -1177,7 +1213,7 @@ Response Client::Impl::requestOnce(const std::string& method, const std::string&
         return httpError("pin");
     if (!routeValid())
         return failed("Network changed before request");
-    if (cancelled && cancelled()) {
+    if ((history && parent.expired()) || (cancelled && cancelled())) {
         lastError = "Request cancelled";
         return {};
     }
@@ -1198,6 +1234,8 @@ Response Client::Impl::requestOnce(const std::string& method, const std::string&
     Response response{int(status), {}};
     char buffer[8192];
     for (;;) {
+        if (history && (parent.expired() || (cancelled && cancelled())))
+            return {};
         DWORD read = 0;
         if (!WinHttpReadData(request.get(), buffer, sizeof(buffer), &read))
             return httpError("read", status >= 200 && status < 300);

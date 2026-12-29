@@ -27,7 +27,7 @@ struct Fixture {
     bool auth = true, online = true, foreign = false, missing = false, switchId = false;
     bool foreignAfterQuota = false, walletDenied = false, limitUnknown = false, unavailable = false;
     int shipRequests = 0, quotaRequests = 0;
-    bool usageTimeout = false;
+    bool usageTimeout = false, shipOffline = false;
     int usageDelay = 0, activeDelay = 0, usageStatus = 200;
     std::string additionalIp;
     bool wrongPost = false, emptyProviders = false, rejectDisconnect = false;
@@ -85,6 +85,8 @@ struct Fixture {
         }
         if (path == "Ship") {
             ++shipRequests;
+            if (shipOffline)
+                return {503, {}};
             if (unavailable)
                 return {0, ""};
             return ok({{"name", "Test"}, {"id", 1}, {"serial", "fake"}, {"version", "5.06.004"}});
@@ -725,6 +727,39 @@ void testHire() {
     CHECK(hireRequest("2026-03-01T00:00:+1Z", "2026-04-01T00:00:00Z").empty());
     CHECK(!hireRequest("2028-02-29T00:00:00Z", "2028-03-01T00:00:00Z").empty());
 }
+void testBackgroundUsage() {
+    Fixture f;
+    auto verified = f.run(Action::Tick);
+    const Transport transport = [&](const auto& method, const auto& path, const auto& body) {
+        return f.serve(method, path, body);
+    };
+    UsageReport cache;
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(cache.loaded && !cache.failed && cache.carriers.size() == 1);
+    auto stamp = cache.carriers.front().dailyAsOf;
+    CHECK(!stamp.empty() && cache.carriers.front().days.size() == 1);
+    f.daily = {0, {}, true};
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(cache.timedOut && cache.failed && cache.carriers.front().dailyStale);
+    CHECK(cache.carriers.front().days.front().mb == 2.5 && cache.carriers.front().dailyAsOf == stamp);
+    f.daily = {200, "invalid"};
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(cache.failed && cache.carriers.front().dailyStale && cache.carriers.front().days.size() == 1);
+    cache.merge(fetchUsage(verified, [](auto&, auto&, auto&) { return Response{}; }));
+    CHECK(cache.failed && cache.carriers.front().dailyStale && cache.carriers.front().days.size() == 1);
+    f.daily = {200, R"({"carrierUsage":{"310001":[{"date":"2026-12-21","megabyteUsage":4}]}})"};
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(!cache.failed && !cache.carriers.front().dailyStale && cache.carriers.front().days.front().mb == 4);
+    f.daily = {200, R"({"carrierUsage":{"310001":[]}})"};
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(!cache.failed && cache.carriers.front().days.empty());
+    f.daily = {401, {}};
+    cache.merge(fetchUsage(verified, transport));
+    CHECK(!cache.loaded && cache.carriers.empty());
+    verified.email = "other@example.invalid";
+    CHECK(fetchUsage(verified, transport).invalidAccount);
+    CHECK(f.posts.empty() && f.quotaRequests == 1 && f.unexpected.empty());
+}
 void testQuotaTimeout() {
     Fixture f;
     CHECK(f.run(Action::Usage).usageLoaded);
@@ -821,6 +856,83 @@ void testProtection() {
     h.walletDenied = true;
     auto result = h.run(Action::Wallet);
     CHECK(result.error && result.connected && result.ownerKnown && result.quotaKnown);
+}
+void testRestartNoQuota() {
+    auto interrupt = [](Fixture& f) {
+        CHECK(f.run(Action::Tick).connected);
+        f.core.networkLost();
+        f.shipOffline = true;
+        CHECK(!f.run(Action::Tick).reachable);
+        f.shipOffline = f.online = false;
+        f.stopReason = 2;
+        f.now += 5;
+    };
+    auto confirm = [](Fixture& f) {
+        f.now += 5;
+        f.serverNow = "2026-12-22T03:00:05Z";
+        return f.run(Action::Tick);
+    };
+    Fixture reboot;
+    interrupt(reboot);
+    reboot.auth = false;
+    const auto pending = reboot.run(Action::Tick);
+    CHECK(!pending.connected && !pending.quotaBlocked && !pending.quotaKnown &&
+          pending.debug.find("quotaConflict=recheck") != std::string::npos);
+    CHECK(reboot.posts.size() == 1 && reboot.posts[0] == "Authentication/Login");
+    reboot.now += 2;
+    CHECK(!reboot.run(Action::Refresh).connected && !reboot.core.due());
+    reboot.now += 3;
+    CHECK(reboot.core.due());
+    reboot.serverNow = "2026-12-22T03:00:05Z";
+    CHECK(reboot.run(Action::Tick).connected && reboot.posts.size() == 2 && reboot.posts.back() == "Internet/Login");
+    reboot.now += 15;
+    CHECK(reboot.run(Action::Tick).connected && reboot.posts.size() == 2);
+
+    for (int scenario = 0; scenario < 12; ++scenario) {
+        Fixture f;
+        interrupt(f);
+        if (scenario == 0) f.stopReason = 3;
+        if (scenario == 1) f.mb = f.limit;
+        if (scenario == 2) f.req.options.autoReconnect = false;
+        if (scenario == 3) f.req.options.reserveMB = 1530;
+        CHECK(!f.run(Action::Tick).connected && f.posts.empty());
+        if (scenario == 4) f.req.paused = true;
+        if (scenario == 5) ++f.current;
+        if (scenario == 6) f.req.options.autoReconnect = false;
+        if (scenario == 7) f.mb = f.limit;
+        if (scenario == 8) f.usageTimeout = true;
+        if (scenario == 9) f.foreign = f.online = true;
+        if (scenario == 10) f.limitUnknown = true;
+        if (scenario == 11) f.core.networkLost();
+        CHECK(!confirm(f).connected && f.posts.empty());
+    }
+    for (bool wake : {false, true}) {
+        Fixture invalid;
+        interrupt(invalid);
+        if (wake)
+            invalid.core.networkLost();
+        else
+            invalid.now += 361;
+        CHECK(invalid.run(Action::Tick).quotaBlocked && invalid.posts.empty());
+    }
+    Fixture delayed;
+    interrupt(delayed);
+    CHECK(!delayed.run(Action::Tick).connected);
+    delayed.usageDelay = 61;
+    CHECK(confirm(delayed).quotaBlocked && delayed.posts.empty());
+
+    Fixture stale;
+    interrupt(stale);
+    CHECK(!stale.run(Action::Tick).connected);
+    stale.now += 5;
+    CHECK(stale.run(Action::Tick).quotaBlocked && stale.posts.empty());
+    Fixture rejected;
+    interrupt(rejected);
+    rejected.connect = {400, R"({"detail":"MB quota exceeded"})"};
+    CHECK(!rejected.run(Action::Tick).connected);
+    CHECK(confirm(rejected).quotaBlocked && rejected.posts.size() == 1);
+    rejected.now += 300;
+    CHECK(rejected.run(Action::Tick).quotaBlocked && rejected.posts.size() == 1);
 }
 void testWakeRecovery() {
     for (bool reconnect : {false, true}) {
@@ -1026,8 +1138,10 @@ int main(int argc, char** argv) {
         testDebugTrace();
         testAuth();
         testHire();
+        testBackgroundUsage();
         testQuotaTimeout();
         testProtection();
+        testRestartNoQuota();
         testWakeRecovery();
         testRecovery();
         testResumeAfterManualDisconnect();

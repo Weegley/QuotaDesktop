@@ -255,6 +255,13 @@ class Frame : public wxFrame {
     Clock::time_point checkStarted{}, downloadStarted{};
     Id sampleCarrier = 0, selectedCarrier = 0;
     bool usagePending = false;
+    UsageReport historyReport;
+    std::future<UsageReport> historyJob;
+    std::shared_ptr<std::atomic_bool> historyStop;
+    const std::vector<Carrier>& usageRows() const { return demo ? state.carriers : historyReport.carriers; }
+    void cancelHistory(bool forget);
+    void startHistory();
+    void pollHistory();
     bool dispatchUsage();
     wxStaticText *dailyTitle{}, *dailyNote{};
     wxString dailyMessage;

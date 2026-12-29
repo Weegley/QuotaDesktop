@@ -170,6 +170,8 @@ class Loopback {
             body = R"({"id":25,"description":"Mock link"})";
         } else if (cookie && input.starts_with("GET /api/v1/Carrier/CurrentCarrierId ")) {
             body = "25";
+        } else if (cookie && input.starts_with("GET /api/v1/Internet/Traffic/Me/DailyUsage ")) {
+            body = R"({"carrierUsage":{"25":[]}})";
         } else if (cookie && input.starts_with("GET /api/v1/Internet/Quota/Overview ")) {
             body =
                 R"({"maxNumberOfDevices":2,"mbQuotaEnabled":true,"timeQuotaEnabled":false,"quotaCurrency":"USD"})";
@@ -271,6 +273,33 @@ void exerciseQuotaTimeouts(bool disable, int scenario) {
     quota::Client client(server.origin(), {}, {}, disable);
     prepare(client);
     expect(client, "Authentication/Login", 200, "true", R"({"mock":true})");
+    if (scenario >= 3) {
+        constexpr auto daily = "/api/v1/Internet/Traffic/Me/DailyUsage";
+        auto reader = client.historyReader();
+        require(reader && !reader->prepare() && !reader->request("POST", daily, "{}").status, "read-only reader");
+        const bool body = scenario == 4;
+        const auto before = server.count();
+        server.stallNext(1, body);
+        auto history = std::async(std::launch::async, [&] { return reader->request("GET", daily); });
+        for (int i = 0; i < 200 && server.count() == before; ++i)
+            Sleep(5);
+        require(server.count() == before + 1, "daily request did not start");
+        expect(client, "Authentication/IsLoggedIn", 200, "true");
+        expect(client, "Internet/Traffic/Me/Quota?methodId=25", 200,
+               R"({"carrierId":25,"freeQuotaUsed":12.25,"userBalance":0})");
+        require(history.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready,
+                "background daily request blocked main session");
+        auto recovered = history.get();
+        require(recovered.status == 200 && recovered.body == R"({"carrierUsage":{"25":[]}})" &&
+                server.count() == before + 4, "daily retry or shared cookie");
+        server.stallNext(2, body);
+        auto failed = reader->request("GET", daily);
+        require(failed.timedOut && !failed.status && server.count() == before + 6, "daily retry budget");
+        client.clearCookies();
+        require(!reader->historyValid() && !reader->request("GET", daily).status && server.count() == before + 6,
+                "history reader used after logout");
+        return;
+    }
     if (scenario < 2) {
         const bool body = scenario == 1;
         std::string events;
@@ -650,13 +679,31 @@ void exercise() {
 int main(int argc, char** argv) {
     try {
         Winsock winsock;
+        if (argc == 2 && std::string_view(argv[1]) == "--daily-slow") {
+            // Exercise the production receive timeout, outside the short CI suite.
+            Loopback server;
+            quota::Client client(server.origin());
+            prepare(client);
+            expect(client, "Authentication/Login", 200, "true", R"({"mock":true})");
+            auto reader = client.historyReader();
+            require(bool(reader), "missing history reader");
+            const auto before = server.count();
+            server.stallNext(1);
+            const auto start = GetTickCount64();
+            auto result = reader->request("GET", "/api/v1/Internet/Traffic/Me/DailyUsage");
+            const auto elapsed = GetTickCount64() - start;
+            std::cout << "DailyUsage elapsed ms=" << elapsed << " HTTP=" << result.status << std::endl;
+            require(elapsed >= 29000 && result.status == 200 && server.count() == before + 2,
+                    "production daily timeout or retry");
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--quota-timeouts") {
             // WinHTTP may round a short timeout up to several seconds. Isolate
             // independent cases on their own ports and keep real socket I/O.
             quota::testReceiveTimeoutMs = 250;
             std::vector<std::future<void>> cases;
             for (bool disable : {false, true})
-                for (int scenario = 0; scenario < 3; ++scenario)
+                for (int scenario = 0; scenario < 5; ++scenario)
                     cases.push_back(std::async(std::launch::async, exerciseQuotaTimeouts, disable, scenario));
             for (auto& result : cases)
                 result.get();

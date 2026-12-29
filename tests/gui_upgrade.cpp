@@ -51,6 +51,48 @@ class UpgradeTestApp final : public wxApp, public wxModalDialogHook {
         frame = new Frame(std::move(p), false, true);
         require(!frame->IsShown() && !frame->trafficWriter && !frame->job.valid());
         {
+            // History is display-only. A delayed response may not occupy the
+            // session worker, authorize a connection, or cross a profile reset.
+            auto original = frame->state;
+            auto session = frame->session;
+            frame->session = std::make_shared<Session>(frame->profile());
+            frame->state.authenticated = frame->state.trusted = true;
+            frame->state.carrierId = 25;
+            frame->state.quotaKnown = false;
+            UsageReport first;
+            first.loaded = true;
+            Carrier row;
+            row.id = 25;
+            row.name = "Link";
+            row.days.push_back({"2026-12-21", 12.5});
+            first.carriers.push_back(row);
+            frame->historyReport.merge(first);
+            frame->renderUsage();
+            require(frame->days->GetItemCount() == 1);
+            std::promise<UsageReport> slow;
+            frame->historyStop = std::make_shared<std::atomic_bool>(false);
+            frame->historyJob = slow.get_future();
+            frame->refreshView();
+            require(!frame->busy() && !frame->readStats->IsEnabled());
+            UsageReport failed;
+            failed.timedOut = true;
+            slow.set_value(failed);
+            frame->pollHistory();
+            require(!frame->state.quotaKnown && frame->days->GetItemCount() == 1 &&
+                    frame->dailyNote->GetLabel().Contains("Stale"));
+            std::promise<UsageReport> late;
+            auto stop = frame->historyStop = std::make_shared<std::atomic_bool>(false);
+            frame->historyJob = late.get_future();
+            frame->cancelHistory(true);
+            late.set_value(first);
+            frame->pollHistory();
+            require(stop->load() && !frame->historyJob.valid() && frame->usageRows().empty());
+            frame->state = original;
+            frame->session = session;
+            frame->renderUsage();
+            frame->refreshView();
+        }
+        {
             IP_ADAPTER_UNICAST_ADDRESS entry{};
             entry.DadState = IpDadStatePreferred;
             entry.ValidLifetime = entry.PreferredLifetime = 600;

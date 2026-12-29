@@ -164,8 +164,8 @@ void Frame::build() {
         table(p, z, {{T("Provider", "Канал"), 155}, {T("Used / limit", "Расход / лимит"), 180}, {"%", 150}}, 54);
     totals->Bind(wxEVT_LIST_ITEM_SELECTED, [this](wxListEvent& event) {
         const auto index = event.GetIndex();
-        if (index >= 0 && size_t(index) < state.carriers.size()) {
-            selectedCarrier = state.carriers[index].id;
+        if (index >= 0 && size_t(index) < usageRows().size()) {
+            selectedCarrier = usageRows()[index].id;
             renderDays(index);
         }
     });
@@ -343,7 +343,7 @@ void Frame::build() {
             selectedCarrier = 0;
             renderUsage();
         }
-        usagePending = e.GetSelection() == 2 && !(job.valid() && pending == Action::Usage);
+        usagePending = e.GetSelection() == 2 && (!historyJob.valid() || historyStop->load());
         if (usagePending && !dispatchUsage())
             refreshView();
         e.Skip();
