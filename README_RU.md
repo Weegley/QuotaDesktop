@@ -6,7 +6,9 @@
 
 [English](README.md) · **Русский** · [Сайт программы](https://weegley.github.io/QuotaDesktop/ru/) · [Автопродление](https://weegley.github.io/QuotaDesktop/ru/dualog-session/)
 
-Неофициальный клиент Dualog для экипажа судна. Показывает остаток квоты и время сессии, автоматически продлевает подключение и сообщает о новых устройствах. Расход доступен по каналам и дням. Дополнительный [мониторинг приложений](#мониторинг-на-этом-компьютере) помогает сравнить трафик этого ПК с расходом всех устройств аккаунта. Работает на Windows 10 22H2 и Windows 11 x64.
+Руководства: [Как настроить автопродление сессии Dualog в Windows](https://weegley.github.io/QuotaDesktop/ru/dualog-session/) · [Как контролировать расход трафика Dualog в Windows](https://weegley.github.io/QuotaDesktop/ru/dualog-data-usage/).
+
+Независимый неофициальный клиент Dualog Quota (бывший Crew Connection) для Windows и экипажей судов. Показывает остаток квоты и время сессии, автоматически продлевает подключение и сообщает о новых устройствах. Расход доступен по каналам и дням. Дополнительный [мониторинг приложений](#мониторинг-на-этом-компьютере) помогает сравнить трафик этого ПК с расходом всех устройств аккаунта. Работает на Windows 10 22H2 и Windows 11 x64.
 
 **[Скачать ZIP для Windows x64](https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip)** · [История изменений](CHANGELOG.md) · [Все выпуски](https://github.com/Weegley/QuotaDesktop/releases)
 

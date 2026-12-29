@@ -6,7 +6,9 @@
 
 **English** · [Русский](README_RU.md) · [Website](https://weegley.github.io/QuotaDesktop/)
 
-An independent Dualog client for ship crews on Windows 10 22H2 and Windows 11 x64. Check your remaining quota and session time, renew sessions automatically and track usage by provider and day. Get alerts when a new device connects. Optional [traffic monitoring](#monitoring-this-pc) lets you compare this PC’s application traffic with usage across all devices on the account.
+Guides: [How to automatically renew a Dualog Quota session on Windows](https://weegley.github.io/QuotaDesktop/dualog-session/) · [How to monitor Dualog Quota data usage on Windows](https://weegley.github.io/QuotaDesktop/dualog-data-usage/).
+
+A free, independent Dualog client for Windows 10 22H2 and Windows 11 x64, built for seafarers using Dualog Quota (formerly Crew Connection). The default ship server address is `dualog.pc`. Check your remaining quota and session time, renew sessions automatically and track usage by provider and day. Get alerts when a new device connects. Optional [traffic monitoring](#monitoring-this-pc) lets you compare this PC’s application traffic with usage across all devices on the account.
 
 **[Download portable ZIP for Windows x64](https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip)** · [Changelog](CHANGELOG.md) · [All releases](https://github.com/Weegley/QuotaDesktop/releases)
 

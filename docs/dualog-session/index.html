@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How to automatically renew a Dualog Quota session on Windows — Quota Desktop</title>
+  <meta name="description" content="Configure automatic Dualog session renewal, optional auto login and connection, and troubleshoot the session timer on your ship.">
+  <link rel="canonical" href="https://weegley.github.io/QuotaDesktop/dualog-session/">
+  <link rel="alternate" hreflang="en" href="https://weegley.github.io/QuotaDesktop/dualog-session/">
+  <link rel="alternate" hreflang="ru" href="https://weegley.github.io/QuotaDesktop/ru/dualog-session/">
+  <link rel="alternate" hreflang="x-default" href="https://weegley.github.io/QuotaDesktop/dualog-session/">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="icon" href="../icon.ico">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Quota Desktop">
+  <meta property="og:title" content="How to automatically renew a Dualog Quota session on Windows — Quota Desktop">
+  <meta property="og:description" content="Configure automatic Dualog session renewal, optional auto login and connection, and troubleshoot the session timer on your ship.">
+  <meta property="og:url" content="https://weegley.github.io/QuotaDesktop/dualog-session/">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:image" content="https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="How to automatically renew a Dualog Quota session on Windows — Quota Desktop">
+  <meta name="twitter:description" content="Configure automatic Dualog session renewal, optional auto login and connection, and troubleshoot the session timer on your ship.">
+  <meta name="twitter:image" content="https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png">
+  <style>
+    .guide {max-width: 850px; overflow-wrap: anywhere;}
+    .guide h1 {font-size: clamp(2rem, 5vw, 3rem);}
+    .guide h2 {font-size: 1.5rem; margin: 2rem 0 .8rem;}
+    .guide li {margin-bottom: .65rem;}
+    .guide .app-preview {max-width: 700px; margin: 1.5rem auto;}
+    .guide .app-preview img {max-width: 100%; height: auto;}
+  </style>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "How to automatically renew a Dualog Quota session on Windows",
+  "description": "Configure automatic Dualog session renewal, optional auto login and connection, and troubleshoot the session timer on your ship.",
+  "url": "https://weegley.github.io/QuotaDesktop/dualog-session/",
+  "mainEntityOfPage": "https://weegley.github.io/QuotaDesktop/dualog-session/",
+  "inLanguage": "en",
+  "author": {
+    "@type": "Person",
+    "name": "Weegley",
+    "url": "https://github.com/Weegley"
+  },
+  "publisher": {
+    "@type": "Person",
+    "name": "Weegley",
+    "url": "https://weegley.github.io/"
+  },
+  "image": "https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png",
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "Quota Desktop",
+    "url": "https://weegley.github.io/QuotaDesktop/"
+  }
+}
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header wrap">
+    <a class="brand" href="https://weegley.github.io/QuotaDesktop/">Quota Desktop</a>
+    <nav aria-label="Navigation"><a href="https://weegley.github.io/QuotaDesktop/">Home</a><a href="https://github.com/Weegley/QuotaDesktop/releases/latest">Download</a><a class="language" href="https://weegley.github.io/QuotaDesktop/ru/dualog-session/" lang="ru" hreflang="ru">Русский</a></nav>
+  </header>
+  <main id="main" class="wrap guide">
+    <article class="section">
+      <h1>How to automatically renew a Dualog Quota session on Windows</h1>
+      <p>Quota Desktop is an independent Windows client for Dualog Quota, the crew internet service that replaced Crew Connection. If you normally sign in through the ship’s web portal, you can let Quota Desktop renew your active session without automatically starting new sessions.</p>
+<h2>Configure automatic session renewal</h2><ol><li>Join the ship’s network. Open <strong>Manage</strong>, select your profile and use <strong>Test connection</strong> to confirm the vessel and server before supplying your credentials. The default server address is <code>dualog.pc</code>; use the address supplied on your ship if different. HTTP sends credentials in clear text, so use only a trusted network.</li><li>Sign in and open <strong>Manage → Edit</strong>. Enable <strong>Keep session alive</strong> in the automation settings. Leave <strong>Auto connect</strong> off if you prefer to start each new session manually.</li><li>Set the renewal lead time in the Session settings and save. The default is 300 seconds (five minutes), with a shorter interval for short sessions.</li><li>Open Internet and choose Connect if this PC does not have an active session. You may also connect with the same account through the browser and let Quota Desktop detect it.</li></ol>
+<h2>Check the session and renewal timers</h2><p>The Session field shows the remaining connection time; the renewal countdown shows when the next request is due. With one hour left and a five-minute lead time, the request is due in about 55 minutes. A successful renewal is recorded only after server confirmation.</p>
+<figure class="app-preview"><img src="../screenshots/internet-en.png" width="830" height="698" loading="lazy" alt="Dualog Quota Desktop app showing remaining quota, session timer and renewal countdown"><figcaption>Offline demonstration with fictional data.</figcaption></figure>
+<h2>Why does automatic renewal stop?</h2><p>If the timer is missing, check that the profile matches your network, this PC has a verified active session, and quota remains. Renewal pauses if session ownership or quota cannot be confirmed, or if the allowance is exhausted. It extends the session time, not the amount of data allocated by your ship.</p>
+<p>Disconnect pauses automatic connection until another connection on this PC or an application restart. Logout pauses automatic login until restart. Saved credentials require a successful manual login before automatic login can work. Keep the app running in the tray for renewals; exiting stops the client’s automatic actions.</p>
+      <h2>Related guide</h2><ul><li><a href="https://weegley.github.io/QuotaDesktop/dualog-data-usage/">How to monitor Dualog Quota data usage on Windows</a></li></ul>
+      <p><a class="button primary" href="https://weegley.github.io/QuotaDesktop/">Features and download Quota Desktop</a></p>
+    </article>
+  </main>
+  <footer class="site-footer wrap"><a href="https://weegley.github.io/QuotaDesktop/">Quota Desktop</a><a href="https://github.com/Weegley/QuotaDesktop/blob/main/README.md">Documentation</a><a href="https://weegley.github.io/">All Weegley utilities</a></footer>
+</body>
+</html>

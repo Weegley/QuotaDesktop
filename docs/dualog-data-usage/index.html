@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>How to monitor Dualog Quota data usage on Windows — Quota Desktop</title>
+  <meta name="description" content="Check remaining ship internet quota, identify Windows applications using data and compare account usage with local traffic in Quota Desktop.">
+  <link rel="canonical" href="https://weegley.github.io/QuotaDesktop/dualog-data-usage/">
+  <link rel="alternate" hreflang="en" href="https://weegley.github.io/QuotaDesktop/dualog-data-usage/">
+  <link rel="alternate" hreflang="ru" href="https://weegley.github.io/QuotaDesktop/ru/dualog-data-usage/">
+  <link rel="alternate" hreflang="x-default" href="https://weegley.github.io/QuotaDesktop/dualog-data-usage/">
+  <link rel="stylesheet" href="../style.css">
+  <link rel="icon" href="../icon.ico">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="Quota Desktop">
+  <meta property="og:title" content="How to monitor Dualog Quota data usage on Windows — Quota Desktop">
+  <meta property="og:description" content="Check remaining ship internet quota, identify Windows applications using data and compare account usage with local traffic in Quota Desktop.">
+  <meta property="og:url" content="https://weegley.github.io/QuotaDesktop/dualog-data-usage/">
+  <meta property="og:locale" content="en_US">
+  <meta property="og:locale:alternate" content="ru_RU">
+  <meta property="og:image" content="https://weegley.github.io/QuotaDesktop/screenshots/monitoring-en.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="How to monitor Dualog Quota data usage on Windows — Quota Desktop">
+  <meta name="twitter:description" content="Check remaining ship internet quota, identify Windows applications using data and compare account usage with local traffic in Quota Desktop.">
+  <meta name="twitter:image" content="https://weegley.github.io/QuotaDesktop/screenshots/monitoring-en.png">
+  <style>
+    .guide {max-width: 850px; overflow-wrap: anywhere;}
+    .guide h1 {font-size: clamp(2rem, 5vw, 3rem);}
+    .guide h2 {font-size: 1.5rem; margin: 2rem 0 .8rem;}
+    .guide li {margin-bottom: .65rem;}
+    .guide .app-preview {max-width: 700px; margin: 1.5rem auto;}
+    .guide .app-preview img {max-width: 100%; height: auto;}
+  </style>
+  <script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "TechArticle",
+  "headline": "How to monitor Dualog Quota data usage on Windows",
+  "description": "Check remaining ship internet quota, identify Windows applications using data and compare account usage with local traffic in Quota Desktop.",
+  "url": "https://weegley.github.io/QuotaDesktop/dualog-data-usage/",
+  "mainEntityOfPage": "https://weegley.github.io/QuotaDesktop/dualog-data-usage/",
+  "inLanguage": "en",
+  "author": {
+    "@type": "Person",
+    "name": "Weegley",
+    "url": "https://github.com/Weegley"
+  },
+  "publisher": {
+    "@type": "Person",
+    "name": "Weegley",
+    "url": "https://weegley.github.io/"
+  },
+  "image": "https://weegley.github.io/QuotaDesktop/screenshots/monitoring-en.png",
+  "about": {
+    "@type": "SoftwareApplication",
+    "name": "Quota Desktop",
+    "url": "https://weegley.github.io/QuotaDesktop/"
+  }
+}
+  </script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="site-header wrap">
+    <a class="brand" href="https://weegley.github.io/QuotaDesktop/">Quota Desktop</a>
+    <nav aria-label="Navigation"><a href="https://weegley.github.io/QuotaDesktop/">Home</a><a href="https://github.com/Weegley/QuotaDesktop/releases/latest">Download</a><a class="language" href="https://weegley.github.io/QuotaDesktop/ru/dualog-data-usage/" lang="ru" hreflang="ru">Русский</a></nav>
+  </header>
+  <main id="main" class="wrap guide">
+    <article class="section">
+      <h1>How to monitor Dualog Quota data usage on Windows</h1>
+      <p>When a ship’s internet allowance is shared across your devices, the total reported by Dualog does not tell you which Windows application consumed it. Quota Desktop combines the quota and provider history returned by the ship’s server with optional local traffic monitoring.</p>
+<h2>Check how much internet quota is left</h2><p>Connect to the ship’s Dualog network and sign in with your own account. The Internet tab displays the remaining allowance, current provider and session timer. Open <strong>Data Usage</strong> to see daily usage for the active provider; select another provider to view its history without changing your connection.</p>
+<h2>Find which Windows apps are using data</h2><ol><li>Open <strong>Data Usage → Monitoring → Applications</strong>, enable monitoring and select Apply. This also enables the traffic log. The collector may need administrator approval.</li><li>In <strong>This PC</strong>, use Daily to select a day, or Hourly to inspect a UTC time range. Click an hour to filter the application totals.</li><li>Review received, sent, excluded and counted MB. Select the verified Dualog account or view all accounts on this PC.</li></ol>
+<figure class="app-preview"><img src="../screenshots/monitoring-en.png" width="994" height="857" loading="lazy" alt="Quota Desktop per-application internet data usage and hourly traffic chart on Windows"><figcaption>Application monitoring in the offline demo.</figcaption></figure>
+<h2>Why the Windows and Dualog totals differ</h2><p>The ship’s server counts all devices connected to the account, and its measurements may arrive with a delay. The network adapter includes local traffic, while application totals can exclude directly connected subnets or rules you configure. These exclusions change only the monitor’s totals, not Dualog billing. Compare the same account, provider and UTC interval. A positive difference alone does not prove another device is using the account.</p>
+<h2>Control unexpected usage</h2><p>In general settings you can enable alerts when a new device connects and keep a whitelist of known IP addresses; alerts are optional. The Monitoring panel also lets you restore Windows metered connection mode automatically on the configured network. Metered mode can help limit some background downloads, but it is not a guaranteed traffic block. Check the server’s quota before reconnecting and review the app’s traffic history for unexpected spikes.</p>
+      <h2>Related guide</h2><ul><li><a href="https://weegley.github.io/QuotaDesktop/dualog-session/">How to automatically renew a Dualog Quota session on Windows</a></li></ul>
+      <p><a class="button primary" href="https://weegley.github.io/QuotaDesktop/">Features and download Quota Desktop</a></p>
+    </article>
+  </main>
+  <footer class="site-footer wrap"><a href="https://weegley.github.io/QuotaDesktop/">Quota Desktop</a><a href="https://github.com/Weegley/QuotaDesktop/blob/main/README.md">Documentation</a><a href="https://weegley.github.io/">All Weegley utilities</a></footer>
+</body>
+</html>

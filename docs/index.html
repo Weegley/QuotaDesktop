@@ -3,8 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Quota Desktop — Dualog client for Windows</title>
-  <meta name="description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
+  <title>Quota Desktop — Free Dualog Client for Windows</title>
+  <meta name="description" content="Free portable Dualog Quota client for Windows 10 and 11. Check your ship internet quota, auto-renew sessions, monitor app traffic and get new-device alerts.">
+  <meta name="keywords" content="Dualog client for Windows, Dualog Quota desktop app, Crew Connection for PC, dualog.pc, Dualog automatic session renewal, ship internet data usage">
   <link rel="canonical" href="https://weegley.github.io/QuotaDesktop/">
   <link rel="alternate" hreflang="en" href="https://weegley.github.io/QuotaDesktop/">
   <link rel="alternate" hreflang="ru" href="https://weegley.github.io/QuotaDesktop/ru/">
@@ -13,16 +14,16 @@
   <link rel="stylesheet" href="style.css">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Quota Desktop">
-  <meta property="og:title" content="Quota Desktop — Dualog client for Windows">
-  <meta property="og:description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
+  <meta property="og:title" content="Quota Desktop — Free Dualog Client for Windows">
+  <meta property="og:description" content="Free portable Dualog Quota client for Windows 10 and 11. Check your ship internet quota, auto-renew sessions, monitor app traffic and get new-device alerts.">
   <meta property="og:url" content="https://weegley.github.io/QuotaDesktop/">
   <meta property="og:locale" content="en_US">
   <meta property="og:locale:alternate" content="ru_RU">
   <meta property="og:image" content="https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png">
   <meta property="og:image:alt" content="Quota Desktop showing the active provider, remaining data and time to renewal">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Quota Desktop — Dualog client for Windows">
-  <meta name="twitter:description" content="Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.">
+  <meta name="twitter:title" content="Quota Desktop — Free Dualog Client for Windows">
+  <meta name="twitter:description" content="Free portable Dualog Quota client for Windows 10 and 11. Check your ship internet quota, auto-renew sessions, monitor app traffic and get new-device alerts.">
   <meta name="twitter:image" content="https://weegley.github.io/QuotaDesktop/screenshots/internet-en.png">
   <script type="application/ld+json">
 {
@@ -36,7 +37,7 @@
     "price": "0",
     "priceCurrency": "USD"
   },
-  "description": "Track your Dualog quota, renew sessions automatically and get alerts when a new device connects to your account. Free portable app for Windows 10 and 11 x64.",
+  "description": "Free portable Dualog Quota client for Windows 10 and 11. Check your ship internet quota, auto-renew sessions, monitor app traffic and get new-device alerts.",
   "url": "https://weegley.github.io/QuotaDesktop/",
   "sameAs": "https://github.com/Weegley/QuotaDesktop",
   "downloadUrl": "https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip",
@@ -60,9 +61,9 @@
     <section class="hero" aria-labelledby="intro-title">
       <div class="hero-copy">
         <p class="eyebrow">Windows · Free · Open source</p>
-        <h1 id="intro-title">Quota Desktop <span>Dualog for ship crews.</span></h1>
-        <p class="lead">Track your Dualog quota, renew sessions automatically and see which apps use data on this PC.</p>
-        <p>Check the current provider, compare daily usage and get notified when a new device connects to your account.</p>
+        <h1 id="intro-title">Quota Desktop <span>Dualog client for Windows.</span></h1>
+        <p class="lead">A free, independent desktop client for Dualog Quota, the crew internet service formerly known as Crew Connection. Check your quota, renew sessions automatically and monitor which Windows apps use data.</p>
+        <p>Use your ship’s existing Dualog account and server (the default address is <code>dualog.pc</code>). The portable app runs on Windows 10 22H2 and Windows 11 x64 without installation.</p>
         <div class="actions"><a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Download ZIP for x64 <span aria-hidden="true">↓</span></a>
           <a class="button" href="https://github.com/Weegley/QuotaDesktop">Source code <span aria-hidden="true">↗</span></a>
         </div>
@@ -132,7 +133,7 @@
     </section>
     <section class="section formats">
       <div><p class="eyebrow">Windows x64</p><h2>What you need</h2>
-        <p>Quota Desktop is an independent client. It requires access to a Dualog installation on board.</p></div>
+        <p>Quota Desktop is an independent, unofficial client, not affiliated with Dualog. It requires access to an existing Dualog Quota installation on board. For the official service, see <a href="https://dualog.com/quota/">Dualog Quota</a>.</p></div>
       <table><tbody>
         <tr><th scope="row">System</th><td>Windows 10 22H2 or Windows 11, x64</td></tr>
         <tr><th scope="row">Network</th><td>Access to the ship’s Dualog server</td></tr>
@@ -144,13 +145,14 @@
       <div><p class="eyebrow">FAQ</p><h2>Sessions and accounts</h2></div>
       <div>
         <details><summary>Why does app usage differ from my Dualog total?</summary><p>Dualog counts all devices on the account. The adapter counter includes local traffic on this PC. App totals reflect your exclusions, which do not change the server quota. Compare the same account and time range in UTC.</p></details>
-        <details><summary>Can I renew a session without Auto connect?</summary><p>Yes. Enable Keep session alive in the profile. Auto connect controls whether the app starts a new session. Renewal only needs an active session and available quota.</p></details>
+        <details><summary>Can I renew a session without Auto connect?</summary><p>Yes. Enable Keep session alive in the profile. Auto connect controls whether the app starts a new session. Renewal only needs an active session and available quota. <a href="dualog-session/">Set up automatic Dualog session renewal</a>.</p></details>
         <details><summary>What happens when I disconnect?</summary><p>Disconnect pauses automatic connections until you reconnect on this PC or restart the app. Minimizing to the system tray keeps the app running.</p></details>
         <details><summary>Can renewal add data to my plan?</summary><p>No. Renewal extends the session timer. Your allowance and reset date come from the ship’s server. The app stops renewing when the quota is exhausted.</p></details>
         <details><summary>Does monitoring work in the system tray?</summary><p>Yes. Application monitoring continues in the tray when enabled. Alerts use the regular device checks. With traffic logging enabled, Quota Desktop also looks up NetBIOS names in the background and saves available names in a separate CSV column.</p></details>
         <details><summary>Where is my password stored?</summary><p>If you save it, Windows protects it with DPAPI for your user account. HTTP sends credentials in clear text. Only sign in on a trusted network.</p></details>
       </div>
     </section>
+    <section class="section" id="guides"><h2>Guides and troubleshooting</h2><ul><li><a href="dualog-session/">How to automatically renew a Dualog Quota session on Windows</a></li><li><a href="dualog-data-usage/">How to monitor Dualog Quota data usage on Windows</a></li></ul></section>
     <section class="download-banner">
       <div><h2>Download Quota Desktop</h2><p>Run the EXE directly. Optional application monitoring may require administrator approval.</p></div>
       <a class="button primary" href="https://github.com/Weegley/QuotaDesktop/releases/latest/download/QuotaDesktop-Windows-x64.zip">Download ZIP for x64 <span aria-hidden="true">↓</span></a>
