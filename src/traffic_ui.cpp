@@ -231,12 +231,13 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 trafficInterrupted = true;
             trafficAdapter = result->physicalAdapter;
         }
+        const Id observedUtc = std::time(nullptr);
         bool comparisonActive = false;
         if (appsEnabled()) {
             const bool sameAdapter = appAdapter.empty() || appAdapter == monitorAdapter();
             comparisonActive = sameAdapter && own() && state.connected && !appAccount.key.empty() &&
                                !trafficAdapter.empty() && trafficAdapter == monitorAdapter();
-            appTimeline.select(std::time(nullptr), sameAdapter && own() && state.connected ? appAccount : AppAccount{});
+            appTimeline.select(observedUtc, sameAdapter && own() && state.connected ? appAccount : AppAccount{});
         }
         // Profile changes must be visible even before authentication. The whitelist
         // itself is always looked up by the separate verified account key above.
@@ -280,6 +281,15 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                 input.sleepMs = static_cast<Id>(*bias);
         }
         auto output = traffic.update(input, restartSample ? &*restartSample : nullptr);
+        if (startupApps.waiting()) {
+            if (paired && restartSample && output.restartAccountConfirmed && !output.restoration.quotaError &&
+                !output.restoration.adapterError)
+                // The quota reading may precede the UI sign-in by several seconds.
+                finishStartupApps(observedUtc);
+            else if (paired || !restartSample || !restartSample->session || stop || trafficInterrupted ||
+                     input.resumed || (result && state.ownerKnown && (!state.connected || state.foreign)))
+                finishStartupApps();
+        }
         if (paired && restartSample) {
             debugLog->add("traffic checkpoint restore" + checkpointDetails(output.restoration) +
                           " sampleUtc=" + std::to_string(restartSample->utc) +

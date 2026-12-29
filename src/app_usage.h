@@ -58,6 +58,34 @@ using AppMinutes = std::map<std::pair<Id, AppAccount>, AppMinute>;
 void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclusion>& rules, Id now,
                     const AppTimeline& timeline = {}, const AppTimeline& networks = {},
                     const SubnetTimeline& subnets = {});
+// Only the first collector run can bridge a verified restart. Keep early flows
+// in memory until the decision, never write an unassigned copy first.
+class StartupApps {
+    struct Pending {
+        AppBatch batch;
+        Id utc;
+        std::vector<Exclusion> rules;
+    };
+    std::vector<Pending> pending;
+    size_t flows = 0;
+    Id start = 0, last = 0, through = 0;
+    std::string expected, network;
+    AppTimeline restored;
+    std::vector<Exclusion> earlyRules;
+    void process(AppMinutes& minutes, AppBatch batch, const std::vector<Exclusion>& rules, Id utc,
+                 const AppTimeline& accounts, const AppTimeline& networks, const SubnetTimeline& subnets,
+                 const std::vector<Exclusion>& capturedRules);
+
+public:
+    bool waiting() const { return start && !through; }
+    void begin(Id utc, const TrafficCheckpoint& saved, const std::string& adapter, const std::string& net);
+    bool valid(Id utc, const std::string& net) const;
+    void drain(AppMinutes& minutes, AppBatch batch, const std::vector<Exclusion>& rules, Id utc,
+               const AppTimeline& accounts, const AppTimeline& networks, const SubnetTimeline& subnets);
+    bool resolve(AppMinutes& minutes, const AppTimeline& accounts, const AppTimeline& networks,
+                 const SubnetTimeline& subnets, Id confirmed = 0, const AppAccount& account = {},
+                 const std::vector<Exclusion>& rules = {});
+};
 struct AppRange {
     Id day = 0;              // UTC midnight
     int days = 0;            // zero for hourly bars

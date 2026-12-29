@@ -125,7 +125,79 @@ static void localTraffic() {
     disabled.add(batch, monitoringExclusions("", false));
     assert(disabled.apps.at("sync.exe").counted() == 511);
 }
+static void startupAttribution() {
+    const AppAccount owner{std::string(64, 'a'), "user"};
+    const AppAccount other{std::string(64, 'b'), "other"};
+    TrafficCheckpoint saved{};
+    saved.session = 12;
+    saved.utc = 90;
+    saved.guid = "nic";
+    saved.accountKey = owner.key;
+    const auto rules = exclusions("local.exe|accounts=" + owner.key + "\nlocal.exe@192.0.2.1|accounts=" + owner.key);
+    AppTimeline accounts, networks;
+    accounts.select(119, {});
+    networks.select(110, {"net", {}});
+    AppBatch first;
+    first.running = true;
+    first.lost = 2;
+    first.lostBuffers = 1;
+    first.flows = {{"web.exe", "", "", 3064, 467, 60, 119}, {"local.exe", "", "192.0.2.1", 157, 50, 60, 119}};
+    auto begin = [&] {
+        StartupApps startup;
+        startup.begin(119, saved, "nic", "net");
+        assert(startup.waiting() && startup.valid(178, "net") && !startup.valid(179, "net"));
+        assert(!startup.valid(118, "net") && !startup.valid(120, "other"));
+        return startup;
+    };
+    auto startup = begin();
+    AppMinutes minutes;
+    startup.drain(minutes, first, rules, 119, accounts, networks, {});
+    assert(minutes.empty());
+    accounts.select(125, owner); // The UI observes sign-in after the server reading at 120.
+    assert(startup.resolve(minutes, accounts, networks, {}, 125, owner, rules));
+    const auto& result = minutes.at({60, owner});
+    assert(minutes.size() == 1 && result.lost == 2 && result.buffers == 1);
+    assert(result.apps.at("web.exe").counted() == 3531 && result.apps.at("local.exe").excluded == 207);
+    AppBatch late;
+    late.flows = {{"local.exe", "", "", 5, 0, 120, 125}, {"local.exe", "", "", 7, 0, 120, 126},
+                  {"local.exe", "", "", 11, 0, 60, 118}, {"local.exe", "", "", 13, 0, 120, 0}};
+    startup.drain(minutes, late, {}, 127, accounts, networks, {});
+    assert(minutes.at({120, owner}).apps.at("local.exe").excluded == 5);
+    assert(minutes.at({120, owner}).apps.at("local.exe").counted() == 7);
+    assert(minutes.at({60, {}}).apps.at("local.exe").counted() == 11);
+    assert(minutes.at({120, {}}).apps.at("local.exe").counted() == 13);
+    AppBatch tail;
+    tail.error = ERROR_CANCELLED;
+    tail.flows.push_back({"web.exe", "", "", 21, 3, 120, 123});
+    startup.drain(minutes, std::move(tail), {}, 128, accounts, networks, {});
+    assert(minutes.at({120, owner}).apps.at("web.exe").counted() == 24);
+    assert(!startup.resolve(minutes, accounts, networks, {}, 125, owner, rules));
+    assert(minutes.at({60, owner}).apps.at("web.exe").counted() == 3531);
+    for (int scenario = 0; scenario < 5; ++scenario) {
+        auto failed = begin();
+        AppMinutes fallback;
+        failed.drain(fallback, first, rules, 119, {}, networks, {});
+        if (scenario == 0)
+            failed.resolve(fallback, {}, networks, {}); // stop or profile change
+        else if (scenario == 1)
+            assert(!failed.resolve(fallback, {}, networks, {}, 120, other));
+        else {
+            AppBatch trigger;
+            trigger.waiting = scenario == 3;
+            if (scenario == 4)
+                trigger.flows.resize(8192, {"extra.exe", "", "", 1, 0, 120, 120});
+            failed.drain(fallback, std::move(trigger), rules, scenario == 2 ? 179 : 120, {}, networks, {});
+        }
+        assert(!failed.waiting() && !failed.resolve(fallback, {}, networks, {}, 120, owner));
+        const auto& unassigned = fallback.at({60, {}});
+        assert(unassigned.apps.at("web.exe").counted() + unassigned.apps.at("local.exe").counted() == 3738);
+        assert(unassigned.lost == 2 && unassigned.buffers == 1 && !fallback.contains({60, owner}));
+        if (scenario == 4)
+            assert(fallback.at({120, {}}).apps.at("extra.exe").counted() == 8192);
+    }
+}
 int main() {
+    startupAttribution();
     localTraffic();
     scopedExclusions();
     {

@@ -184,6 +184,9 @@ class Frame : public wxFrame {
     DestinationDns appDns;
     AppCollector collector;
     AppMinutes appMinutes;
+    StartupApps startupApps;
+    Clock::time_point startupDeadline{};
+    void finishStartupApps(Id confirmed = 0);
     AppTimeline appTimeline, appNetworks;
     SubnetTimeline appSubnets;
     void observeAppNetwork(Id utc, const std::string& adapter, bool excludeLocal);

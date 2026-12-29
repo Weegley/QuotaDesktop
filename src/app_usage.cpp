@@ -10,6 +10,8 @@
 #include <ctime>
 #include <cmath>
 #include <algorithm>
+#include <iterator>
+#include <utility>
 
 namespace quota {
 using json = nlohmann::json;
@@ -254,6 +256,78 @@ void accumulateApps(AppMinutes& samples, AppBatch batch, const std::vector<Exclu
         sample.account = stamp.second;
         sample.add(part, rules, networks, subnets);
     }
+}
+void StartupApps::begin(Id utc, const TrafficCheckpoint& saved, const std::string& adapter, const std::string& net) {
+    if (!saved.session || saved.accountKey.empty() || adapter.empty() || saved.guid != adapter || net.empty() ||
+        utc < saved.utc || utc <= 0)
+        return;
+    start = last = utc;
+    expected = saved.accountKey;
+    network = net;
+}
+bool StartupApps::valid(Id utc, const std::string& net) const {
+    return start && net == network && utc >= last && (through || utc - start < 60);
+}
+bool StartupApps::resolve(AppMinutes& minutes, const AppTimeline& accounts, const AppTimeline& networks,
+                          const SubnetTimeline& subnets, Id confirmed, const AppAccount& account,
+                          const std::vector<Exclusion>& rules) {
+    const bool accepted = waiting() && account.key == expected && confirmed >= last && confirmed - start < 60;
+    if (accepted) {
+        last = through = confirmed;
+        // A dedicated collector was started in this second. No earlier flow qualifies.
+        restored.select(start - 1, account);
+        earlyRules = rules;
+    } else {
+        start = through = 0;
+        earlyRules.clear();
+        restored = {};
+    }
+    auto batches = std::exchange(pending, {});
+    flows = 0;
+    for (auto& item : batches)
+        process(minutes, std::move(item.batch), item.rules, item.utc, accounts, networks, subnets, item.rules);
+    return accepted;
+}
+void StartupApps::drain(AppMinutes& minutes, AppBatch batch, const std::vector<Exclusion>& rules, Id utc,
+                        const AppTimeline& accounts, const AppTimeline& networks, const SubnetTimeline& subnets) {
+    if (waiting()) {
+        if (utc >= last && utc - start < 60 && !batch.error && !batch.waiting &&
+            pending.size() < 60 && batch.flows.size() <= 8192 - flows) {
+            last = utc;
+            flows += batch.flows.size();
+            pending.push_back({std::move(batch), utc, rules});
+            return;
+        }
+        resolve(minutes, accounts, networks, subnets);
+    }
+    if (through && (utc < last || utc - through > 120))
+        resolve(minutes, accounts, networks, subnets);
+    last = utc;
+    process(minutes, std::move(batch), rules, utc, accounts, networks, subnets, earlyRules);
+}
+void StartupApps::process(AppMinutes& minutes, AppBatch batch, const std::vector<Exclusion>& rules, Id utc,
+                          const AppTimeline& accounts, const AppTimeline& networks, const SubnetTimeline& subnets,
+                          const std::vector<Exclusion>& capturedRules) {
+    if (through) {
+        // ETW can deliver the first seconds after login. Split by capture time, not
+        // arrival time. A legacy whole-minute bucket must fit entirely inside the window.
+        AppBatch early;
+        auto outside = std::partition(batch.flows.begin(), batch.flows.end(), [&](const AppFlow& flow) {
+            const Id at = flow.secondUtc ? flow.secondUtc : flow.minuteUtc;
+            const Id span = flow.secondUtc ? 1 : 60;
+            return at < start || at > through - (span - 1) || !accounts.at(at, span).key.empty();
+        });
+        early.flows.assign(std::make_move_iterator(outside), std::make_move_iterator(batch.flows.end()));
+        batch.flows.erase(outside, batch.flows.end());
+        if (utc >= start && utc <= through && accounts.at(utc, 1).key.empty()) {
+            early.running = std::exchange(batch.running, false);
+            early.lost = std::exchange(batch.lost, 0);
+            early.lostBuffers = std::exchange(batch.lostBuffers, 0);
+        }
+        accumulateApps(minutes, std::move(early), capturedRules, utc, restored, networks, subnets);
+    }
+    // Heartbeats and ETW loss counters always stay in exactly one batch.
+    accumulateApps(minutes, std::move(batch), rules, utc, accounts, networks, subnets);
 }
 TrafficRow AppMinute::encode(const std::string& adapter) const {
     json list = json::object();

@@ -29,6 +29,10 @@ wxString winError(unsigned long code) {
 
 namespace {
 std::string monitoredNetwork(const std::string& adapter) {
+#ifdef QUOTA_GUI_UPGRADE_TEST
+    if (adapter == "{A}")
+        return "test-network";
+#endif
     MIB_IF_ROW2 row{};
     GUID id{};
     if (adapter.size() != 38 || FAILED(CLSIDFromString(W(adapter).wc_str(), &id)) ||
@@ -188,6 +192,17 @@ void Frame::observeAppNetwork(Id utc, const std::string& adapter, bool excludeLo
     appNetworks.observe(utc, {network, {}});
     appSubnets.observe(utc, std::move(snapshot));
 }
+void Frame::finishStartupApps(Id confirmed) {
+    const bool waiting = startupApps.waiting();
+    if (confirmed && (!waiting || Clock::now() >= startupDeadline || !appsEnabled() ||
+                      cachedRules != prefs.appRules || cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic ||
+                      !startupApps.valid(std::time(nullptr), monitoredNetwork(appAdapter))))
+        confirmed = 0;
+    const bool restored = startupApps.resolve(appMinutes, appTimeline, appNetworks, appSubnets, confirmed,
+                                               appAccount, appFilters);
+    if (waiting)
+        debugLog->add(restored ? "app startup account=restored" : "app startup account=unconfirmed");
+}
 void Frame::monitorApps(bool stop, bool elevate) {
     if (demo)
         return;
@@ -202,6 +217,8 @@ void Frame::monitorApps(bool stop, bool elevate) {
             cachedRules != prefs.appRules || cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic;
         if (appAdapter != target || elevate || rulesChanged) {
             if (!appAdapter.empty()) {
+                if (startupApps.waiting())
+                    finishStartupApps();
                 const bool restart = appAdapter != target || elevate;
                 if (restart)
                     collector.stop();
@@ -210,7 +227,9 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     record(2, T("Collector stopped: ", "Сборщик остановлен: ") + winError(tail.error));
                     ++tail.lostBuffers;
                 }
-                accumulateApps(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks, appSubnets);
+                // stop() can deliver delayed events from the verified startup window.
+                startupApps.drain(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks, appSubnets);
+                finishStartupApps();
                 flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
@@ -248,6 +267,10 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 collector.start(target, elevate, scheduled, scheduled && !changed);
 #endif
                 appAdapter = target;
+                if (restartSample && startupDeadline == Clock::time_point{} && !elevate) {
+                    startupDeadline = Clock::now() + 60s;
+                    startupApps.begin(utc, *restartSample, target, monitoredNetwork(target));
+                }
             }
         }
         if (target.empty()) {
@@ -292,7 +315,10 @@ void Frame::monitorApps(bool stop, bool elevate) {
                     T(" • DNS names awaiting resolution ", " • Имена без IP-адреса ") + std::to_string(missing);
         }
         // A final batch can contain flows captured just before the adapter went down.
-        accumulateApps(appMinutes, std::move(batch), appFilters, utc, appTimeline, appNetworks, appSubnets);
+        if (startupApps.waiting() &&
+            (Clock::now() >= startupDeadline || !startupApps.valid(utc, monitoredNetwork(target))))
+            finishStartupApps();
+        startupApps.drain(appMinutes, std::move(batch), appFilters, utc, appTimeline, appNetworks, appSubnets);
         if (!appRunning) {
             appDns.reset();
             for (auto& rule : appFilters)

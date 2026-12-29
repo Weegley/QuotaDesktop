@@ -1,3 +1,13 @@
+## v1.1.29
+
+### What's new
+
+- Application monitoring now holds startup events in memory for up to 60 seconds while verifying the previous Dualog session. Unconfirmed traffic stays unassigned.
+
+### Что нового
+
+- При запуске мониторинг приложений до 60 секунд хранит события в памяти. Если прежняя сессия Dualog подтверждена, ранний трафик учитывается на том же аккаунте. Иначе он остаётся без привязки.
+
 ## v1.1.29.36
 
 > [v1.1.29.36](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.29.36)
