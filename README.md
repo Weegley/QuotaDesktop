@@ -97,6 +97,8 @@ Open **Data Usage → Monitoring**. Both features are off by default.
 
 **Apply** next to **Close** saves the current tab. An asterisk marks tabs with unsaved changes.
 
+On supported Windows 11 systems, **Mobile hotspot ≈** shows connected clients’ IPv4 traffic on the selected shared adapter. Received and sent are from the clients’ perspective. **Excluded** includes exchanges with this PC and on-link networks. **Counted** estimates traffic routed through the selected uplink gateway. It is separate from the application chart and totals. Do not add it to the adapter counter. The collector uses Windows Packet Monitor, stores only per-minute totals, and needs an active hotspot with identifiable clients. IPv6 and traffic before detection are not included. Routes do not establish what Dualog bills.
+
 The updated collector shows dedicated `svchost.exe` services on separate rows. Shared or unidentified services and older records stay under **svchost.exe (unattributed)**. An exclusion for `svchost.exe` covers all these rows.
 
 ### Application traffic exclusions

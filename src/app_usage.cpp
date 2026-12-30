@@ -182,6 +182,14 @@ void AppMinute::add(const AppBatch& batch, const std::vector<Exclusion>& rules, 
     buffers += batch.lostBuffers;
     sampled |= batch.running || !batch.flows.empty() || lost || buffers;
     for (auto& flow : batch.flows) {
+        if (flow.app == hotspotKey || flow.app == hotspotLocalKey) {
+            auto& entry = apps[hotspotKey];
+            entry.rx += flow.received;
+            entry.tx += flow.sent;
+            if (flow.app == hotspotLocalKey)
+                entry.excluded += flow.received + flow.sent;
+            continue;
+        }
         // A colon cannot occur in a Windows executable basename. Only the collector
         // adds this suffix, and executable-wide rules must still apply to every service.
         const bool service = flow.app.starts_with("svchost.exe:");
@@ -330,17 +338,15 @@ void StartupApps::process(AppMinutes& minutes, AppBatch batch, const std::vector
     accumulateApps(minutes, std::move(batch), rules, utc, accounts, networks, subnets);
 }
 TrafficRow AppMinute::encode(const std::string& adapter) const {
-    json list = json::object();
-    for (auto& [name, data] : apps)
-        list[name] = {data.rx, data.tx, data.excluded};
-    return {utcTime(utc), json{{"account", account.key},
-                               {"label", account.label},
-                               {"minute", utc},
-                               {"adapter", adapter},
-                               {"lost", lost},
-                               {"buffers", buffers},
-                               {"apps", list}}
-                              .dump()};
+    json row{{"account", account.key}, {"label", account.label}, {"minute", utc}, {"adapter", adapter},
+             {"lost", lost}, {"buffers", buffers}, {"apps", json::object()}};
+    // Older readers sum everything in apps, so keep this observation outside it.
+    auto& list = row["apps"];
+    for (const auto& [name, data] : apps) {
+        auto& field = name == hotspotKey ? row["hotspot"] : list[name];
+        field = {data.rx, data.tx, data.excluded};
+    }
+    return {utcTime(utc), row.dump()};
 }
 // Dualog deltas cover the account, including its other devices. A Windows
 // counter interval crossing a session boundary belongs only in the PC total.
@@ -438,17 +444,28 @@ static void readDay(AppReport& out, const std::filesystem::path& dir, int index,
             out.known[slot] = true;
             if (included(hour))
                 out.incomplete |= row.at("lost") != 0 || row.at("buffers") != 0;
-            for (auto& [name, v] : row.at("apps").items()) {
+            auto& entries = row.at("apps");
+            if (row.contains("hotspot")) {
+                if (entries.contains(hotspotKey))
+                    out.incomplete = true;
+                entries[hotspotKey] = std::move(row.at("hotspot"));
+            }
+            for (auto& [name, v] : entries.items()) {
                 if (!v.is_array() || v.size() != 3 || !v[0].is_number_unsigned() || !v[1].is_number_unsigned() ||
                     !v[2].is_number_unsigned())
                     throw std::runtime_error("Bytes");
                 AppBytes delta{v[0].get<uint64_t>(), v[1].get<uint64_t>(), v[2].get<uint64_t>()};
                 if (delta.rx > UINT64_MAX - delta.tx || delta.excluded > delta.rx + delta.tx)
                     throw std::runtime_error("Total");
-                out.bars[slot] += delta.counted();
+                // The private side can also contain local application traffic.
+                // Never add a second observation to the application chart or totals.
+                if (name != hotspotKey)
+                    out.bars[slot] += delta.counted();
                 if (!included(hour))
                     continue;
-                auto& a = out.totals[name];
+                if (name == hotspotKey && !out.hotspot)
+                    out.hotspot.emplace();
+                auto& a = name == hotspotKey ? *out.hotspot : out.totals[name];
                 a.rx += delta.rx;
                 a.tx += delta.tx;
                 a.excluded += delta.excluded;

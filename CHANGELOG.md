@@ -1,3 +1,15 @@
+## v1.1.30
+
+### What's new
+
+- Monitoring now shows mobile hotspot clients’ IPv4 traffic separately on supported Windows 11 PCs. Local exchanges are excluded from the external estimate. Hotspot traffic is not added to the application total or chart.
+- Update the traffic collector when prompted to enable hotspot monitoring.
+
+### Что нового
+
+- В мониторинге появилась отдельная строка для IPv4-трафика клиентов мобильного хотспота на поддерживаемых ПК с Windows 11. Локальный обмен исключается из оценки внешнего расхода. Трафик хотспота не прибавляется к сумме и графику приложений.
+- Для учёта хотспота подтвердите обновление сборщика трафика при запросе.
+
 ## v1.1.29.37
 
 > [v1.1.29.37](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.29.37)

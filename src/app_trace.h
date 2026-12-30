@@ -9,6 +9,9 @@
 #include <vector>
 
 namespace quota {
+// Reserved keys cannot collide with Windows executable basenames.
+inline constexpr char hotspotKey[] = ":hotspot";
+inline constexpr char hotspotLocalKey[] = ":hotspot-local";
 struct AppFlow {
     std::string app, local, remote;
     std::uint64_t received = 0, sent = 0;

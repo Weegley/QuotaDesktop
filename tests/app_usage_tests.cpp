@@ -342,13 +342,21 @@ int main() {
                   {"app.exe", "", "", 13, 0, 7320, 7331},
                   {"app.exe", "", "", 14, 0, 7320},
                   {"app.exe", "", "", 15, 0, 7260}};
+    late.flows.push_back({hotspotKey, "", "", 101, 31, 7320, 7329});
+    late.flows.push_back({hotspotLocalKey, "", "", 41, 9, 7320, 7329});
+    late.flows.push_back({hotspotKey, "", "", 20, 8, 7320, 7331});
+    late.flows.push_back({hotspotKey, "", "", 7, 2, 7320, 7330});
     AppMinutes split;
     accumulateApps(split, std::move(late), rules, 7400, timeline);
     assert(split.size() == 4);
     {
         TrafficWriter writer(dir, true);
-        for (const auto& [stamp, minute] : split)
-            writer.enqueue(minute.encode("adapter"));
+        for (const auto& [stamp, minute] : split) {
+            auto row = minute.encode("adapter");
+            assert(row.at(1).find(hotspotKey) == std::string::npos);
+            assert((row.at(1).find("\"hotspot\"") != std::string::npos) == minute.apps.contains(hotspotKey));
+            writer.enqueue(std::move(row));
+        }
         TrafficRow sample(32);
         sample[0] = utcTime(7400);
         sample[1] = "Sample";
@@ -371,6 +379,11 @@ int main() {
     assert(one.adapterMB == 2 && one.quotaMB == 4 && two.adapterMB == 6 && two.quotaMB == 9);
     assert(unknown.totals.at("old.exe").counted() == 3 && unknown.adapterMB == 3.02 && unknown.quotaMB == 8.2);
     assert(unknown.totals.at("app.exe").counted() == 26 && unknown.incomplete);
+    assert(one.hotspot && one.hotspot->counted() == 132 && one.hotspot->excluded == 50);
+    assert(two.hotspot && two.hotspot->counted() == 28);
+    assert(unknown.hotspot && unknown.hotspot->counted() == 9);
+    assert(all.hotspot && all.hotspot->rx == 169 && all.hotspot->tx == 50 &&
+           all.hotspot->peak == 169 && all.hotspot->peakUtc == 7320 && !all.totals.contains(hotspotKey));
     assert(all.totals.at("app.exe").counted() == 65 && all.totals.at("app.exe").peak == 50);
     auto partial = readApps(dir, {0, 0, 1, 2});
     assert(partial.bars[0] == 71 && !partial.incomplete && !partial.adapterKnown && !partial.quotaKnown);

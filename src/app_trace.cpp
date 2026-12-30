@@ -9,6 +9,7 @@
 #include <shellapi.h>
 
 #include "app_trace.h"
+#include "hotspot.h"
 #include "collector_task.h"
 #include <algorithm>
 #include <atomic>
@@ -16,6 +17,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <utility>
 
@@ -361,6 +363,27 @@ struct Reporter {
         return written == headerSize + length;
     }
 
+    bool hotspot(HotspotCapture& capture) {
+        ULONG error{};
+        auto rows = capture.drain(error);
+        if (error)
+            ++buffers;
+        for (const auto& [stamp, bytes] : rows) {
+            auto emit = [&](const char* key, uint64_t rx, uint64_t tx) {
+                if (!rx && !tx)
+                    return true;
+                Message message{rx, tx, 0, 0, {}, {}, -stamp};
+                auto size = DWORD(std::strlen(key));
+                std::memcpy(message.app, key, size);
+                return send(message, size, 1);
+            };
+            if (!emit(hotspotKey, bytes.rx, bytes.tx) ||
+                !emit(hotspotLocalKey, bytes.localRx, bytes.localTx))
+                return false;
+        }
+        return true;
+    }
+
     bool flush(Consumer& data, const EVENT_TRACE_PROPERTIES& stats) {
         lost += ULONG(stats.EventsLost - previousLost);
         buffers += ULONG(stats.RealTimeBuffersLost - previousBuffers);
@@ -496,6 +519,11 @@ DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter, bool services) {
             return error;
         if (!reporter.send(ready, 0, 0))
             return ERROR_BROKEN_PIPE;
+        // A mismatched scheduled client uses the legacy handshake. It would
+        // treat hotspot records as ordinary processes and double count them.
+        std::optional<HotspotCapture> hotspot;
+        if (services)
+            hotspot.emplace(adapter);
         auto next = GetTickCount64() + 1000;
         while (!stopRequested(parent, pipe, 100)) {
             auto result = trace.result.load();
@@ -510,7 +538,12 @@ DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter, bool services) {
                 break;
             if (DWORD error = ControlTraceW(trace.session, nullptr, &trace.props.info, EVENT_TRACE_CONTROL_QUERY))
                 return error;
-            if (!reporter.flush(consumer, trace.props.info))
+            if ((hotspot && !reporter.hotspot(*hotspot)) || !reporter.flush(consumer, trace.props.info))
+                return ERROR_BROKEN_PIPE;
+        }
+        if (hotspot) {
+            hotspot->stop();
+            if (!reporter.hotspot(*hotspot))
                 return ERROR_BROKEN_PIPE;
         }
         if (DWORD error = trace.stop())

@@ -1003,8 +1003,22 @@ void Frame::monitorDialog() {
         std::sort(items.begin(), items.end(),
                   [](const auto& a, const auto& b) { return a.second.counted() > b.second.counted(); });
         uint64_t total = 0;
+        if (summary.hotspot)
+            items.insert(items.begin(), {hotspotKey, *summary.hotspot});
         for (const auto& [name, a] : items) {
-            auto index = list->InsertItem(list->GetItemCount(), describeRow(name));
+            wxString label;
+            if (name == hotspotKey) {
+                label = T("Mobile hotspot ≈", "Мобильный хотспот ≈");
+                imageRows.emplace_back().tip = T(
+                    "Client IPv4 traffic. Excluded includes local traffic. External traffic is estimated by route. "
+                    "Separate from app totals and chart, already reflected in adapter traffic.",
+                    "IPv4 клиентов. В «Искл.» входит локальный обмен. Внешний трафик оценён по маршруту. "
+                    "Показан отдельно от суммы и графика приложений, уже входит в трафик адаптера.");
+            } else {
+                label = describeRow(name);
+                total += a.counted();
+            }
+            auto index = list->InsertItem(list->GetItemCount(), label);
             list->SetItem(index, 1, mbText(a.rx));
             list->SetItem(index, 2, mbText(a.tx));
             list->SetItem(index, 3, mbText(a.excluded));
@@ -1014,10 +1028,9 @@ void Frame::monitorDialog() {
             list->SetItem(index, 6,
                           a.peak ? W((summary.range.days ? peak.substr(5, 5) + " " : "") + peak.substr(11, 5))
                                  : W("—"));
-            total += a.counted();
         }
         list->SetColumnWidth(6, FromDIP(summary.range.days ? 108 : 64));
-        list->SetColumnWidth(0, FromDIP(images.empty() && serviceLabels.empty() ? 148 : 260));
+        list->SetColumnWidth(0, FromDIP(images.empty() && serviceLabels.empty() && !summary.hotspot ? 148 : 260));
         list->Thaw();
         auto number = [](bool known, double amount) { return known ? wxString::Format("%.2f", amount) : W("—"); };
         const auto h = summary.range.selected < 0 ? -1 : summary.range.selected - summary.range.first;

@@ -99,6 +99,7 @@ struct AppReport {
     std::array<uint64_t, 31> bars{};
     std::array<bool, 31> known{};
     std::map<std::string, AppBytes> totals;
+    std::optional<AppBytes> hotspot;
     double adapterMB = 0, quotaMB = 0;
     bool incomplete = false, adapterKnown = false, quotaKnown = false;
 };
