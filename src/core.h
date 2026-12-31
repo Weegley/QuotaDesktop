@@ -136,8 +136,12 @@ private:
     bool startup = true, outage = false, resume = false, blockedLogin = false;
     std::string lastIp, lastShip, lastUser;
     Id refusedCarrier = 0, refusedEnd = -1, renewBaselineAt = 0;
-    // A NoQuota record after Ship returned 503 can contradict the live counters.
-    Id unavailableSession = 0, unavailableUntil = 0, quotaRecheckAt = 0, firstQuotaTime = 0;
+    // A session's NoQuota status can contradict fresh counters even without an outage.
+    Id unavailableSession = 0, unavailableUntil = 0, walletStopSession = 0, conflictCooldown = 0;
+    struct QuotaCheck {
+        Id due = 0, finalAt = 0, serverTime = 0, periodStart = 0;
+        bool final = false;
+    } quotaCheck;
     bool awaitingLogin = false;
     std::string sessionIp;
 };

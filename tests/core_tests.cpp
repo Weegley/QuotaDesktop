@@ -1031,6 +1031,102 @@ void testProtection() {
     auto result = h.run(Action::Wallet);
     CHECK(result.error && result.connected && result.ownerKnown && result.quotaKnown);
 }
+void testLiveNoQuota() {
+    // Status 2 with a healthy gateway and 48,862 MB left on the same carrier.
+    auto stop = [](Fixture& f) {
+        f.limit = 102400;
+        f.mb = 53537.71;
+        f.current = 210295;
+        f.maxDevices = 5;
+        f.seconds = 2156;
+        CHECK(f.run(Action::Tick).connected);
+        f.online = false;
+        f.stopReason = 2;
+        f.now += 15;
+        auto stopped = f.run(Action::Tick);
+        CHECK(!stopped.connected && !stopped.quotaBlocked && !stopped.quotaKnown &&
+              stopped.debug.find("stopReason=2 outage=0") != std::string::npos &&
+              stopped.debug.find("checkInSec=5") != std::string::npos && f.posts.empty());
+    };
+    auto first = [](Fixture& f) {
+        f.now += 5;
+        f.serverNow = "2026-12-22T03:00:05Z";
+        CHECK(f.core.due() && f.run(Action::Tick).debug.find("checkInSec=10") != std::string::npos);
+        CHECK(f.posts.empty());
+    };
+    Fixture live;
+    stop(live);
+    first(live);
+    live.now += 9;
+    CHECK(!live.core.due() && !live.run(Action::Connect).connected && live.posts.empty());
+    ++live.now;
+    live.serverNow = "2026-12-22T03:00:15Z";
+    auto result = live.run(Action::Tick);
+    CHECK(result.connected && result.debug.find("connect=verified_quota") != std::string::npos);
+    CHECK(live.posts.size() == 1 && live.posts.front() == "Internet/Login");
+    live.online = false;
+    live.now += 299;
+    live.usageDelay = 2; // Crossing the deadline while reading must not bypass the cooldown.
+    CHECK(live.run(Action::Tick).debug.find("quotaConflict=cooldown") != std::string::npos);
+    live.usageDelay = 0;
+    live.now += 297;
+    CHECK(!live.core.due() && live.posts.size() == 1);
+    ++live.now;
+    live.serverNow = "2026-12-22T03:10:14Z";
+    CHECK(live.core.due() && !live.run(Action::Tick).connected && live.posts.size() == 1);
+    live.now += 5;
+    live.serverNow = "2026-12-22T03:10:19Z";
+    CHECK(!live.run(Action::Tick).connected && live.posts.size() == 1);
+    live.now += 10;
+    live.serverNow = "2026-12-22T03:10:29Z";
+    CHECK(live.run(Action::Tick).connected && live.posts.size() == 2);
+
+    for (int i = 0; i < 12; ++i) {
+        Fixture f;
+        stop(f);
+        first(f);
+        f.now += 10;
+        if (i != 0) f.serverNow = "2026-12-22T03:00:15Z";
+        if (i == 1) f.mb = f.limit;
+        if (i == 2) f.req.options.reserveMB = 49000;
+        if (i == 3) f.req.options.autoReconnect = false;
+        if (i == 4) f.req.paused = true;
+        if (i == 5) f.usageTimeout = true;
+        if (i == 6) ++f.current;
+        if (i == 7) f.foreignAfterQuota = true;
+        if (i == 8) f.limitUnknown = true;
+        if (i == 9) f.periodStart = "2026-12-22T01:00:00Z";
+        if (i == 10) f.core.networkLost();
+        if (i == 11) f.switchId = true;
+        f.run(Action::Tick);
+        CHECK(f.posts.empty());
+        f.now += 300;
+        f.run(Action::Tick);
+        CHECK(f.posts.empty());
+    }
+    Fixture rollback;
+    stop(rollback);
+    first(rollback);
+    rollback.now += 9;
+    rollback.serverNow = "2026-12-22T03:00:20Z";
+    CHECK(!rollback.run(Action::Refresh).connected && !rollback.core.due());
+    ++rollback.now;
+    rollback.serverNow = "2026-12-22T03:00:15Z";
+    CHECK(rollback.run(Action::Tick).quotaBlocked && rollback.posts.empty());
+
+    Fixture protectedSession;
+    protectedSession.mb = protectedSession.limit;
+    protectedSession.rejectDisconnect = true;
+    CHECK(protectedSession.run(Action::Tick).error && protectedSession.posts.size() == 1);
+    protectedSession.now += 5;
+    protectedSession.mb = 1;
+    CHECK(protectedSession.run(Action::Refresh).connected);
+    protectedSession.now += 15;
+    protectedSession.online = false;
+    protectedSession.stopReason = 2;
+    CHECK(protectedSession.run(Action::Tick).quotaBlocked && protectedSession.posts.size() == 1);
+}
+
 void testRestartNoQuota() {
     auto interrupt = [](Fixture& f) {
         CHECK(f.run(Action::Tick).connected);
@@ -1058,6 +1154,9 @@ void testRestartNoQuota() {
     reboot.now += 3;
     CHECK(reboot.core.due());
     reboot.serverNow = "2026-12-22T03:00:05Z";
+    CHECK(!reboot.run(Action::Tick).connected && reboot.posts.size() == 1);
+    reboot.now += 10;
+    reboot.serverNow = "2026-12-22T03:00:15Z";
     CHECK(reboot.run(Action::Tick).connected && reboot.posts.size() == 2 && reboot.posts.back() == "Internet/Login");
     reboot.now += 15;
     CHECK(reboot.run(Action::Tick).connected && reboot.posts.size() == 2);
@@ -1104,9 +1203,22 @@ void testRestartNoQuota() {
     interrupt(rejected);
     rejected.connect = {400, R"({"detail":"MB quota exceeded"})"};
     CHECK(!rejected.run(Action::Tick).connected);
-    CHECK(confirm(rejected).quotaBlocked && rejected.posts.size() == 1);
-    rejected.now += 300;
+    CHECK(!confirm(rejected).connected && rejected.posts.empty());
+    rejected.now += 10;
+    rejected.serverNow = "2026-12-22T03:00:15Z";
     CHECK(rejected.run(Action::Tick).quotaBlocked && rejected.posts.size() == 1);
+    rejected.now += 299;
+    CHECK(!rejected.core.due() && !rejected.run(Action::Refresh).connected && rejected.posts.size() == 1);
+    ++rejected.now;
+    rejected.serverNow = "2026-12-22T03:05:15Z";
+    CHECK(rejected.core.due() && !rejected.run(Action::Tick).connected && rejected.posts.size() == 1);
+    rejected.connect = {200, "true"};
+    rejected.now += 5;
+    rejected.serverNow = "2026-12-22T03:05:20Z";
+    CHECK(!rejected.run(Action::Tick).connected && rejected.posts.size() == 1);
+    rejected.now += 10;
+    rejected.serverNow = "2026-12-22T03:05:30Z";
+    CHECK(rejected.run(Action::Tick).connected && rejected.posts.size() == 2);
 }
 void testWakeRecovery() {
     for (bool reconnect : {false, true}) {
@@ -1315,6 +1427,7 @@ int main(int argc, char** argv) {
         testBackgroundUsage();
         testQuotaTimeout();
         testProtection();
+        testLiveNoQuota();
         testRestartNoQuota();
         testSleepDisconnect();
         testWakeRecovery();

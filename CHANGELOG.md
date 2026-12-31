@@ -1,3 +1,15 @@
+## v1.1.30
+
+### What's new
+
+- If Dualog ends an active session with NoQuota while its counters still show free traffic above the reserve, automatic reconnection now checks the quota again after 5 and 15 seconds, even without a server outage.
+- A repeated quota refusal triggers a five-minute pause before fresh checks. Wallet protection, time limits and manual disconnects remain in effect.
+
+### Что нового
+
+- Если Dualog завершил активную сессию с кодом NoQuota, хотя остаток бесплатного трафика выше резерва, автовосстановление повторно проверяет квоту через 5 и 15 секунд. Теперь это работает и без сбоя связи с сервером.
+- При повторном отказе по квоте клиент ждёт пять минут и заново проверяет показания. Защита кошелька, лимит времени и пауза после ручного отключения сохраняются.
+
 ## v1.1.30.39
 
 > [v1.1.30.39](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.30.39)

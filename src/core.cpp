@@ -556,7 +556,8 @@ void Core::networkLost(bool wokeFromSleep, Id beforeSleep) {
         (beforeSleep ? beforeSleep == seenSession
                      : state.connected && state.ownerKnown && state.authenticated && state.trusted))
         sleepSession = seenSession;
-    unavailableSession = quotaRecheckAt = 0;
+    unavailableSession = 0;
+    quotaCheck = {};
     outage = seenSession != 0;
     nextPoll = nextQuota = retryAt = 0;
     state.ownerKnown = state.quotaKnown = state.devicesKnown = state.reachable = false;
@@ -694,8 +695,10 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         startup = resume = false;
         s.hireRequired = s.termsRequired = false;
     }
-    if (s.paused || s.loggedOut || !o.autoReconnect || action == Action::ChangePassword)
-        unavailableSession = quotaRecheckAt = 0;
+    if (s.paused || s.loggedOut || !o.autoReconnect || action == Action::ChangePassword) {
+        unavailableSession = 0;
+        quotaCheck = {};
+    }
     if (s.paused || s.loggedOut) {
         reconnect = Reconnect::None;
         resume = outage = false;
@@ -706,7 +709,9 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         return finish(s.message, s.error);
     }
     // Consume before any I/O so a failed check cannot authorize a later POST.
-    const auto recheckAt = std::exchange(quotaRecheckAt, Id{0});
+    const auto pending = std::exchange(quotaCheck, QuotaCheck{});
+    const bool previouslyOnline = s.connected && s.ownerKnown && !s.foreign && s.sessionId == seenSession &&
+                                  s.trusted && s.authenticated && s.quotaKnown && !s.quotaBlocked;
     // A later transport failure must not revive an expired wallet retry.
     if (now >= retryAt)
         walletRetrySession = 0;
@@ -896,7 +901,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         // Record the first observed channel for this session. Changing the
         // system gateway alone cannot justify disconnecting a live device.
         bool sessionEnded = false;
-        bool checkNoQuota = false;
+        std::optional<Id> noQuotaStop;
         const auto interrupted = std::exchange(unavailableSession, Id{0});
         const bool newSession = s.connected && seenSession != s.sessionId;
         if (s.connected) {
@@ -941,10 +946,13 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             sessionEnded = true;
             if (reason == 2 || reason == 3) {
                 reconnect = Reconnect::None;
-                // A wake or a cable event alone is not evidence of a server outage.
-                checkNoQuota = reason == 2 && timeNow() <= unavailableUntil && interrupted == idOf(field(old, "id")) &&
-                               sessionCarrier == s.carrierId && sessionIp == r.localIp &&
-                               sessionPeriodEnd > 0 && !walletRetrySession;
+                const auto endedId = idOf(field(old, "id"));
+                const bool after503 = interrupted == endedId && timeNow() <= unavailableUntil;
+                const bool liveStop = !lost && !interrupted && previouslyOnline;
+                if (reason == 2 && (liveStop || after503) && endedId != walletStopSession &&
+                    sessionCarrier == s.carrierId && sessionIp == r.localIp &&
+                    sessionPeriodEnd > 0 && !walletRetrySession)
+                    noQuotaStop = timeNow();
                 // Even an unbound stop must block a same-period manual retry.
                 refusedCarrier = explicitCarrier ? sessionCarrier : s.carrierId;
                 refusedEnd = refusedCarrier == sessionCarrier ? sessionPeriodEnd : -1;
@@ -966,7 +974,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
         const bool checkLiveQuota =
             s.connected && (s.quotaBlocked ? o.protectWallet && sessionCarrier == s.carrierId && !pendingDisconnect
                                            : s.remaining >= 0 && s.remaining <= o.renewBefore);
-        const bool refreshQuota = !tick || previous != s.carrierId || !s.quotaKnown || now >= nextQuota ||
+        const bool refreshQuota = !tick || pending.due || previous != s.carrierId || !s.quotaKnown || now >= nextQuota ||
                                   checkLiveQuota || startup || reconnect != Reconnect::None || sessionEnded ||
                                   newSession;
         Period period;
@@ -1043,8 +1051,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
             return fail("Session and server channels differ", "Канал сессии отличается от канала сервера");
         if (!s.quotaKnown)
             return fail("Quota or gateway not confirmed", "Квота или канал не подтверждены");
-        // A hard refusal stays in force until the period changes. Only the
-        // contradictory status of an interrupted session gets one extra check.
+        // Only a contradictory stop of a verified session can start recovery.
+        // Unrelated refusals remain binding until the next billing period.
         bool recoverNoQuota = false;
         if (refusedCarrier && !s.connected) {
             if (s.carrierId == refusedCarrier && refusedEnd < 0)
@@ -1053,25 +1061,44 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 s.volumeEnabled && s.limit > s.used) {
                 refusedCarrier = 0;
                 debug << "quotaReset=confirmed ";
-            } else if ((checkNoQuota || recheckAt) && s.quotaRead && s.carrierId == refusedCarrier &&
+            } else if ((noQuotaStop || pending.due) && s.quotaRead && s.carrierId == refusedCarrier &&
                        sessionIp == r.localIp && o.autoReconnect && !s.paused && !awaitingLogin &&
                        (o.keepAlive || timeNow() < sessionExpires) && s.volumeEnabled && !s.quotaBlocked &&
                        s.limit - s.used > (std::max)(0, o.reserveMB) && period.end == refusedEnd &&
                        period.start >= 0 && period.start <= period.now && period.now < period.end &&
-                       (recheckAt ? timeNow() <= recheckAt + 60 : timeNow() <= unavailableUntil)) {
-                if (!recheckAt || now < recheckAt || !tick) {
-                    if (!recheckAt)
-                        firstQuotaTime = period.now;
-                    quotaRecheckAt = recheckAt ? recheckAt : timeNow() + 5;
-                    nextQuota = nextPoll = quotaRecheckAt;
-                    s.quotaKnown = s.quotaRead = false;
-                    debug << "quotaConflict=recheck ";
-                    return finish(text("Rechecking quota after server outage",
-                                       "Перепроверка квоты после сбоя сервера"));
+                       (!pending.due || (period.start == pending.periodStart && timeNow() <= pending.due + 60))) {
+                const auto at = timeNow();
+                // A refresh or a manual click can invalidate a check but cannot advance it.
+                const bool scheduledCheck = pending.due && tick && now >= pending.due;
+                if (pending.finalAt && (period.now < pending.serverTime ||
+                                        (scheduledCheck && period.now == pending.serverTime))) {
+                    s.quotaBlocked = true;
+                    debug << "quotaConflict=stale ";
+                } else if (pending.due && !scheduledCheck) {
+                    quotaCheck = pending;
+                    quotaCheck.serverTime = period.now;
+                } else if (!pending.due || !pending.finalAt) {
+                    if (noQuotaStop && *noQuotaStop < conflictCooldown) {
+                        // A newly restored session was refused again. Count from the stop,
+                        // not the earlier login. Manual refreshes never extend this wait.
+                        conflictCooldown = *noQuotaStop + 300;
+                        quotaCheck = {conflictCooldown, 0, 0, period.start};
+                    } else
+                        quotaCheck = {at + 5, at + 15, period.now, period.start};
+                } else if (!pending.final) {
+                    quotaCheck = {(std::max)(pending.finalAt, at + 1), pending.finalAt, period.now, period.start, true};
+                } else {
+                    recoverNoQuota = true;
+                    debug << "quotaConflict=verified ";
                 }
-                recoverNoQuota = period.now > firstQuotaTime;
-                s.quotaBlocked = !recoverNoQuota;
-                debug << "quotaConflict=" << (recoverNoQuota ? "verified " : "stale ");
+                if (quotaCheck.due) {
+                    nextQuota = nextPoll = quotaCheck.due;
+                    s.quotaKnown = s.quotaRead = false;
+                    debug << "quotaConflict=" << (quotaCheck.finalAt ? "recheck" : "cooldown")
+                          << " checkInSec=" << (std::max)(Id{0}, quotaCheck.due - at) << ' ';
+                    return finish(text("Rechecking quota after server refusal",
+                                       "Перепроверка квоты после отказа сервера"));
+                }
             } else if (!manualConnect || s.carrierId == refusedCarrier) {
                 s.quotaBlocked = true;
                 debug << "quotaReset=pending refusedCarrier=" << refusedCarrier << ' ';
@@ -1105,7 +1132,7 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                     idOf(api.get("Carrier/CurrentCarrierId")) != s.carrierId)
                     return fail("Session changed", "Сессия изменилась");
                 debug << "walletProtection=disconnect ";
-                walletRetrySession = id;
+                walletStopSession = walletRetrySession = id;
                 auto reply = api.post("Internet/Login/Logout?ipAddress=" + r.localIp);
                 if (!accepted(reply)) {
                     backoff();
@@ -1176,6 +1203,8 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                 reconnect = Reconnect::None;
                 startup = resume = false;
                 awaitingLogin = true;
+                if (recoverNoQuota)
+                    conflictCooldown = timeNow() + 300;
                 const auto reply = api.post("Internet/Login", {{"ipAddress", ""}});
                 if (!accepted(reply)) {
                     if (reply.status <= 0)
@@ -1189,6 +1218,12 @@ Snapshot Core::run(const Request& r, const Transport& transport) {
                         resume = o.afterReset;
                         s.quotaBlocked = true;
                         waitForQuota();
+                        if (recoverNoQuota) {
+                            conflictCooldown = timeNow() + 300;
+                            quotaCheck = {conflictCooldown, 0, 0, period.start};
+                            nextPoll = nextQuota = (std::min)(nextPoll, conflictCooldown);
+                            debug << "quotaConflict=cooldown ";
+                        }
                         return fail("Quota exceeded", "Квота исчерпана");
                     }
                     if (detail == "User must have a hire") {
