@@ -24,7 +24,25 @@ struct AppBatch {
     std::uint64_t lost = 0, unknown = 0; // Lost events and bytes included in unnamed flows, respectively.
     std::uint64_t lostBuffers = 0;
     unsigned long error = 0;               // Win32 error, retained until the next start.
+    bool unexpectedExit = false;          // One drain only, unlike the retained error.
     bool running = false, waiting = false; // Waiting for a usable address on the selected adapter.
+};
+
+// Monotonic milliseconds. Only a confirmed process exit arms recovery.
+// A failed relaunch may be transient while Task Scheduler releases its instance.
+struct CollectorRecovery {
+    unsigned attempts = 0;
+    std::uint64_t due = 0, stable = 0;
+    bool reported = false;
+
+    bool take(std::uint64_t now) {
+        if (!due || now < due)
+            return false;
+        due = 0;
+        ++attempts;
+        return true;
+    }
+    bool observe(std::uint64_t now, const AppBatch& batch, bool manual);
 };
 
 class AppCollector {

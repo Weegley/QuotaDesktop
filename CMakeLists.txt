@@ -107,6 +107,8 @@ if(BUILD_TESTING)
  endfunction()
  add_upgrade_fixture(10)
  add_upgrade_fixture(11)
+ add_test(NAME client_watch COMMAND pwsh -NoProfile -File "${CMAKE_SOURCE_DIR}/tests/watch_test.ps1"
+   -Fixture $<TARGET_FILE:fixture10>)
  add_test(NAME upgrade COMMAND pwsh -NoProfile -File "${CMAKE_SOURCE_DIR}/tests/update_test.ps1"
    -Old $<TARGET_FILE:fixture10> -Next $<TARGET_FILE:fixture11>)
  add_test(NAME upgrade_junction COMMAND pwsh -NoProfile -File "${CMAKE_SOURCE_DIR}/tests/update_test.ps1"

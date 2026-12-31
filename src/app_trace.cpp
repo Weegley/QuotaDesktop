@@ -437,11 +437,22 @@ struct Trace {
     std::thread worker;
     std::atomic<DWORD> result{ERROR_IO_PENDING};
 
-    DWORD start(Consumer& consumer) {
-        GUID id{};
-        if (FAILED(CoCreateGuid(&id)))
-            return ERROR_GEN_FAILURE;
-        name = L"QuotaDesktop.AppTrace." + guidText(id);
+    Handle owner;
+    DWORD start(Consumer& consumer, HANDLE parent) {
+        // A real-time ETW session can survive its controller. Use the client's
+        // process lifetime as its identity and never stop another live reader.
+        FILETIME birth{}, exit{}, kernel{}, user{};
+        if (!GetProcessTimes(parent, &birth, &exit, &kernel, &user))
+            return GetLastError();
+        const auto stamp = (std::uint64_t(birth.dwHighDateTime) << 32) | birth.dwLowDateTime;
+        name = L"QuotaDesktop.AppTrace." + std::to_wstring(GetProcessId(parent)) + L"." + std::to_wstring(stamp);
+        HANDLE lock = CreateMutexW(nullptr, FALSE, name.c_str());
+        const auto lockStatus = GetLastError();
+        if (!lock)
+            return lockStatus;
+        owner.reset(lock);
+        if (lockStatus == ERROR_ALREADY_EXISTS)
+            return ERROR_BUSY;
         auto& info = props.info;
         info.Wnode.BufferSize = sizeof(props);
         info.Wnode.Flags = WNODE_FLAG_TRACED_GUID;
@@ -453,8 +464,18 @@ struct Trace {
         info.MinimumBuffers = 8;
         info.MaximumBuffers = 64;
         TRACEHANDLE created = 0;
-        if (DWORD error = StartTraceW(&created, name.c_str(), &info))
-            return error;
+        auto status = StartTraceW(&created, name.c_str(), &info);
+        if (status == ERROR_ALREADY_EXISTS) {
+            Properties stale{};
+            stale.info.Wnode.BufferSize = sizeof(stale);
+            stale.info.LoggerNameOffset = offsetof(Properties, names);
+            const auto stopped = ControlTraceW(0, name.c_str(), &stale.info, EVENT_TRACE_CONTROL_STOP);
+            if (stopped && stopped != ERROR_WMI_INSTANCE_NOT_FOUND)
+                return stopped;
+            status = StartTraceW(&created, name.c_str(), &info);
+        }
+        if (status)
+            return status;
         session = created;
 
         source.LoggerName = name.data();
@@ -515,7 +536,7 @@ DWORD collect(HANDLE parent, HANDLE pipe, const GUID& adapter, bool services) {
             continue;
         }
         Trace trace;
-        if (DWORD error = trace.start(consumer))
+        if (DWORD error = trace.start(consumer, parent))
             return error;
         if (!reporter.send(ready, 0, 0))
             return ERROR_BROKEN_PIPE;
@@ -771,6 +792,7 @@ struct AppCollector::State {
             DWORD code = 0;
             if (!GetExitCodeProcess(process.value, &code))
                 return finish(GetLastError());
+            batch.unexpectedExit = !stopping;
             finish(code || stopping ? code : ERROR_OPERATION_ABORTED);
         }
     }
@@ -800,6 +822,31 @@ struct AppCollector::State {
             finish(ERROR_TIMEOUT); // Report incomplete shutdown and independently request cleanup.
     }
 };
+
+bool CollectorRecovery::observe(std::uint64_t now, const AppBatch& batch, bool manual) {
+    if (manual || batch.error == ERROR_ACCESS_DENIED || batch.error == ERROR_PRIVILEGE_NOT_HELD ||
+        batch.error == ERROR_ELEVATION_REQUIRED || batch.error == ERROR_CANCELLED ||
+        batch.error == ERROR_INVALID_DATA || batch.error == ERROR_INVALID_PARAMETER ||
+        batch.error == ERROR_SERVICE_DISABLED) {
+        *this = {};
+        return false;
+    }
+    if (batch.running || batch.waiting) {
+        if (!stable)
+            stable = now;
+        const bool recovered = attempts && !reported;
+        reported = true;
+        due = 0;
+        if (now - stable >= 60000)
+            attempts = 0;
+        return recovered;
+    }
+    stable = 0;
+    reported = false;
+    if (batch.error && (batch.unexpectedExit || attempts) && !due && attempts < 3)
+        due = now + (attempts == 0 ? 1000 : attempts == 1 ? 5000 : 30000);
+    return false;
+}
 
 AppCollector::AppCollector() : state(std::make_unique<State>()) {
 }

@@ -72,5 +72,6 @@
 /tests/*
 !/tests/*.cpp
 !/tests/update_test.ps1
+!/tests/watch_test.ps1
 !/tests/gui_upgrade.ps1
 !/tests/changelog_test.ps1

@@ -73,7 +73,7 @@ wxMenu* Tray::CreatePopupMenu() {
     item(f.T("Exit", "Завершить"), [&f] { f.quit(); });
     return m;
 }
-Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
+Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate, bool recovered)
     : wxFrame(nullptr, wxID_ANY, wxString("Quota Desktop v" QUOTA_VERSION) + (demoMode ? " [DEMO]" : ""),
               wxDefaultPosition, wxDefaultSize, wxDEFAULT_FRAME_STYLE & ~(wxRESIZE_BORDER | wxMAXIMIZE_BOX)),
       prefs(std::move(p)), demo(demoMode), testing(test) {
@@ -132,6 +132,11 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
     }
     scanNetwork(true);
     record(0, T("Application started", "Приложение запущено"));
+    if (recovered) {
+        record(2, T("Client restarted after a crash", "Клиент перезапущен после сбоя"));
+        // Do not rearm immediately if the same startup fault repeats.
+        clientWatch.defer(GetTickCount64() + 60000);
+    }
     if (!demo && prefs.startup && !setStartup(true))
         record(2, T("Startup registration failed", "Ошибка автозапуска"));
     Bind(wxEVT_TIMER, [this](auto&) { monitorTick(); poll(); });
@@ -180,7 +185,7 @@ Frame::Frame(Preferences p, bool demoMode, bool test, bool afterUpdate)
                 debugLog->add("power notifications registered");
         }
         timer.Start(250);
-        const bool startMinimized = !resume && prefs.startHidden && book->GetSelection() != 3;
+        const bool startMinimized = recovered || (!resume && prefs.startHidden && book->GetSelection() != 3);
         if (!startMinimized || !prefs.minimizeToTray || !tray->IsIconInstalled()) {
             Show();
             if (startMinimized)
@@ -192,6 +197,7 @@ void Frame::quit() {
     if (closing)
         return;
     timer.Stop();
+    clientWatch.stop();
     monitorApps(true);
     finishTraffic();
     flushDebug();
@@ -1043,6 +1049,11 @@ public:
         std::vector<std::wstring> args;
         for (int i = 0; i < argc; i++)
             args.emplace_back(argv[i]);
+        if (argc == 4 && args[1] == L"--watch-client") {
+            code = WatchClient(args);
+            return true;
+        }
+        const bool recovered = argc == 2 && args[1] == L"--recover-client";
         if (argc == 4 && args[1] == L"--collector-task") {
             code = manageCollectorTask(args[2], args[3]);
             return true;
@@ -1071,7 +1082,7 @@ public:
         const bool test = argc == 2 && args[1] == L"--self-test";
         const bool demo = test || (argc == 2 && (args[1] == L"--demo" || args[1] == L"--demo-en" ||
                                                  args[1] == L"--demo-ru"));
-        if (!demo && argc > 1 && args[1] != L"--quota-update-cleanup") {
+        if (!demo && !recovered && argc > 1 && args[1] != L"--quota-update-cleanup") {
             code = 2;
             return true;
         }
@@ -1079,7 +1090,7 @@ public:
             instance = std::make_unique<wxSingleInstanceChecker>((demo ? "QuotaDesktopDemo-" : "QuotaDesktop-") +
                                                                  wxGetUserId());
             if (instance->IsAnotherRunning()) {
-                if (EnumWindows(activateInstance, demo))
+                if (!recovered && EnumWindows(activateInstance, demo))
                     if (auto h = FindWindowW(nullptr, demo ? L"Quota Desktop [DEMO]" : L"Quota Desktop"))
                         PostMessageW(h, WM_APP + 74, 0, 0);
                 code = 0;
@@ -1114,7 +1125,8 @@ public:
                 delete f;
                 code = 0;
             } else {
-                SetTopWindow(new Frame(std::move(p), demo, false, argc == 4 && args[1] == L"--quota-update-cleanup"));
+                const bool updated = argc == 4 && args[1] == L"--quota-update-cleanup";
+                SetTopWindow(new Frame(std::move(p), demo, false, updated, recovered));
                 // Don't let close-to-tray veto Windows shutdown or stop logging on a cancelled query.
                 Bind(wxEVT_QUERY_END_SESSION, [](wxCloseEvent&) {});
                 Bind(wxEVT_END_SESSION, [this](wxCloseEvent& event) {

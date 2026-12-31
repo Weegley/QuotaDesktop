@@ -11,6 +11,15 @@
 using namespace quota;
 int main(int argc, char** argv) {
     using namespace hotspot_detail;
+    if (argc == 1) {
+        // Recreate the last MTA thread as on network loss/resume. A null GUID
+        // cannot match the live adapter, so no packet capture is started.
+        for (int i = 0; i < 8; ++i) {
+            HotspotCapture capture(GUID{});
+            Sleep(100);
+            capture.stop();
+        }
+    }
     if (argc == 3 && std::string(argv[1]) == "--app-trace-helper") {
         std::string args = argv[2];
         return runAppTraceHelper(std::wstring(args.begin(), args.end()));

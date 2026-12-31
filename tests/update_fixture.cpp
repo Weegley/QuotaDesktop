@@ -12,12 +12,27 @@ int wmain(int argc, wchar_t** argv) {
     if (!wx.IsOk())
         return 2;
     std::vector<std::wstring> args(argv, argv + argc);
+    if (argc == 4 && args[1] == L"--watch-client")
+        return quota::WatchClient(args);
     if (auto exitCode = quota::RunUpdateMode(args))
         return *exitCode;
     wchar_t name[32768]{};
     if (!GetModuleFileNameW(nullptr, name, 32768))
         return 3;
     auto folder = std::filesystem::path(name).parent_path();
+    if (argc == 2 && args[1] == L"--recover-client") {
+        std::ofstream(folder / "recovery.txt", std::ios::app) << "recovered\n";
+        return 0;
+    }
+    if (argc == 3 && args[1] == L"--test-watch") {
+        quota::ClientWatch watch;
+        if (!watch.ensure(GetTickCount64()) || !watch.ensure(GetTickCount64()))
+            return 8;
+        Sleep(500);
+        if (args[2] == L"stop")
+            watch.stop();
+        ExitProcess(args[2] == L"normal" ? 0 : 0xc0000005u);
+    }
     if (argc == 4 && args[1] == L"--quota-update-cleanup") {
         std::ofstream(folder / "restarted.txt") << FIXTURE_VERSION;
         return 0;

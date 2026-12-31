@@ -12,6 +12,23 @@ namespace quota {
 
 inline constexpr std::string_view updateRepository = "Weegley/QuotaDesktop";
 
+// Runs at the GUI's own privilege level. An elevated collector must never
+// launch a user-writable client executable with its elevated rights.
+class ClientWatch {
+    void* child = nullptr;
+    void* cancel = nullptr;
+    std::uint64_t nextStart = 0;
+public:
+    ClientWatch() = default;
+    ClientWatch(const ClientWatch&) = delete;
+    ClientWatch& operator=(const ClientWatch&) = delete;
+    ~ClientWatch() { stop(); }
+    void defer(std::uint64_t until) { nextStart = until; }
+    bool ensure(std::uint64_t tick) noexcept;
+    void stop() noexcept;
+};
+int WatchClient(const std::vector<std::wstring>& args) noexcept;
+
 std::string Sha256(std::string_view data);
 bool IsNewerVersion(std::string_view candidate, std::string_view installed);
 

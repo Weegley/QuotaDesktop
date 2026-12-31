@@ -1,3 +1,15 @@
+## v1.1.30
+
+### What's new
+
+- Fixed a traffic collector crash when the network adapter returns after sleep. Update the collector when prompted.
+- While application monitoring is enabled, Quota Desktop retries a failed collector and a background instance restores the client after a crash. Normal exit and updates stop the watcher. Recovery never requests elevation.
+
+### Что нового
+
+- Исправлено падение сборщика трафика при восстановлении сетевого адаптера после сна. При появлении запроса обновите сборщик.
+- При включённом мониторинге приложений Quota Desktop повторно запускает аварийно завершившийся сборщик, а фоновый экземпляр восстанавливает клиент после сбоя. При штатном выходе и обновлении наблюдатель отключается. Восстановление не запрашивает повышение прав.
+
 ## v1.1.30.38
 
 > [v1.1.30.38](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.30.38)

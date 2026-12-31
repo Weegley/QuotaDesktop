@@ -215,14 +215,27 @@ void Frame::monitorApps(bool stop, bool elevate) {
             trafficError();
         const bool rulesChanged =
             cachedRules != prefs.appRules || cachedLocalServiceTraffic != prefs.excludeLocalServiceTraffic;
-        if (appAdapter != target || elevate || rulesChanged) {
+        const auto nowMs = GetTickCount64();
+        if (stop || target.empty() || appAdapter != target || elevate)
+            collectorRecovery = {};
+#ifndef QUOTA_GUI_UPGRADE_TEST
+        if (!stop && appsEnabled()) {
+            if (!clientWatch.ensure(nowMs))
+                debugLog->add("client watchdog failed to start");
+        } else
+            clientWatch.stop();
+#endif
+        const bool retry = collectorRecovery.take(nowMs);
+        if (appAdapter != target || elevate || rulesChanged || retry) {
             if (!appAdapter.empty()) {
                 if (startupApps.waiting())
                     finishStartupApps();
-                const bool restart = appAdapter != target || elevate;
+                const bool restart = appAdapter != target || elevate || retry;
                 if (restart)
                     collector.stop();
                 auto tail = collector.drain();
+                if (!restart && tail.unexpectedExit)
+                    collectorRecovery.observe(nowMs, tail, elevatedCollector);
                 if (tail.error && tail.error != appError) {
                     record(2, T("Collector stopped: ", "Сборщик остановлен: ") + winError(tail.error));
                     ++tail.lostBuffers;
@@ -230,7 +243,9 @@ void Frame::monitorApps(bool stop, bool elevate) {
                 // stop() can deliver delayed events from the verified startup window.
                 startupApps.drain(appMinutes, std::move(tail), appFilters, utc, appTimeline, appNetworks, appSubnets);
                 finishStartupApps();
-                flushApps(INT64_MAX);
+                // Keep the current minute open across recovery on the same adapter.
+                if (!retry || rulesChanged)
+                    flushApps(INT64_MAX);
                 if (restart) {
                     appAdapter.clear();
                     scheduledCollector = elevatedCollector = false;
@@ -288,6 +303,12 @@ void Frame::monitorApps(bool stop, bool elevate) {
         batch.running = true;
 #endif
         appRunning = batch.running;
+        if (batch.unexpectedExit)
+            ++batch.lostBuffers;
+        if (collectorRecovery.observe(nowMs, batch, elevatedCollector))
+            record(0, T("Collector restarted", "Сборщик перезапущен"));
+        if (collectorRecovery.due && appError != batch.error)
+            debugLog->add("collector retry in ms=" + std::to_string(collectorRecovery.due - nowMs));
         if (batch.error && batch.error != ERROR_CANCELLED && batch.error != appError) {
             record(2, T("Application monitoring: ", "Мониторинг приложений: ") + winError(batch.error));
             if ((batch.error == ERROR_ACCESS_DENIED || batch.error == ERROR_PRIVILEGE_NOT_HELD) && prefs.notify &&

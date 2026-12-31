@@ -9,7 +9,7 @@
 // These test definitions satisfy the collector's task API from the test object.
 // The real scheduler implementation in the static library is never invoked.
 namespace {
-enum class Launch { Normal, Pending, WrongPath, EarlyFailure, Refused, PathError };
+enum class Launch { Normal, Crash, Pending, WrongPath, EarlyFailure, Refused, PathError };
 Launch launch = Launch::Normal;
 std::wstring pendingPipe;
 std::wstring fixturePath() {
@@ -42,7 +42,10 @@ unsigned long runCollectorTask(const std::wstring& argument) {
     if (launch == Launch::Refused)
         return ERROR_SERVICE_DISABLED;
     auto path = fixturePath();
-    auto command = L"\"" + path + (launch == Launch::EarlyFailure ? L"\" --fail " : L"\" --scheduled ") + argument;
+    const auto mode = launch == Launch::Crash ? L" --crash "
+                    : launch == Launch::EarlyFailure ? L" --fail "
+                                                     : L" --scheduled ";
+    auto command = L"\"" + path + L"\"" + mode + argument;
     STARTUPINFOW startup{sizeof(startup)};
     PROCESS_INFORMATION info{};
     if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup,
@@ -170,6 +173,8 @@ int fixture(std::string_view arg, std::string_view mode) {
     }
     DWORD written = 0;
     assert(WriteFile(pipe, wire.data(), 73, &written, nullptr) && written == 73);
+    if (mode == "--crash")
+        return int(0xc0000005u); // Exit with the dump's status, without triggering WER.
     auto deadline = GetTickCount64() + 5000;
     DWORD available = 0;
     while (GetTickCount64() < deadline && PeekNamedPipe(pipe, nullptr, 0, nullptr, &available, nullptr) &&
@@ -225,6 +230,55 @@ void offlinePipe(bool scheduled, bool matching = false) {
     assert(collector.drain().waiting);
     collector.stop();
     assert(!collector.drain().waiting);
+}
+
+void recovery() {
+    AppCollector collector;
+    CollectorRecovery policy;
+    launch = Launch::Crash;
+    collector.start(testGuid, false, true);
+    auto deadline = GetTickCount64() + 5000;
+    AppBatch failure;
+    unsigned count = 0;
+    do {
+        Sleep(10);
+        failure = collector.drain();
+        count += unsigned(failure.flows.size());
+    } while (!failure.error && GetTickCount64() < deadline);
+    assert(count == 1 && failure.error == 0xc0000005u && failure.unexpectedExit);
+    auto retained = collector.drain();
+    assert(!retained.unexpectedExit && retained.error == failure.error && retained.flows.empty());
+    policy.observe(100, retained, false);
+    assert(!policy.due);
+    for (auto error : {ERROR_ACCESS_DENIED, ERROR_PRIVILEGE_NOT_HELD, ERROR_CANCELLED, ERROR_INVALID_DATA}) {
+        AppBatch refused;
+        refused.unexpectedExit = true;
+        refused.error = error;
+        policy.observe(100, refused, false);
+        assert(!policy.due);
+    }
+    policy.observe(100, failure, true);
+    assert(!policy.due);
+    policy.observe(100, failure, false);
+    assert(!policy.take(1099) && policy.take(1100) && !policy.take(1100));
+    policy.observe(1200, retained, false);
+    assert(!policy.take(6199) && policy.take(6200));
+    policy.observe(6300, failure, false);
+    assert(!policy.take(36299) && policy.take(36300));
+    policy.observe(36400, failure, false);
+    assert(!policy.take(1000000));
+    launch = Launch::Normal;
+    collector.start(testGuid, false, true);
+    deadline = GetTickCount64() + 5000;
+    AppBatch ok;
+    do {
+        Sleep(10);
+        ok = collector.drain();
+    } while (!ok.running && GetTickCount64() < deadline);
+    assert(ok.running && policy.observe(37000, ok, false));
+    assert(!policy.observe(97000, ok, false) && !policy.attempts);
+    collector.stop();
+    assert(!collector.drain().unexpectedExit);
 }
 
 void scheduledFailures() {
@@ -307,4 +361,5 @@ int main(int argc, char** argv) {
     offlinePipe(true);
     offlinePipe(true, true);
     scheduledFailures();
+    recovery();
 }

@@ -46,13 +46,25 @@ bool up(const MIB_IF_ROW2& row) {
 }
 } // namespace
 using namespace hotspot_detail;
+// The worker may be the last MTA thread when an adapter goes offline. Static
+// WinRT factory caches can outlive that apartment and point into an unloaded DLL.
+// Resolve both factories without caching and release them before RoUninitialize.
+template <typename Class, typename Interface> Interface localFactory() {
+    winrt::hresult_error error;
+    auto factory = winrt::try_get_activation_factory<Class, Interface>(error);
+    if (!factory)
+        throw error;
+    return factory;
+}
+
 std::optional<Link> discover(const GUID& id) {
     using namespace winrt::Windows::Networking::Connectivity;
     using namespace winrt::Windows::Networking::NetworkOperators;
-    auto profile = NetworkInformation::GetInternetConnectionProfile();
+    auto profile = localFactory<NetworkInformation, INetworkInformationStatics>().GetInternetConnectionProfile();
     if (!profile || !profile.NetworkAdapter() || profile.NetworkAdapter().NetworkAdapterId() != winrt::guid{id})
         return {};
-    auto tether = NetworkOperatorTetheringManager::CreateFromConnectionProfile(profile);
+    auto tether = localFactory<NetworkOperatorTetheringManager, INetworkOperatorTetheringManagerStatics2>()
+                      .CreateFromConnectionProfile(profile);
     if (tether.TetheringOperationalState() != TetheringOperationalState::On || !tether.ClientCount())
         return {};
     MIB_IPNET_TABLE2* raw = nullptr;

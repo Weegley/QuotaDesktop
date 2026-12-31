@@ -178,6 +178,8 @@ class Frame : public wxFrame {
     std::string monitorAdapter() const;
     Clock::time_point nextMeter{}, nextApps{};
     wxString meterStatus, appStatus;
+    CollectorRecovery collectorRecovery;
+    ClientWatch clientWatch;
     std::string appAdapter, cachedRules;
     bool cachedLocalServiceTraffic = false;
     std::vector<Exclusion> appFilters;
@@ -376,7 +378,7 @@ class Frame : public wxFrame {
     WXLRESULT MSWWindowProc(WXUINT, WXWPARAM, WXLPARAM) override;
 
 public:
-    Frame(Preferences p, bool demoMode, bool test, bool afterUpdate = false);
+    Frame(Preferences p, bool demoMode, bool test, bool afterUpdate = false, bool recovered = false);
     void restore();
     void selfTest();
 };

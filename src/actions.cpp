@@ -295,6 +295,7 @@ void Frame::removeData(bool all) {
     if (all) {
         if (!demo)
             try {
+                clientWatch.stop();
                 trafficUpdate(nullptr, true);
                 monitorApps(true);
                 trafficWriter.reset();
@@ -706,6 +707,7 @@ void Frame::updatePoll() {
                 std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - downloadStarted).count()));
             flushDebug();
             stage = T("Starting the update helper", "Запуск помощника обновления");
+            clientWatch.stop();
             install();
             prefs.resumeVersion = restartVersion;
             prefs.resumeTab = book->GetSelection();

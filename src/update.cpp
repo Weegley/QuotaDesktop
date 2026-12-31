@@ -822,8 +822,12 @@ std::wstring QuoteArgument(std::wstring_view value) {
     return result;
 }
 
-void StartWithParentHandle(const fs::path& image, std::wstring_view operation,
-                           const std::vector<std::wstring>& arguments) {
+struct ChildProcess {
+    Handle process, event;
+};
+
+ChildProcess SpawnWithParentHandle(const fs::path& image, std::wstring_view operation,
+                                   const std::vector<std::wstring>& arguments) {
     SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
     Handle ready(CreateEventW(&security, TRUE, FALSE, nullptr));
     if (!ready)
@@ -872,7 +876,12 @@ void StartWithParentHandle(const fs::path& image, std::wstring_view operation,
                         nullptr, workingDirectory.c_str(), &startup.StartupInfo, &process))
         WindowsError("Cannot start update process");
     CloseHandle(process.hThread);
-    Handle child(process.hProcess);
+    return {Handle(process.hProcess), std::move(ready)};
+}
+
+void StartWithParentHandle(const fs::path& image, std::wstring_view operation,
+                           const std::vector<std::wstring>& arguments) {
+    auto [child, ready] = SpawnWithParentHandle(image, operation, arguments);
     HANDLE startupEvents[] = {ready.get(), child.get()};
     if (WaitForMultipleObjects(2, startupEvents, FALSE, 20000) != WAIT_OBJECT_0) {
         // A helper that never announced readiness cannot safely take over later.
@@ -984,6 +993,82 @@ void ShowUpdateError(const std::exception& exception) noexcept {
 }
 
 } // namespace
+
+bool ClientWatch::ensure(std::uint64_t tick) noexcept {
+    if (child && WaitForSingleObject(child, 0) == WAIT_TIMEOUT)
+        return true;
+    if (tick < nextStart)
+        return true;
+    stop();
+    nextStart = tick + 60000;
+#ifndef QUOTA_UPDATE_FIXTURE
+    // Never extend an explicit "Run as administrator" launch past a crash.
+    TOKEN_ELEVATION_TYPE type{};
+    DWORD size{};
+    if (!GetTokenInformation(GetCurrentProcessToken(), TokenElevationType, &type, sizeof(type), &size) ||
+        type == TokenElevationTypeFull) {
+        nextStart = UINT64_MAX;
+        return false;
+    }
+#endif
+    try {
+        auto pair = SpawnWithParentHandle(CurrentImage(), L"--watch-client", {});
+        child = pair.process.release();
+        cancel = pair.event.release();
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+void ClientWatch::stop() noexcept {
+    nextStart = 0;
+    if (child) {
+        SetEvent(cancel);
+        WaitForSingleObject(child, 3000);
+        CloseHandle(child);
+        CloseHandle(cancel);
+        child = cancel = nullptr;
+    }
+}
+
+static bool crashExit(DWORD code) {
+    // Do not resurrect normal exits, Task Manager termination or logoff.
+    if (code == 0xe06d7363u || code == 0x40000015u) // Unhandled MSVC exception or fatal application exit.
+        return true;
+    return (code & 0xf0000000u) == 0xc0000000u && code != 0xc000013au &&
+           code != 0xc000010au && code != 0xc0000142u;
+}
+
+int WatchClient(const std::vector<std::wstring>& args) noexcept {
+    try {
+        auto parent = ParseInheritedHandle(args.at(2));
+        if (!GetProcessId(parent.get()) || GetProcessId(parent.get()) == GetCurrentProcessId())
+            return ERROR_INVALID_HANDLE;
+        auto cancel = ParseInheritedHandle(args.at(3));
+        const auto image = CurrentImage();
+        if (ImageFromProcess(parent.get()) != image)
+            return ERROR_INVALID_HANDLE;
+        HANDLE events[]{cancel.get(), parent.get()};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) != WAIT_OBJECT_0 + 1)
+            return 0;
+        DWORD code{};
+        if (!GetExitCodeProcess(parent.get(), &code) || !crashExit(code) ||
+            WaitForSingleObject(cancel.get(), 2000) != WAIT_TIMEOUT || GetSystemMetrics(SM_SHUTTINGDOWN))
+            return 0;
+        auto command = QuoteArgument(image) + L" --recover-client";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION info{};
+        if (!CreateProcessW(image.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
+                            &startup, &info))
+            return int(GetLastError());
+        CloseHandle(info.hThread);
+        CloseHandle(info.hProcess);
+        return 0;
+    } catch (...) {
+        return ERROR_INVALID_PARAMETER;
+    }
+}
 
 std::string UpdateErrorMessage(const std::exception& error, bool ru) {
     const auto* failure = dynamic_cast<const UpdateFailure*>(&error);
@@ -1203,6 +1288,8 @@ void RunUpdateSelfTests() {
         if (!condition)
             throw std::runtime_error("Offline update verification failed");
     };
+    require(crashExit(0xc0000005u) && crashExit(0xc0000409u) && crashExit(0xe06d7363u));
+    require(!crashExit(0) && !crashExit(1) && !crashExit(ERROR_CANCELLED) && !crashExit(0xc000013au));
     const auto expectReject = [&](auto check) {
         try {
             check();
