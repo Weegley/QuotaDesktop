@@ -27,7 +27,7 @@ public:
 
 private:
     void fail(const char* reason);
-    bool append(const std::filesystem::path& file, const std::string& line);
+    bool append(const std::filesystem::path& file, const TrafficRow& row);
     void run();
     std::filesystem::path directory;
     bool applications;

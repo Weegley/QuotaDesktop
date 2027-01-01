@@ -3,6 +3,7 @@
 #include "core.h"
 #include <atomic>
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -30,6 +31,8 @@ bool physicalDriver(unsigned flags);
 bool hiddenAdapter(unsigned type, const std::string& name, const std::string& description);
 enum class AdapterQuery { Physical, PhysicalWithSsid };
 std::vector<Adapter> adapters(AdapterQuery query = AdapterQuery::Physical);
+// Passive IPv4 snapshot. Missing entries have no verified local MAC.
+std::map<std::string, std::string> deviceMacs(const std::string& localIp, const std::vector<Device>& devices);
 struct WifiProfiles {
     std::vector<std::string> names;
     unsigned long error = 0;

@@ -30,6 +30,7 @@ std::string Frame::trafficAccountKey() {
 
 void Frame::forgetComputerNames() {
     computerNames.clear();
+    peerMacs.clear();
     nameTarget = {};
 }
 
@@ -258,6 +259,7 @@ void Frame::trafficUpdate(const Result* result, bool stop, bool fallback) {
                            {},
                            fallback};
         if (logging && input.freshDevices) {
+            input.macs = peerMacs;
             for (const auto& d : state.devices) {
                 if (own() && d.id == state.sessionId && d.ip == ip)
                     input.computerNames.emplace(d.id, localComputerName());

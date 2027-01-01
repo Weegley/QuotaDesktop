@@ -46,7 +46,7 @@ struct Fixture {
 };
 TrafficRow event(const TrafficOutput& out, const std::string& name) {
     auto row = std::find_if(out.rows.begin(), out.rows.end(), [&](const auto& r) { return r.at(1) == name; });
-    CHECK(row != out.rows.end() && row->size() == 34);
+    CHECK(row != out.rows.end() && row->size() == 35);
     return *row;
 }
 void switches() {
@@ -92,12 +92,32 @@ void switches() {
     }
 }
 void devices() {
+    {
+        Fixture f;
+        f.s.devices.push_back(phone);
+        f.run(0);
+        f.in.freshQuota = false;
+        f.in.macs[phone.ip] = "02:00:11:22:33:44";
+        const auto observed = event(f.run(15), "MacResolved");
+        CHECK(observed[34] == phone.ip + "=02:00:11:22:33:44" && observed[10] == "0");
+        CHECK(f.run(30).rows.empty());
+        f.in.freshQuota = true;
+        CHECK(event(f.run(60), "Sample")[34] == observed[34]);
+        f.in.freshQuota = false;
+        f.in.macs.clear();
+        CHECK(f.run(65).rows.empty());
+        f.in.macs[phone.ip] = "02:00:11:22:33:44";
+        CHECK(event(f.run(75), "MacResolved")[34] == observed[34]);
+        f.in.freshDevices = false;
+        CHECK(f.run(80).rows.empty());
+    }
     Fixture f;
     f.list[phone.ip] = "Мостик; \"Phone\"";
     f.s.devices.clear();
     CHECK(f.run(0).alerts.empty());
     f.s.devices = {pc, phone, tablet};
     f.in.computerNames = {{pc.id, "CAPTAIN"}, {phone.id, "BRIDGE"}};
+    f.in.macs = {{phone.ip, "02:11:22:33:44:55"}};
     auto together = f.run(5);
     CHECK(together.alerts.size() == 1 && together.alerts[0].ip == "2001:db8::2");
     auto change = event(together, "DevicesChanged");
@@ -106,6 +126,7 @@ void devices() {
     CHECK(change[25].find(phone.ip + "=" + phone.since) != std::string::npos);
     CHECK(change[30] == phone.ip + "=" + f.list.at(phone.ip) && change[31] == "2001:db8::2");
     CHECK(change[33] == "192.0.2.1=CAPTAIN, 192.0.2.2=BRIDGE");
+    CHECK(change[34] == phone.ip + "=02:11:22:33:44:55");
     CHECK(change[32] == pc.ip && change[18].empty());
     f.s.devices[0].remaining = 3600;
     f.s.devices[0].id = ++f.s.sessionId;

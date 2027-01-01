@@ -1,3 +1,15 @@
+## v1.1.31
+
+### What's new
+
+- The chart and Apps + hotspot total now include external mobile hotspot traffic once. The adapter and Dualog counters stay separate.
+- My Devices and traffic logs now show MAC addresses when Windows can confirm a local IPv4 neighbor. Existing daily CSV files use Notes until the next UTC day.
+
+### Что нового
+
+- График и итог «Приложения + хотспот» теперь учитывают внешний трафик хотспота один раз. Счётчики адаптера и Dualog остаются отдельными.
+- Во вкладке «Устройства» и журнале трафика появились MAC-адреса доступных соседей IPv4. В уже созданном CSV они записываются в Notes до смены суток UTC.
+
 ## v1.1.30.40
 
 > [v1.1.30.40](https://github.com/Weegley/QuotaDesktop/releases/tag/v1.1.30.40)

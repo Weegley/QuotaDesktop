@@ -34,6 +34,7 @@ struct TrafficInput {
     std::string accountKey;
     Id sleepMs = -1;
     bool resumed = false; // Check the live adapter before the next scheduled sample.
+    std::map<std::string, std::string> macs;
     bool comparisonActive = false; // Application monitoring is tracking this account and adapter.
 };
 // Static reason codes only. A null reason means the corresponding checks passed.
@@ -75,5 +76,6 @@ private:
     bool logging = false, notifyReady = false;
     std::string key, account, verifiedKey;
     std::optional<std::set<std::string>> devices;
+    std::map<std::string, std::string> lastMacs;
 };
 } // namespace quota

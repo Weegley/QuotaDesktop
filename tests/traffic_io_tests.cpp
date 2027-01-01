@@ -34,7 +34,7 @@ struct Fixture {
 };
 
 TrafficRow row(std::string time) {
-    TrafficRow result(34);
+    TrafficRow result(35);
     result[0] = std::move(time);
     result[1] = "Sample";
     result[2] = " =SUM(1;2)";
@@ -46,6 +46,7 @@ TrafficRow row(std::string time) {
     result[31] = "10.0.0.2";
     result[32] = "10.0.0.3";
     result[33] = "10.0.0.3=BRIDGE";
+    result[34] = "10.0.0.3=02:11:22:33:44:55";
     return result;
 }
 
@@ -253,6 +254,48 @@ void testBusyLog(const fs::path& dir) {
     }
 }
 
+void testLegacyLogs(const fs::path& dir) {
+    fs::create_directories(dir);
+    const auto current = dir / "traffic-2026-03-31.csv";
+    const auto expired = dir / "traffic-2026-03-01.csv";
+    const auto foreign = dir / "traffic-2026-02-28.csv";
+    const std::string oldHeader =
+        "\xEF\xBB\xBF"
+        "TimestampUTC;Event;Account;Carrier;Connected;QuotaLimitMB;QuotaUsedMB;QuotaRemainingMB;QuotaDeltaMB;"
+        "QuotaUpdatedUTC;QuotaValid;AdapterName;AdapterGuid;LocalIP;ReceivedBytes;SentBytes;ReceivedDeltaBytes;"
+        "SentDeltaBytes;TotalDeltaBytes;TotalDeltaMB;DifferenceMB;IntervalSeconds;DeviceCount;DeviceLimit;"
+        "DeviceIPs;DeviceSessions;AddedDevices;RemovedDevices;DevicesValid;Notes;WhitelistedDevices;UnknownDevices;"
+        "LocalDeviceIP;DeviceNetBIOS\r\n";
+    const auto original = oldHeader + "2026-03-31T00:00:00Z;Start" + std::string(32, ';') + "\r\n";
+    std::ofstream(current, std::ios::binary) << original;
+    std::ofstream(expired, std::ios::binary) << oldHeader;
+    const auto other = oldHeader.substr(0, oldHeader.size() - 2) + ";Other\r\n";
+    std::ofstream(foreign, std::ios::binary) << other;
+    {
+        TrafficWriter writer(dir);
+        writer.enqueue(row("2026-03-31T23:59:00Z"));
+        TrafficRow empty(35);
+        empty[0] = "2026-03-31T23:59:59Z";
+        empty[1] = "Stop";
+        writer.enqueue(std::move(empty));
+        writer.enqueue(row("2026-04-01T00:00:00Z"));
+        writer.finish();
+        check(!writer.takeError(), "legacy CSV rejected");
+    }
+    const auto data = contents(current);
+    check(data.starts_with(original + "2026-03-31T23:59:00Z;Sample;") &&
+              data.ends_with("\"one\r\ntwo, DeviceMAC=10.0.0.3=02:11:22:33:44:55\";"
+                             "\"10.0.0.1 (PC; \"\"Desk\"\")\";10.0.0.2;10.0.0.3;10.0.0.3=BRIDGE\r\n"
+                             "2026-03-31T23:59:59Z;Stop" + std::string(32, ';') + "\r\n"),
+          "legacy rows, notes or column count changed");
+    const auto next = contents(dir / "traffic-2026-04-01.csv");
+    check(next.find(";DeviceNetBIOS;DeviceMAC\r\n") != std::string::npos &&
+              next.ends_with(";10.0.0.3=02:11:22:33:44:55\r\n"), "legacy schema persisted past midnight");
+    check(!fs::exists(expired) && contents(foreign) == other, "legacy retention or header recognition");
+    clearTrafficLogs(dir);
+    check(!fs::exists(current) && contents(foreign) == other, "legacy reset or header recognition");
+}
+
 void testLogs(const fs::path& dir) {
     const auto first = dir / "traffic-2026-03-31.csv";
     const auto next = dir / "traffic-2026-04-01.csv";
@@ -262,21 +305,22 @@ void testLogs(const fs::path& dir) {
         TrafficWriter writer(dir);
         check(!fs::exists(dir), "idle writer created a log directory");
         writer.enqueue(row("2026-03-31T23:59:59Z"));
-        check(waitFor([&] { return contents(first).ends_with("10.0.0.3;10.0.0.3=BRIDGE\r\n"); }),
+        check(waitFor([&] { return contents(first).ends_with("10.0.0.3=BRIDGE;10.0.0.3=02:11:22:33:44:55\r\n"); }),
               "CSV unavailable during logging");
         check(!writer.takeError(), "unexpected write failure");
     }
     const auto csv = contents(first);
     check(csv.starts_with("\xEF\xBB\xBF"
                           "TimestampUTC;Event;Account;Carrier;Connected;") &&
-              csv.find("Notes;WhitelistedDevices;UnknownDevices;LocalDeviceIP;DeviceNetBIOS\r\n") !=
+              csv.find("Notes;WhitelistedDevices;UnknownDevices;LocalDeviceIP;DeviceNetBIOS;DeviceMAC\r\n") !=
                   std::string::npos,
           "unexpected CSV schema");
     check(csv.find(";Sample;\"' =SUM(1;2)\";\"Судно \"\"А\"\"\";") != std::string::npos,
           "formula escaping or UTF-8");
     check(csv.find(";18446744073709551615;") != std::string::npos && csv.find(";-0.125;") != std::string::npos,
           "numeric values changed");
-    check(csv.ends_with(";\"one\r\ntwo\";\"10.0.0.1 (PC; \"\"Desk\"\")\";10.0.0.2;10.0.0.3;10.0.0.3=BRIDGE\r\n"),
+    check(csv.ends_with(";\"one\r\ntwo\";\"10.0.0.1 (PC; \"\"Desk\"\")\";10.0.0.2;10.0.0.3;10.0.0.3=BRIDGE;"
+                        "10.0.0.3=02:11:22:33:44:55\r\n"),
           "bad CSV quoting");
 
     // At midnight the March 1 file falls outside the inclusive 31-day window.
@@ -345,6 +389,7 @@ int main(int argc, char** argv) try {
     }
     Fixture fixture;
     testLogs(fixture.root / "TrafficLogs");
+    testLegacyLogs(fixture.root / "legacy");
     testCheckpoint(fixture.root / "restart");
     testBusyLog(fixture.root / "busy");
     for (const auto& ip : {"", "invalid", "0.0.0.0", "127.0.0.1"}) {

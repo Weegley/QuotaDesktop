@@ -1023,7 +1023,6 @@ void Frame::monitorDialog() {
         std::vector<std::pair<std::string, AppBytes>> items(summary.totals.begin(), summary.totals.end());
         std::sort(items.begin(), items.end(),
                   [](const auto& a, const auto& b) { return a.second.counted() > b.second.counted(); });
-        uint64_t total = 0;
         if (summary.hotspot)
             items.insert(items.begin(), {hotspotKey, *summary.hotspot});
         for (const auto& [name, a] : items) {
@@ -1032,12 +1031,11 @@ void Frame::monitorDialog() {
                 label = T("Mobile hotspot ≈", "Мобильный хотспот ≈");
                 imageRows.emplace_back().tip = T(
                     "Client IPv4 traffic. Excluded includes local traffic. External traffic is estimated by route. "
-                    "Separate from app totals and chart, already reflected in adapter traffic.",
+                    "Counted once in the total and chart. Adapter traffic already includes it.",
                     "IPv4 клиентов. В «Искл.» входит локальный обмен. Внешний трафик оценён по маршруту. "
-                    "Показан отдельно от суммы и графика приложений, уже входит в трафик адаптера.");
+                    "Включён один раз в сумму и график. Счётчик адаптера уже учитывает этот трафик.");
             } else {
                 label = describeRow(name);
-                total += a.counted();
             }
             auto index = list->InsertItem(list->GetItemCount(), label);
             list->SetItem(index, 1, mbText(a.rx));
@@ -1058,7 +1056,8 @@ void Frame::monitorDialog() {
         const bool known = h < 0 ? std::any_of(
                                        summary.known.begin(), summary.known.end(), [](bool v) { return v; })
                                  : summary.known[h];
-        appTotals->SetLabel(T("Apps  ", "Приложения  ") + (known ? mbText(total) : W("—")) +
+        appTotals->SetLabel(T("Apps + hotspot  ", "Приложения + хотспот  ") +
+                            (known ? mbText(summary.countedBytes()) : W("—")) +
                             T("    Adapter  ", "    Адаптер  ") + number(summary.adapterKnown, summary.adapterMB) +
                             "    Dualog  " + number(summary.quotaKnown, summary.quotaMB) + " MB");
         appDetail->SetLabel(summary.incomplete ? T("Incomplete data. Some events could not be read.",

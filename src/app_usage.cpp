@@ -457,10 +457,8 @@ static void readDay(AppReport& out, const std::filesystem::path& dir, int index,
                 AppBytes delta{v[0].get<uint64_t>(), v[1].get<uint64_t>(), v[2].get<uint64_t>()};
                 if (delta.rx > UINT64_MAX - delta.tx || delta.excluded > delta.rx + delta.tx)
                     throw std::runtime_error("Total");
-                // The private side can also contain local application traffic.
-                // Never add a second observation to the application chart or totals.
-                if (name != hotspotKey)
-                    out.bars[slot] += delta.counted();
+                // The merged hotspot entry already excludes traffic to the PC and local networks.
+                out.bars[slot] += delta.counted();
                 if (!included(hour))
                     continue;
                 if (name == hotspotKey && !out.hotspot)

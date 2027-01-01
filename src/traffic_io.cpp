@@ -34,7 +34,8 @@ constexpr std::string_view header =
     "QuotaUpdatedUTC;QuotaValid;AdapterName;AdapterGuid;LocalIP;ReceivedBytes;SentBytes;ReceivedDeltaBytes;"
     "SentDeltaBytes;TotalDeltaBytes;TotalDeltaMB;DifferenceMB;IntervalSeconds;DeviceCount;DeviceLimit;"
     "DeviceIPs;DeviceSessions;AddedDevices;RemovedDevices;DevicesValid;Notes;WhitelistedDevices;UnknownDevices;"
-    "LocalDeviceIP;DeviceNetBIOS\r\n";
+    "LocalDeviceIP;DeviceNetBIOS;DeviceMAC\r\n";
+constexpr auto legacyPrefix = header.substr(0, header.find(";DeviceMAC"));
 constexpr size_t columns = 1 + std::count(header.begin(), header.end(), ';');
 
 std::string csv(const TrafficRow& row) {
@@ -65,6 +66,18 @@ std::string csv(const TrafficRow& row) {
     }
     line += "\r\n";
     return line;
+}
+
+// Keep the day's existing schema and all previous rows intact until UTC rollover.
+std::string legacyCsv(TrafficRow row) {
+    if (!row.back().empty()) {
+        auto& notes = row[29];
+        if (!notes.empty())
+            notes += ", ";
+        notes += "DeviceMAC=" + row.back();
+    }
+    row.pop_back();
+    return csv(row);
 }
 
 std::optional<sys_days> parseDay(std::wstring_view date) {
@@ -107,28 +120,37 @@ struct LogFile {
     LogFile(const LogFile&) = delete;
     LogFile& operator=(const LogFile&) = delete;
 
-    bool owned(bool allowEmpty, std::string_view signature = header) const {
+    enum class Format { Invalid, Current, Legacy };
+    Format format(bool allowEmpty, bool apps) const {
         BY_HANDLE_FILE_INFORMATION info{};
         if (!GetFileInformationByHandle(handle, &info))
             throw std::runtime_error("Cannot inspect traffic log");
         if (info.nNumberOfLinks != 1 ||
             (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
-            return false;
+            return Format::Invalid;
         if (!info.nFileSizeLow && !info.nFileSizeHigh)
-            return allowEmpty;
+            return allowEmpty ? Format::Current : Format::Invalid;
+        const auto signature = apps ? appHeader : header;
         char buffer[header.size()];
         DWORD count = 0;
         if (!ReadFile(handle, buffer, DWORD(signature.size()), &count, nullptr))
             throw std::system_error(int(GetLastError()), std::system_category(), "Read traffic log header");
-        return std::string_view(buffer, count) == signature;
+        const std::string_view bytes(buffer, count);
+        if (bytes == signature)
+            return Format::Current;
+        if (!apps && bytes.starts_with(legacyPrefix) && bytes.substr(legacyPrefix.size()).starts_with("\r\n"))
+            return Format::Legacy;
+        return Format::Invalid;
     }
 
-    void append(std::string line, std::string_view signature) const {
+    void append(const TrafficRow& row, bool apps) const {
         LARGE_INTEGER end{};
-        if (!owned(true, signature) || !SetFilePointerEx(handle, {}, &end, FILE_END))
+        const auto schema = format(true, apps);
+        if (schema == Format::Invalid || !SetFilePointerEx(handle, {}, &end, FILE_END))
             throw std::runtime_error("Unexpected traffic log");
+        auto line = apps ? row[1] + "\n" : schema == Format::Legacy ? legacyCsv(row) : csv(row);
         if (!end.QuadPart)
-            line.insert(0, signature);
+            line.insert(0, apps ? appHeader : header);
         DWORD count = 0;
         const bool ok = WriteFile(handle, line.data(), DWORD(line.size()), &count, nullptr);
         if (!ok || count != line.size()) {
@@ -158,7 +180,7 @@ void cleanup(const fs::path& directory, std::optional<sys_days> keepFrom) {
                 (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
                 continue;
             LogFile file(item.path(), false);
-            if (!file.owned(false, apps ? appHeader : header))
+            if (file.format(false, apps) == LogFile::Format::Invalid)
                 continue;
             FILE_DISPOSITION_INFO disposition{TRUE};
             if (!SetFileInformationByHandle(file.handle, FileDispositionInfo, &disposition, sizeof(disposition)))
@@ -434,13 +456,13 @@ void TrafficWriter::enqueue(TrafficRow row) {
     }
 }
 
-bool TrafficWriter::append(const fs::path& file, const std::string& line) {
+bool TrafficWriter::append(const fs::path& file, const TrafficRow& row) {
     using namespace std::chrono;
     auto delay = 100ms;
     for (;;) {
         requireDirectory(directory);
         try {
-            LogFile(file, true).append(line, applications ? appHeader : header);
+            LogFile(file, true).append(row, applications);
             return true;
         } catch (const std::system_error& e) {
             if (e.code().category() != std::system_category() ||
@@ -483,7 +505,7 @@ void TrafficWriter::run() {
             failure = "csv_write_failed";
             fs::create_directories(directory);
             const auto file = directory / (applications ? L"app-use-" + date + L".jsonl" : L"traffic-" + date + L".csv");
-            if (!append(file, applications ? row[1] + "\n" : csv(row))) {
+            if (!append(file, row)) {
                 blocked = false;
                 fail("csv_locked_at_shutdown");
                 continue;

@@ -44,6 +44,7 @@ enum Column {
     UnknownDevices,
     LocalDeviceIP,
     DeviceNetBIOS,
+    DeviceMAC,
     Columns
 };
 std::string timestamp(Id seconds) {
@@ -252,6 +253,7 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
     if (!logging || !in.logging || switched) {
         previous.reset();
         previousQuota.reset();
+        lastMacs.clear();
         sampledAt = in.elapsed;
         carrier = 0;
     }
@@ -307,6 +309,8 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         for (const auto& device : s.devices) {
             const auto address = normalizeIp(device.ip);
             append(row[DeviceIPs], address);
+            if (auto mac = in.macs.find(device.ip); mac != in.macs.end() && !mac->second.empty())
+                append(row[DeviceMAC], address + "=" + mac->second);
             const auto computer = in.computerNames.find(device.id);
             if (computer != in.computerNames.end() && !computer->second.empty())
                 append(row[DeviceNetBIOS], address + "=" + computer->second);
@@ -336,6 +340,19 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
         for (const auto& address : *devices)
             if (!current.contains(address))
                 append(row[RemovedDevices], address);
+    }
+    bool learnedMac = false;
+    if (logging && validDevices) {
+        std::erase_if(lastMacs, [&](const auto& entry) {
+            return !current.contains(entry.first) || !in.macs.contains(entry.first);
+        });
+        // Keep observations made between minute samples, without moving the sampling clock.
+        for (const auto& [address, mac] : in.macs) {
+            if (current.contains(address) && !mac.empty() && lastMacs[address] != mac) {
+                lastMacs[address] = mac;
+                learnedMac = true;
+            }
+        }
     }
     if (validDevices) {
         devices = std::move(current);
@@ -403,8 +420,15 @@ TrafficOutput TrafficMonitor::update(const TrafficInput& in, const TrafficCheckp
     // Poll scheduling uses request start times, which can precede completion by a second or two.
     const bool aligned = quota && (restored || !previousQuota || previousQuota->elapsed != sampledAt ||
                                    in.elapsed - sampledAt >= 58);
-    if (!aligned && !((in.fallback || in.poll) && needsSample(in.elapsed)))
+    if (!aligned && !((in.fallback || in.poll) && needsSample(in.elapsed))) {
+        if (learnedMac && !devicesChanged) {
+            auto& observed = addRow("MacResolved");
+            for (const auto& [address, mac] : in.macs)
+                if (devices->contains(address) && !mac.empty())
+                    append(observed[DeviceMAC], address + "=" + mac);
+        }
         return out;
+    }
 
     auto& row = addRow("Sample");
     fill(row);

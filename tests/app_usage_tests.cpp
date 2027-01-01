@@ -374,11 +374,14 @@ int main() {
     auto unknown = readApps(dir, {}, std::string{});
     auto all = readApps(dir, {});
     assert(one.accounts.size() == 3 && one.accounts.at(second.key) == second.label);
-    assert(one.bars[2] == 26 && one.totals.at("app.exe").peak == 15 && !one.incomplete);
-    assert(two.bars[2] == 13 && two.totals.size() == 1 && !two.known[1]);
+    assert(one.bars[2] == 158 && one.countedBytes() == 158 && one.totals.at("app.exe").peak == 15 && !one.incomplete);
+    assert(two.bars[2] == 41 && two.countedBytes() == 41 && two.totals.size() == 1 && !two.known[1]);
     assert(one.adapterMB == 2 && one.quotaMB == 4 && two.adapterMB == 6 && two.quotaMB == 9);
     assert(unknown.totals.at("old.exe").counted() == 3 && unknown.adapterMB == 3.02 && unknown.quotaMB == 8.2);
     assert(unknown.totals.at("app.exe").counted() == 26 && unknown.incomplete);
+    auto combined = readApps(dir, {0, 1}, first.key);
+    assert(combined.countedBytes() == 158 && combined.bars[0] == 158);
+    assert(readApps(dir, {0, 0, 0, 24, 1}, first.key).countedBytes() == 0);
     assert(one.hotspot && one.hotspot->counted() == 132 && one.hotspot->excluded == 50);
     assert(two.hotspot && two.hotspot->counted() == 28);
     assert(unknown.hotspot && unknown.hotspot->counted() == 9);
@@ -388,7 +391,7 @@ int main() {
     auto partial = readApps(dir, {0, 0, 1, 2});
     assert(partial.bars[0] == 71 && !partial.incomplete && !partial.adapterKnown && !partial.quotaKnown);
     auto hours = readApps(dir, {0, 0, 1, 3}, first.key);
-    assert(hours.bars[1] == 26 && hours.quotaMB == 4 && hours.adapterMB == 2);
+    assert(hours.bars[1] == 158 && hours.countedBytes() == 158 && hours.quotaMB == 4 && hours.adapterMB == 2);
     {
         TrafficWriter writer(dir, true);
         writer.enqueue(grouped.encode("adapter"));

@@ -574,7 +574,8 @@ void Frame::run(Action a, Device target, bool stop, FollowUp follow) {
                   " paused=" + std::to_string(r.paused) +
                   " reserveMB=" + std::to_string(r.options.reserveMB));
     const bool measure = prefs.trafficLog && a != Action::Probe && a != Action::Logout;
-    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog, measure,
+    const bool readMacs = measure || (devices && devices->IsShownOnScreen() && !IsIconized());
+    job = std::async(std::launch::async, [ctx = session, f, r = std::move(r), log = debugLog, measure, readMacs,
                                           knownAdapter = trafficAdapter, removal]() mutable {
         Result out;
         out.source = ctx;
@@ -660,6 +661,14 @@ void Frame::run(Action a, Device target, bool stop, FollowUp follow) {
             }
         }
         out.snap = ctx->core.run(r, transport);
+        if (readMacs && out.snap.trusted && out.snap.authenticated && out.snap.ownerKnown &&
+            out.snap.devicesKnown && out.snap.devicesRead && !ctx->cancelled) {
+            try {
+                out.macs = deviceMacs(out.ip, out.snap.devices);
+            } catch (...) {
+                // Neighbor information is optional and must not affect the session.
+            }
+        }
         // Apply the same physical driver and VPN exclusions as the adapter chooser.
         if (measure) {
             try {
@@ -862,6 +871,8 @@ void Frame::apply(Result result) {
     if (result.resumed || result.physicalAdapter != trafficAdapter || (!old.connected && s.connected))
         nextMeter = nextApps = {};
     state = std::move(s);
+    if (state.devicesRead || result.resumed)
+        peerMacs = std::move(result.macs);
     if (a != Action::Probe)
         trafficUpdate(&result);
     renderLists();

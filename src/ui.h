@@ -121,6 +121,7 @@ struct Result {
     bool resumed = false, adapterUnavailable = false, sleepWork = false;
     TrafficCounters counters;
     Id trafficUtc = 0, trafficElapsed = 0;
+    std::map<std::string, std::string> macs;
 };
 struct SettingsUpdates {
     std::function<void(wxWindow*)> collectorSettings;
@@ -158,6 +159,7 @@ class Frame : public wxFrame {
         std::string ip, name;
     };
     std::map<Id, ComputerName> computerNames;
+    std::map<std::string, std::string> peerMacs;
     std::future<std::string> nameLookup;
     Device nameTarget;
     void updateDeviceNames();

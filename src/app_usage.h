@@ -100,6 +100,14 @@ struct AppReport {
     std::array<bool, 31> known{};
     std::map<std::string, AppBytes> totals;
     std::optional<AppBytes> hotspot;
+    uint64_t countedBytes() const {
+        if (range.selected >= 0)
+            return bars.at(range.selected - range.first);
+        uint64_t total = 0;
+        for (const auto bytes : bars)
+            total += bytes;
+        return total;
+    }
     double adapterMB = 0, quotaMB = 0;
     bool incomplete = false, adapterKnown = false, quotaKnown = false;
 };

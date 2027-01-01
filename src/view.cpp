@@ -107,9 +107,10 @@ void Frame::build() {
     deviceTitle = label(p, row(z), " ", true, 1);
     devices = table(p, z,
                     {{T("Device", "Устройство"), 105},
-                     {"IP", 120},
-                     {T("Since (UTC)", "С (UTC)"), 175},
-                     {T("Time left", "Осталось"), 93}},
+                     {"IP", 112},
+                     {"MAC", 145},
+                     {T("Since (UTC)", "С (UTC)"), 158},
+                     {T("Time left", "Осталось"), 81}},
                     1);
     devices->Bind(wxEVT_CONTEXT_MENU, [this](wxContextMenuEvent& event) {
         int flags = 0;

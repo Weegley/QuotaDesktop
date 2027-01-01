@@ -949,12 +949,17 @@ void Frame::selfTest() {
         check(book->GetPageCount() == 5 && devices->GetItemCount() == 2 && days->GetItemCount() == 3);
         const auto key = trafficAccountKey();
         check(!key.empty() && key.find(profile().username) == std::string::npos);
+        peerMacs["192.0.2.50"] = "02:00:11:22:33:44";
         prefs.whitelists[key] = {{ip, "Local"}, {"192.0.2.50", "Bridge PC"}};
         renderLists();
         check(devices->GetItemText(0) == T("This PC", "Этот ПК") && devices->GetItemText(1) == "Bridge PC");
         prefs.whitelists.clear();
         renderLists();
         check(devices->GetItemText(1) == T("Device", "Устройство"));
+        check(devices->GetItemText(1, 2) == "02:00:11:22:33:44");
+        peerMacs.clear();
+        renderLists();
+        check(devices->GetItemText(1, 2) == W("—"));
         const auto quotaTip = wxString::Format("%.2f MB / %.2f MB", state.limit - state.used, state.limit);
         check(gauge->GetToolTipText() == quotaTip && smallGauge->GetToolTipText() == quotaTip);
         check(gauge->HasFlag(wxFULL_REPAINT_ON_RESIZE) && smallGauge->HasFlag(wxFULL_REPAINT_ON_RESIZE));

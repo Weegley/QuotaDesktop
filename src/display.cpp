@@ -134,8 +134,10 @@ void Frame::renderLists() {
         auto j = devices->InsertItem(devices->GetItemCount(), name);
         devices->SetItemData(j, d.id);
         devices->SetItem(j, 1, W(d.ip));
-        devices->SetItem(j, 2, value(d.since));
-        devices->SetItem(j, 3, duration(d.remaining));
+        const auto mac = peerMacs.find(d.ip);
+        devices->SetItem(j, 2, mac == peerMacs.end() ? W("—") : W(mac->second));
+        devices->SetItem(j, 3, value(d.since));
+        devices->SetItem(j, 4, duration(d.remaining));
         if (here)
             devices->SetItemTextColour(j, "#007364");
         if (keep == static_cast<wxUIntPtr>(d.id))

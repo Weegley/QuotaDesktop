@@ -24,6 +24,7 @@ std::vector<std::wstring> (*testSsids)(const std::string&) = nullptr;
 decltype(&DnsQueryEx) testDnsQuery = nullptr;
 int testReceiveTimeoutMs = 0;
 void testWifiEvent(WLAN_NOTIFICATION_DATA& event);
+std::string reachableMac(const MIB_IPNET_ROW2& row, const MIB_IPFORWARD_ROW2& route);
 std::string workstationName(std::string_view packet, unsigned transaction);
 } // namespace quota
 
@@ -32,6 +33,40 @@ namespace {
 void require(bool condition, const std::string& why) {
     if (!condition)
         throw std::runtime_error(why);
+}
+
+void testDeviceMacs() {
+    MIB_IPNET_ROW2 row{};
+    MIB_IPFORWARD_ROW2 route{};
+    row.InterfaceLuid.Value = route.InterfaceLuid.Value = 42;
+    route.NextHop.si_family = AF_INET;
+    row.State = NlnsReachable;
+    row.PhysicalAddressLength = 6;
+    const BYTE bytes[] = {0x02, 0xab, 0x01, 0x3f, 0xcd, 0xff};
+    std::copy_n(bytes, 6, row.PhysicalAddress);
+    require(quota::reachableMac(row, route) == "02:AB:01:3F:CD:FF", "direct neighbor MAC");
+    route.NextHop.Ipv4.sin_addr.s_addr = htonl(0xc0000201);
+    require(quota::reachableMac(row, route).empty(), "routed neighbor");
+    route.NextHop.Ipv4.sin_addr.s_addr = 0;
+    ++route.InterfaceLuid.Value;
+    require(quota::reachableMac(row, route).empty(), "wrong interface");
+    route.InterfaceLuid = row.InterfaceLuid;
+    for (auto state : {NlnsIncomplete, NlnsUnreachable, NlnsStale, NlnsProbe, NlnsDelay}) {
+        row.State = state;
+        require(quota::reachableMac(row, route).empty(), "unconfirmed neighbor");
+    }
+    row.State = NlnsReachable;
+    row.IsUnreachable = TRUE;
+    require(quota::reachableMac(row, route).empty(), "unreachable flag");
+    row.IsUnreachable = FALSE;
+    row.PhysicalAddressLength = 8;
+    require(quota::reachableMac(row, route).empty(), "invalid MAC length");
+    row.PhysicalAddressLength = 6;
+    row.PhysicalAddress[0] = 1;
+    require(quota::reachableMac(row, route).empty(), "multicast MAC");
+    std::fill_n(row.PhysicalAddress, 6, BYTE{0});
+    require(quota::reachableMac(row, route).empty(), "zero MAC");
+    require(quota::deviceMacs("127.0.0.1", {}).empty(), "empty device list");
 }
 
 struct Winsock {
@@ -709,6 +744,7 @@ int main(int argc, char** argv) {
                 result.get();
             return 0;
         }
+        testDeviceMacs();
         using quota::hiddenAdapter;
         require(!quota::localComputerName().empty(), "local NetBIOS name");
         // Synthetic node status response with an active group and a workstation.

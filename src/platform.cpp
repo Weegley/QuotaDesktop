@@ -280,7 +280,29 @@ bool hiddenAdapter(unsigned type, const std::string& name, const std::string& de
     return false;
 }
 
-std::vector<Adapter> adapters(AdapterQuery query) {
+namespace {
+
+struct MacInterface {
+    NET_LUID luid;
+    ULONG address, mask;
+    std::string mac;
+};
+
+std::string macText(const BYTE* bytes, ULONG length) {
+    if (length != 6 || (bytes[0] & 1) || std::all_of(bytes, bytes + 6, [](BYTE b) { return b == 0; }))
+        return {};
+    constexpr char hex[] = "0123456789ABCDEF";
+    std::string text;
+    for (unsigned i = 0; i < 6; ++i) {
+        if (i)
+            text += ':';
+        text += hex[bytes[i] >> 4];
+        text += hex[bytes[i] & 15];
+    }
+    return text;
+}
+
+std::vector<Adapter> enumerateAdapters(AdapterQuery query, std::vector<MacInterface>* interfaces) {
     if (!socketSupport())
         return {};
     ULONG size = 16384;
@@ -317,14 +339,97 @@ std::vector<Adapter> adapters(AdapterQuery query) {
             for (auto* u = addr->FirstUnicastAddress; u; u = u->Next) {
                 if (u->DadState != IpDadStatePreferred)
                     continue;
-                item.ip = addressText(u->Address.lpSockaddr);
-                if (!item.ip.empty())
+                if (item.ip.empty())
+                    item.ip = addressText(u->Address.lpSockaddr);
+                if (!interfaces && !item.ip.empty())
                     break;
+                if (interfaces && (item.ethernet || item.wifi) && u->Address.lpSockaddr &&
+                    u->Address.lpSockaddr->sa_family == AF_INET && u->OnLinkPrefixLength <= 32) {
+                    const auto* ip = reinterpret_cast<const sockaddr_in*>(u->Address.lpSockaddr);
+                    const auto mask = u->OnLinkPrefixLength ? 0xffffffffu << (32 - u->OnLinkPrefixLength) : 0;
+                    interfaces->push_back({addr->Luid, ntohl(ip->sin_addr.s_addr), mask,
+                                           macText(addr->PhysicalAddress, addr->PhysicalAddressLength)});
+                }
             }
         }
         items.push_back(std::move(item));
     }
     return items;
+}
+
+} // namespace
+
+std::vector<Adapter> adapters(AdapterQuery query) {
+    return enumerateAdapters(query, nullptr);
+}
+
+std::string reachableMac(const MIB_IPNET_ROW2& row, const MIB_IPFORWARD_ROW2& route) {
+    if (row.State != NlnsReachable || row.IsUnreachable || row.InterfaceLuid.Value != route.InterfaceLuid.Value ||
+        route.NextHop.si_family != AF_INET || route.NextHop.Ipv4.sin_addr.s_addr != INADDR_ANY)
+        return {};
+    return macText(row.PhysicalAddress, row.PhysicalAddressLength);
+}
+
+std::map<std::string, std::string> deviceMacs(const std::string& localIp, const std::vector<Device>& devices) {
+    std::map<std::string, std::string> result;
+    if (devices.empty())
+        return result;
+    std::vector<MacInterface> interfaces;
+    enumerateAdapters(AdapterQuery::Physical, &interfaces);
+    MIB_IPNET_TABLE2* table = nullptr;
+    if (GetIpNetTable2(AF_INET, &table) != NO_ERROR)
+        table = nullptr;
+    std::unique_ptr<MIB_IPNET_TABLE2, decltype(&FreeMibTable)> guard(table, FreeMibTable);
+    for (const auto& device : devices) {
+        SOCKADDR_INET target{};
+        target.si_family = AF_INET;
+        if (InetPtonA(AF_INET, device.ip.c_str(), &target.Ipv4.sin_addr) != 1 ||
+            addressText(reinterpret_cast<const SOCKADDR*>(&target)) != device.ip)
+            continue;
+        const auto ip = ntohl(target.Ipv4.sin_addr.s_addr);
+        const MacInterface* selected = nullptr;
+        for (const auto& iface : interfaces) {
+            if (device.ip == localIp) {
+                if (ip != iface.address)
+                    continue;
+            } else {
+                if (ip == iface.address) {
+                    selected = nullptr;
+                    break;
+                }
+                if (!iface.mask || (ip & iface.mask) != (iface.address & iface.mask) ||
+                    !(ip & ~iface.mask) || (ip | iface.mask) == 0xffffffffu || ip >= 0xe0000000u)
+                    continue;
+            }
+            if (selected && selected->luid.Value != iface.luid.Value) {
+                selected = nullptr;
+                break;
+            }
+            selected = &iface;
+        }
+        if (!selected || selected->mac.empty())
+            continue;
+        if (device.ip == localIp) {
+            result.emplace(device.ip, selected->mac);
+            continue;
+        }
+        if (!table)
+            continue;
+        MIB_IPFORWARD_ROW2 route{};
+        SOCKADDR_INET source{};
+        if (GetBestRoute2(nullptr, 0, nullptr, &target, 0, &route, &source) != NO_ERROR ||
+            route.InterfaceLuid.Value != selected->luid.Value)
+            continue;
+        for (ULONG i = 0; i < table->NumEntries; ++i) {
+            const auto& row = table->Table[i];
+            if (row.Address.Ipv4.sin_addr.s_addr != target.Ipv4.sin_addr.s_addr)
+                continue;
+            auto mac = reachableMac(row, route);
+            if (!mac.empty() && mac != selected->mac)
+                result.emplace(device.ip, std::move(mac));
+        }
+    }
+    return result;
 }
 
 #ifdef QUOTA_TEST_NO_WLAN
